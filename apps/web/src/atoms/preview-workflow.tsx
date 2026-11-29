@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { previewWorkflowApi, type PreviewDiagnostic, type PreviewWorkflowTarget } from '../shell/api.ts';
 import { DialogShell, SMALL_BUTTON } from '../shell/dialog-shell.tsx';
@@ -20,13 +20,15 @@ function rememberAttempt(key: string) {
 }
 
 /** 所有入口共用服务端的会话投影；服务卡片只筛选，不按端口猜链接。 */
-export function PreviewWorkflowAction({ sessionId, service, onManage, onFeedback, compact = false, conversationRow = false }: {
+export function PreviewWorkflowAction({ sessionId, service, onManage, onFeedback, compact = false, conversationRow = false, nestedInSheet = false }: {
   sessionId: string;
   service?: { port: number; workerId: string };
   onManage?: () => void;
   onFeedback?: (text: string) => void;
   compact?: boolean;
   conversationRow?: boolean;
+  /** 父级是 Sheet 时只让 Esc 关闭这一层，不让同一个按键传到外层。 */
+  nestedInSheet?: boolean;
 }) {
   const client = useQueryClient();
   const account = useAccount();
@@ -125,7 +127,18 @@ export function PreviewWorkflowAction({ sessionId, service, onManage, onFeedback
   };
 
   const triggerClass = compact ? SECONDARY : PRIMARY;
-  const close = () => { generation.current += 1; setDiagnostics({}); setChecking(null); setFeedbackTarget(null); setOpen(false); };
+  const close = useCallback(() => { generation.current += 1; setDiagnostics({}); setChecking(null); setFeedbackTarget(null); setOpen(false); }, []);
+  useEffect(() => {
+    if (!nestedInSheet || !open) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      close();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [nestedInSheet, open, close]);
   const feedbackKey = (target: PreviewWorkflowTarget) => `preview-feedback-path:${JSON.stringify([account?.id, sessionId, target.linkId])}`;
   const beginFeedback = (target: PreviewWorkflowTarget) => {
     let path = '/';

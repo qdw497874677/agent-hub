@@ -7,6 +7,7 @@ import { readHubLog, reservePort, spawnHub, stop } from '../apps/server/src/test
 import { e2eWorkerPath } from './isolation.ts';
 import { FAKE_AGENT_ID } from './fake-worker.ts';
 import { TEST_EMAIL } from './login.ts';
+import { openDevelopmentServices } from './service-workbench.ts';
 
 type Group = { workspaceId: string | null; services: { id: string | null; port: number; openable: boolean }[] };
 type Detail = { state: string; groups: Group[] };
@@ -97,10 +98,10 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean) {
   }
 }
 
-for (const width of [1280, 390, 320]) {
+for (const width of [1440, 1280, 390, 320]) {
   test.describe(`开发服务 ${width}px`, () => {
     test.use({ viewport: { width, height: 844 }, hasTouch: width < 640, isMobile: width < 640 });
-    test('所有机器独立展开，归属精确，引用只写草稿并打开已验证服务', async ({ page }, info) => {
+    test('当前目录优先，其他机器折叠；浏览与检查后只把复现信息带回草稿', async ({ page }, info) => {
       const world = await fixture(page, info, true);
       try {
         const { api, a, b, current, nested, other } = world;
@@ -122,41 +123,65 @@ for (const width of [1280, 390, 320]) {
         await composer.fill('保留草稿');
         let promptWrites = 0;
         page.on('request', (request) => { if (request.method() === 'POST' && new URL(request.url()).pathname === `/api/sessions/${world.session.id}/prompt`) promptWrites++; });
-        if (width < 768) {
-          await page.getByTestId('session-tab-trigger').click();
-          await expect(page.getByTestId('session-tab-picker').getByTestId('development-services-trigger')).toBeVisible();
-        }
-        await page.getByTestId('development-services-trigger').click();
+        const panel = await openDevelopmentServices(page);
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-        const panel = page.getByTestId('development-services-panel');
-        const workers = panel.getByTestId('development-services-worker');
-        await expect(workers).toHaveCount(2);
-        // Locate the section itself (rather than descendants) by its stable worker id.
-        const machineA = panel.locator(`[data-testid="development-services-worker"][data-worker-id="${a}"]`);
-        const machineB = panel.locator(`[data-testid="development-services-worker"][data-worker-id="${b}"]`);
-        await expect(workers.first()).toHaveAttribute('data-worker-id', a);
-        await expect(machineA.getByTestId('development-services-worker-toggle')).toHaveAttribute('aria-expanded', 'true');
+        if (width === 1440) {
+          await expect(page.getByRole('complementary', { name: '开发服务' })).toBeVisible();
+          await expect(page.getByRole('log', { name: '会话记录' })).toBeInViewport();
+          await expect(page.getByTestId('focus-header').getByTestId('development-services-trigger')).toBeVisible();
+          const thread = await page.getByRole('log', { name: '会话记录' }).boundingBox();
+          const dock = await panel.boundingBox();
+          expect(thread!.x + thread!.width).toBeLessThanOrEqual(dock!.x + 1);
+        } else {
+          await expect(page.getByRole('dialog', { name: '开发服务' })).toBeVisible();
+        }
+        await expect(page.getByTestId('session-tab-preview')).toHaveCount(0);
+        await expect(page.getByTestId('session-more-tool-preview')).toHaveCount(0);
+        const currentSection = panel.getByTestId('development-services-current');
+        const otherSection = panel.getByTestId('development-services-other');
+        const machineB = otherSection.locator(`[data-testid="development-services-worker"][data-worker-id="${b}"]`);
+        const currentGroup = currentSection.locator(`[data-testid="development-services-group"][data-workspace-id="${current.id}"]`);
+        const siblingGroup = otherSection.locator(`[data-testid="development-services-group"][data-workspace-id="${nested.id}"]`);
+        await expect(currentGroup).toBeVisible();
+        await expect(currentGroup).toContainText(`端口 ${first.port}`);
+        await expect(siblingGroup).toBeHidden();
+        await otherSection.locator('summary').click();
+        await expect(siblingGroup).toContainText(`端口 ${second.port}`);
         await expect(machineB.getByTestId('development-services-worker-toggle')).toHaveAttribute('aria-expanded', 'false');
-        const groups = machineA.getByTestId('development-services-group');
-        await expect(groups).toHaveCount(2);
-        await expect(groups.first()).toHaveAttribute('data-workspace-id', current.id);
-        await expect(groups.first()).toContainText(`端口 ${first.port}`);
-        await expect(groups.nth(1)).toHaveAttribute('data-workspace-id', nested.id);
-        await expect(groups.nth(1)).toContainText(`端口 ${second.port}`);
         await machineB.getByTestId('development-services-worker-toggle').click();
         await expect(machineB.getByTestId('development-services-group')).toContainText(`端口 ${third.port}`);
-        await expect(machineA.getByTestId('development-services-worker-toggle')).toHaveAttribute('aria-expanded', 'true');
-        await expect(machineB.getByTestId('development-service-reference')).toHaveCount(0);
-        await expect(groups.nth(1).getByTestId('development-service-reference')).toHaveCount(0);
+        await expect(currentGroup).toBeVisible();
+        for (const group of [machineB, siblingGroup]) {
+          await group.getByTestId('development-service-details').click();
+          await expect(group.getByTestId('development-service-bring-to-chat')).toHaveCount(0);
+          await group.getByTestId('development-service-details').click();
+        }
         const popupPromise = page.waitForEvent('popup');
-        await groups.first().getByTestId('development-service-open').click();
+        await currentGroup.getByTestId('development-service-open').click();
         const popup = await popupPromise;
         await expect(popup.getByText('当前目录真实服务')).toBeVisible();
         expect(new URL(popup.url()).hostname).toMatch(/^dev-\d+\.localhost$/);
         expect(new URL(popup.url()).port).not.toBe(String(first.port));
         await popup.close();
-        await groups.first().getByTestId('development-service-reference').click();
-        await expect(composer).toHaveValue(`保留草稿\n[[dev-service:${selected.id}]]\n`);
+        await currentGroup.getByTestId('development-service-details').click();
+        const identityPath = `/api/development-services/services/${encodeURIComponent(selected.id!)}`;
+        const checkResponse = page.waitForResponse((response) => new URL(response.url()).pathname === identityPath && response.request().method() === 'GET');
+        await panel.getByTestId('development-service-check').click();
+        expect((await checkResponse).status()).toBe(200);
+        await expect(panel.getByTestId('development-service-check-result')).toContainText(/已确认|仍在监听/);
+        await expect(panel.getByTestId('development-service-check-result')).toContainText('页面响应未检查');
+        const feedbackPath = panel.getByTestId('development-service-feedback-path');
+        const bring = panel.getByTestId('development-service-bring-to-chat');
+        await feedbackPath.fill('https://outside.invalid/path');
+        await expect(bring).toBeDisabled();
+        await feedbackPath.fill('/examples/repro?token=DO_NOT_RETAIN#debug');
+        await panel.getByTestId('development-service-feedback-note').fill('表单提交后的按钮没有恢复');
+        if (process.env['E2E_SCREENSHOTS']) await page.screenshot({ path: join(process.env['E2E_SCREENSHOTS'], `development-service-check-${width}.png`) });
+        await bring.click();
+        await expect(composer).toHaveValue(/保留草稿[\s\S]*\[\[dev-service:ds_[^\]]+\]\][\s\S]*\/examples\/repro[\s\S]*表单提交后的按钮没有恢复/);
+        expect(await composer.inputValue()).toContain(`[[dev-service:${selected.id}]]`);
+        expect(await composer.inputValue()).not.toContain('DO_NOT_RETAIN');
+        expect(await composer.inputValue()).not.toContain('#debug');
         expect(promptWrites).toBe(0);
         await first.stop();
         const replacement = await world.listener(world.pathA, '替换后的服务不得使用旧标识', first.port);
@@ -178,9 +203,9 @@ test('未启用新监听端口时仍可发现服务但不能打开', async ({ pa
     expect(discovered.openable).toBe(false);
     expect(discovered.id).toBeTruthy();
     await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
-    await page.getByTestId('development-services-trigger').click();
-    const machine = page.locator(`[data-testid="development-services-worker"][data-worker-id="${world.a}"]`);
-    await expect(machine).toContainText(`端口 ${service.port}`);
-    await expect(machine.getByTestId('development-service-open')).toHaveCount(0);
+    await openDevelopmentServices(page);
+    const current = page.getByTestId('development-services-current');
+    await expect(current).toContainText(`端口 ${service.port}`);
+    await expect(current.getByTestId('development-service-open')).toHaveCount(0);
   } finally { await world.cleanup(); }
 });

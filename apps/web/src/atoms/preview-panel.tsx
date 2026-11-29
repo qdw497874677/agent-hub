@@ -44,11 +44,12 @@ interface Props {
   readonly sessionId: string;
   /** 页签是否在前台：切到预览才拉列表，别让后台页签白白发请求。 */
   readonly active: boolean;
+  readonly embedded?: boolean;
   /** 项目约定的默认端口（项目设置里填的），只用来预填输入框。 */
   readonly defaultPort?: number | null;
 }
 
-export function PreviewPanel({ sessionId, active, defaultPort = null }: Props) {
+export function PreviewPanel({ sessionId, active, embedded = false, defaultPort = null }: Props) {
   const queryClient = useQueryClient();
   const narrow = useNarrow();
   const key = sessionKeys.previews(sessionId);
@@ -252,7 +253,7 @@ export function PreviewPanel({ sessionId, active, defaultPort = null }: Props) {
   }, [shareId]);
 
   const panel = (
-    <div data-testid="preview-panel" className={narrow ? PREVIEW_NARROW : PREVIEW_WIDE}>
+    <div data-testid="preview-panel" className={embedded ? 'min-w-0 pt-3' : narrow ? PREVIEW_NARROW : PREVIEW_WIDE}>
       <p data-testid="preview-note" className="text-meta text-tertiary">
         这些链接对登录这台 hub 的人可见；分享出去的链接不用登录，到期自动失效
       </p>

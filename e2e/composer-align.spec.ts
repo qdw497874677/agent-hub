@@ -139,7 +139,9 @@ for (const mode of [{ name: '320px 触屏', w: 320, h: 700, touch: true }, { nam
           const menu = header.getByRole('menu');
           const details = menu.getByTestId('session-more-details');
           const actions = menu.getByTestId('session-more-actions');
-          for (const item of ['files', 'changes', 'preview', 'details']) await expect(menu.getByTestId(`session-more-tool-${item}`)).toBeVisible();
+          for (const item of ['files', 'changes', 'details']) await expect(menu.getByTestId(`session-more-tool-${item}`)).toBeVisible();
+          await expect(menu.getByTestId('session-more-development-services')).toBeVisible();
+          await expect(menu.getByTestId('session-more-tool-preview')).toHaveCount(0);
           await expect(menu.getByTestId('session-more-workspace')).toBeVisible();
           await expect(menu.getByRole('menuitem', { name: '搜索任务与会话' })).toBeVisible();
           await expect(menu.getByTestId('session-more-provenance')).toHaveCount(0);

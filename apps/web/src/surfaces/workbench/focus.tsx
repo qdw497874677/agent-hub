@@ -41,9 +41,7 @@ import { WorkspaceSheet } from './workspace-sheet.tsx';
 import { gitApi } from '../../shell/api.ts';
 import { FileLinksContext, type FileLinks } from '../../atoms/file-links.tsx';
 import { SESSION_TABS, readStoredTab, sessionTabLabel, storeTab, type SessionTab } from '../../atoms/session-tabs.ts';
-import { PreviewPanel } from '../../atoms/preview-panel.tsx';
-import { PreviewWorkflowAction } from '../../atoms/preview-workflow.tsx';
-import { useDevelopmentServices } from './development-services.tsx';
+import { DevelopmentServicesButton, useDevelopmentServices } from './development-services.tsx';
 import { RewindDialog } from '../../atoms/rewind-dialog.tsx';
 import { forkBlockedHint, inheritedBlocks, multipleAuthors, waitingForReply, type Block, type LiveSession, type StreamState } from '../../atoms/live.ts';
 import { ContextMeter } from '../../atoms/context-meter.tsx';
@@ -273,19 +271,23 @@ export function FocusView({
   const developmentServices = useDevelopmentServices();
   const registerDevelopmentReference = developmentServices?.register;
   useEffect(() => {
-    if (!registerDevelopmentReference || !session.workspaceId || developmentServices?.workspaceId !== session.workspaceId) return;
-    registerDevelopmentReference({ workspaceId: session.workspaceId, sessionId: session.id, append: (id) => {
-      if (!/^ds_[0-9a-f]{64}\.[A-Za-z0-9_-]{8,512}$/.test(id)) return;
+    if (!registerDevelopmentReference || (developmentServices?.workspaceId ?? null) !== session.workspaceId) return;
+    const appendText = (content: string) => {
+      if (originLife.current !== originToken || !(isOriginActive?.() ?? true)) return;
       const base = draftRef.current;
-      const text = base + (base === '' || base.endsWith('\n') ? '' : '\n') + `[[dev-service:${id}]]\n`;
+      const text = base + (base === '' ? '' : base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n') + content;
       draftRef.current = text;
       onDraftChangeRef.current(text);
       quoteSeq.current += 1;
       setQuote({ text, nonce: quoteSeq.current, focus: false });
       setTab('chat');
+    };
+    registerDevelopmentReference({ workspaceId: session.workspaceId, sessionId: session.id, defaultPort: canvas.project.previewPort ?? null, feedback: appendText, append: (id, path, note) => {
+      if (!/^ds_[0-9a-f]{64}\.[A-Za-z0-9_-]{8,512}$/.test(id)) return;
+      appendText(`[[dev-service:${id}]]\n页面路径：${path ?? '/'}${note?.trim() ? `\n复现说明：${note.trim()}` : ''}\n`);
     } });
     return () => registerDevelopmentReference(null);
-  }, [registerDevelopmentReference, developmentServices?.workspaceId, session.id, session.workspaceId]);
+  }, [registerDevelopmentReference, developmentServices?.workspaceId, session.id, session.workspaceId, canvas.project.previewPort, originToken, isOriginActive]);
   const quoteMessageToChat = (message: string) => {
     const quoted = message.split('\n').map((line) => `> ${line}`).join('\n');
     const base = draftRef.current;
@@ -892,14 +894,16 @@ export function FocusView({
         {streamState === 'reconnecting' ? <span role="status" className="shrink-0 text-meta text-tertiary">重新连接中…</span> : null}
         {documentTabs ?? (narrow && !independentWorkdir ? <SessionSwitcher canvas={canvas} session={session} compact status={status} lastSeq={live?.lastSeq ?? session.lastSeq} onOpen={onOpenSession} /> : null)}
         {!veryNarrow ? <div role="toolbar" aria-label="会话工具" data-testid="session-tabs" className="flex min-w-7 shrink items-center gap-0.5 overflow-x-auto">
-          {tabs.map((t) => <button key={t} type="button" id={`session-tab-${t}`} data-testid={`session-tab-${t}`} aria-pressed={tab === t} aria-label={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} onClick={() => { setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} className={`min-h-[44px] rounded-sm text-meta ${narrow ? 'min-w-7 px-1' : 'px-2'} ${tab === t ? 'border-b-2 border-sage text-primary' : 'text-tertiary hover:text-primary'}`}>{narrow ? <span aria-hidden>{t === 'files' ? '▤' : t === 'changes' ? '◫' : t === 'preview' ? '◉' : 'ⓘ'}</span> : sessionTabLabel(t, t === 'changes' ? changeCount : undefined)}</button>)}
+          {tabs.map((t) => <button key={t} type="button" id={`session-tab-${t}`} data-testid={`session-tab-${t}`} aria-pressed={tab === t} aria-label={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} onClick={() => { setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} className={`min-h-[44px] rounded-sm text-meta ${narrow ? 'min-w-7 px-1' : 'px-2'} ${tab === t ? 'border-b-2 border-sage text-primary' : 'text-tertiary hover:text-primary'}`}>{narrow ? <span aria-hidden>{t === 'files' ? '▤' : t === 'changes' ? '◫' : 'ⓘ'}</span> : sessionTabLabel(t, t === 'changes' ? changeCount : undefined)}</button>)}
         </div> : null}
+        {!narrow ? <DevelopmentServicesButton /> : null}
         <span className="flex shrink-0 items-center">
           <Dropdown key={session.id} label="更多" icon="⋯" triggerRef={moreRef} testId="session-more-trigger" menuClassName="max-h-[min(75dvh,640px)] overflow-y-auto overscroll-contain">
             {(close) => (
               <SessionMenuPages narrow={narrow}>{(page, navigate) => <>
                 {narrow && page === 'home' ? <MenuGroup label="工具">
                   {onBack ? <MenuItem className="min-h-[44px]" title="返回" onClick={() => { close(); onBack(); }} /> : null}
+                  {developmentServices ? <MenuItem className="min-h-[44px]" title="开发服务" testId="session-more-development-services" onClick={() => { close(); moreRef.current?.focus(); developmentServices.setOpen(true); }} /> : null}
                   {veryNarrow ? tabs.map((t) => <MenuItem key={t} className="min-h-[44px]" title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} testId={`session-more-tool-${t}`} onClick={() => { close(); moreRef.current?.focus(); setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} />) : null}
                   <MenuItem className="min-h-[44px]" title="工作区" testId="session-more-workspace" onClick={() => { close(); setWorkspaceOpen(true); }} />
                   {onSearch ? <MenuItem className="min-h-[44px]" title="搜索任务与会话" onClick={() => { close(); onSearch(); }} /> : null}
@@ -1487,7 +1491,6 @@ export function FocusView({
           {tab === 'changes' && splitAvailable ? <button type="button" data-testid="changes-split-toggle" className="min-h-10 text-meta text-link" onClick={() => setExpandedChanges((v) => !v)}>{expandedChanges ? '返回并排' : '展开改动'}</button> : null}
         </div>
         {visited.has('files') ? <div key={`${session.id}-files`} className={tab === 'files' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}><FilesBrowser tab="files" sessionId={session.id} workspaceId={repoWorkspaceId} member={repo.selected} status={status} reveal={reveal} onQuote={quoteToChat} switcher={switcher} members={repo.members} /></div> : null}
-        {visited.has('preview') ? <div key={`${session.id}-preview`} className={tab === 'preview' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}><PreviewWorkflowAction conversationRow sessionId={session.id} onFeedback={(feedback) => { const base = draftRef.current; const text = base + (base === '' ? '' : base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n') + feedback; draftRef.current = text; onDraftChange(text); quoteSeq.current += 1; setQuote({ text, nonce: quoteSeq.current, focus: false }); setTab('chat'); }} /><PreviewPanel sessionId={session.id} active={tab === 'preview'} defaultPort={canvas.project.previewPort ?? null} /></div> : null}
         {visited.has('details') ? <div className={tab === 'details' ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}><SessionDetails canvas={canvas} session={session} artifacts={artifacts} live={live} docked hideStatus onClose={() => setTab('chat')} onBrowseFiles={() => setTab('files')} /></div> : null}
       {visited.has('changes') ? (
         <section aria-label="改动" data-testid="changes-workspace" className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 flex-1 flex-col`}>

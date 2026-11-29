@@ -6,7 +6,7 @@ import { test, expect, type APIResponse, type Page } from '@playwright/test';
 import { readHubLog, reservePort, spawnHub, stop } from '../apps/server/src/test-support/spawn.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { TEST_EMAIL } from './login.ts';
-import { openSessionTool } from './session-tools.ts';
+import { openLegacyPreview } from './service-workbench.ts';
 
 type Target = {
   port: number; workerId: string; label: string | null; linkId: string | null; url: string | null;
@@ -140,7 +140,8 @@ test('停用新流程不影响现有私有预览管理', async ({ page }) => {
     expect(workflow).toEqual({ available: false, targets: [] });
     await expect(page.getByTestId('focus-header')).toBeVisible();
     await expect(page.getByTestId('workflow-open-preview')).toHaveCount(0);
-    await openSessionTool(page, 'preview');
+    await openLegacyPreview(page);
+    await expect(page.getByTestId('workflow-open-preview')).toHaveCount(0);
     const panel = page.getByTestId('preview-panel');
     await expect(panel.getByTestId('preview-row')).toContainText('手动入口');
     const popupPromise = page.waitForEvent('popup');
@@ -149,6 +150,19 @@ test('停用新流程不影响现有私有预览管理', async ({ page }) => {
     await expect(popup.getByText('真实上游页面')).toBeVisible();
     expect(popup.url()).toBe(addresses[link.id]);
     await popup.close();
+    // 入口合并不能影响已有会话链接的显式分享和撤销。
+    await panel.getByTestId('preview-share').click();
+    await panel.getByTestId('preview-share-create').click();
+    await expect(panel.getByTestId('preview-share-url')).toHaveValue(/^https?:\/\//);
+    const revoke = panel.getByTestId('preview-share-revoke');
+    await revoke.click();
+    await expect(revoke).toHaveAccessibleName('确认撤销公开分享');
+    await revoke.click();
+    await expect(panel.getByTestId('preview-share-url')).toHaveCount(0);
+    await expect.poll(async () => {
+      const { links } = await api<{ links: Array<Link & { shared: boolean }> }>(previews);
+      return links.find((candidate) => candidate.id === link.id)?.shared;
+    }).toBe(false);
   } finally {
     await service?.stop();
     stopFakeWorker();
@@ -185,7 +199,7 @@ for (const width of [1280, 390]) {
 
         await page.goto(`${origin}/#/p/${project.id}/focus/${session.id}`);
         const workflowLoads = page.waitForResponse((response) => new URL(response.url()).pathname === workflow && response.request().method() === 'GET');
-        await openSessionTool(page, 'preview');
+        await openLegacyPreview(page);
         expect((await workflowLoads).ok()).toBe(true);
         let registrationPosts = 0;
         await page.route(`**${workflow}`, async (route) => {
@@ -286,9 +300,11 @@ for (const width of [1280, 390]) {
 
         const composer = page.getByRole('textbox', { name: '发送消息' });
         const originalDraft = '原有草稿不能丢';
-        await page.getByTestId('session-back-to-chat').click();
+        const panel = page.getByTestId('development-services-panel');
+        await panel.getByRole('button', { name: /^(收起|关闭)开发服务$/ }).click();
+        await expect(panel).toBeHidden();
         await composer.fill(originalDraft);
-        await openSessionTool(page, 'preview');
+        await openLegacyPreview(page);
         let promptWrites = 0;
         page.on('request', (request) => {
           if (request.method() === 'POST' && new URL(request.url()).pathname === `/api/sessions/${session.id}/prompt`) promptWrites++;
@@ -307,7 +323,7 @@ for (const width of [1280, 390]) {
         await expect(composer).toHaveValue(`${originalDraft}\n\n预览：${links[0]!.label}\n页面路径：/catalog/item\n复现说明：商品页的布局需要检查`);
         expect(promptWrites).toBe(0);
         await expect(page).toHaveURL(new RegExp(`/focus/${session.id}$`));
-        await openSessionTool(page, 'preview');
+        await openLegacyPreview(page);
         await page.getByRole('button', { name: '更多预览选项' }).click();
         await dialog.getByTestId('preview-feedback-open').click();
         await expect(routePath).toHaveValue('/catalog/item');
@@ -318,7 +334,7 @@ for (const width of [1280, 390]) {
         await expect.poll(async () => (await inventory()).targets.map(({ port }) => port).sort()).toEqual([frontend.port, second.port].sort());
         const reloadInventory = page.waitForResponse((response) => new URL(response.url()).pathname === workflow && response.request().method() === 'GET');
         await page.reload();
-        await openSessionTool(page, 'preview');
+        await openLegacyPreview(page);
         expect((await reloadInventory).ok()).toBe(true);
         await open.click();
         await expect(dialog.getByTestId('preview-workflow-target')).toHaveCount(2);
