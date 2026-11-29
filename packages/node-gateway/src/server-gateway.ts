@@ -5,13 +5,16 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { ProcessInfo, WorkspaceBrowser } from '@agent-hub/domain';
 import { createRemoteBrowsers } from './remote-workspace-browser.ts';
 import type { ProjectGitBundleImportInput, ProjectGitBundleImportOutcome } from './project-git-bundle-import.ts';
-import type { AgentDto, RpcChannel, RpcOutcome, RpcPort, ServerToWorker, SessionAssetRequestWire, WorkerToServer } from '@agent-hub/contract';
+import type { AgentDto, ManagedRuntimeAssetState, RpcChannel, RpcOutcome, RpcPort, ServerToWorker, SessionAssetRequestWire, WorkerToServer } from '@agent-hub/contract';
 import {
   PROTOCOL_MISMATCH_CLOSE,
   PROTOCOL_VERSION,
   WORKER_CAPABILITY_BRANCH_ATTEMPT,
   WORKER_CAPABILITY_DURABLE_DELIVERY,
   WORKER_CAPABILITY_METRICS,
+  WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1,
+  managedRuntimeAssetStatus as managedRuntimeAssetStatusMethod,
+  managedRuntimeAssetInstall as managedRuntimeAssetInstallMethod,
   WORKER_CAPABILITY_NATIVE_BRANCH,
   WORKER_CAPABILITY_PROJECT_GIT_BUNDLE_IMPORT,
   WORKER_CAPABILITY_SESSION_START_READY,
@@ -335,6 +338,7 @@ interface Registered {
   branchAttempts: Map<string, { attemptId: string; sourceRef: string }>;
   /** 这条连接的 Worker 显式 opt-in 了项目 Git bundle 导入没有（hello 能力）；每次 hello 重建。 */
   projectGitBundleImport: boolean;
+  managedRuntimeAssets: boolean;
   workdirTerminal: boolean;
   workdirTerminalManaged: boolean;
   workdirTrustedUpgrade: boolean;
@@ -444,6 +448,8 @@ export interface ServerGateway {
   /** 那台 Worker 上 cwd 落在允许目录里的进程 / 监听端口（只读，`proc.list`）。 */
   processes(workerId: string): Promise<Result<readonly ProcessInfo[], DomainError>>;
   developmentRoots(workerId: string, paths: readonly string[]): Promise<Result<readonly (string | null)[], DomainError>>;
+  managedRuntimeAssetStatus(workerId: string): Promise<Result<ManagedRuntimeAssetState, DomainError>>;
+  installManagedRuntimeAsset(workerId: string, input: { requestId: string; releaseId: string }): Promise<Result<ManagedRuntimeAssetState, DomainError>>;
   /** worker 重连后对账：hub 记着在跑、worker 上却没有的服务（机器重启后没拉起来）。 */
   reconcileServices(workerId: string): Promise<void>;
   /** 远端 Worker 上的工作空间文件浏览（ADR 0025）。 */
@@ -911,6 +917,30 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     return { ok: true, value: outcome.value.paths };
   }
 
+  async function managedRuntimeAssetsRequest(workerId: string, input?: { requestId: string; releaseId: string }): Promise<Result<ManagedRuntimeAssetState, DomainError>> {
+    const parsed = input === undefined ? null : managedRuntimeAssetInstallMethod.params.safeParse(input);
+    if (parsed && !parsed.success) return { ok: false, error: invalid('运行时资产安装请求无效') };
+    const entry = online(workerId);
+    if (!entry?.socket || !entry.channel || !entry.observationIdentity || entry.socket.readyState !== WebSocket.OPEN)
+      return { ok: false, error: unavailable('机器未认证或连接不可用') };
+    if (!entry.managedRuntimeAssets) return { ok: false, error: unavailable('机器不支持运行时资产管理') };
+    if (!canInvoke(entry.capabilities, 'runtimes')) return { ok: false, error: forbidden(capabilityDenied('runtimes')) };
+    const { socket, channel, observationIdentity } = entry;
+    const outcome = parsed?.success
+      ? await channel.request(managedRuntimeAssetInstallMethod, parsed.data, { timeoutMs: 15_000 })
+      : await channel.request(managedRuntimeAssetStatusMethod, {}, { timeoutMs: 15_000 });
+    if (registry.get(workerId) !== entry || entry.socket !== socket || entry.channel !== channel || entry.observationIdentity !== observationIdentity || socket.readyState !== WebSocket.OPEN)
+      return { ok: false, error: unavailable('机器连接已变化，运行时资产操作结果未知，请先查询状态') };
+    if (!outcome.ok) {
+      const message = '运行时资产操作未得到确认，请先查询状态';
+      if (outcome.error.code === 'invalid') return { ok: false, error: invalid(message) };
+      if (outcome.error.code === 'conflict' || outcome.error.code === 'busy') return { ok: false, error: conflict(message) };
+      if (outcome.error.code === 'forbidden') return { ok: false, error: forbidden(message) };
+      return { ok: false, error: unavailable(message) };
+    }
+    return { ok: true, value: outcome.value };
+  }
+
   /**
    * worker 重连后对账：hub 记着在跑、worker 上却没有的服务，按「机器重启后没拉起来」处理。
    * 只报缺的，不凭 list 改状态——worker 会在状态真的变了的时候推 `service_state`。
@@ -1204,6 +1234,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           helloAgents: frame.agents,
           branchAttempts: new Map(),
           projectGitBundleImport: frame.capabilities?.includes(WORKER_CAPABILITY_PROJECT_GIT_BUNDLE_IMPORT) === true,
+          managedRuntimeAssets: frame.capabilities?.includes(WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1) === true,
           workdirTerminal: frame.capabilities?.includes(WORKER_CAPABILITY_WORKDIR_TERMINAL_V1) === true,
           workdirTerminalManaged: frame.capabilities?.includes(WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1) === true,
           workdirTrustedUpgrade,
@@ -1850,6 +1881,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     services,
     processes,
     developmentRoots,
+    managedRuntimeAssetStatus: (workerId) => managedRuntimeAssetsRequest(workerId),
+    installManagedRuntimeAsset: (workerId, input) => managedRuntimeAssetsRequest(workerId, input),
     reconcileServices,
     workers(): WorkerStatus[] {
       return statuses();

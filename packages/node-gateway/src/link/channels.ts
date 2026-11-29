@@ -5,6 +5,7 @@ import {
   RpcFailure,
   procList,
   developmentRoots,
+  managedRuntimeAssetStatus, managedRuntimeAssetInstall, managedRuntimeAssetStateSchema,
   serviceList,
   serviceLogs,
   serviceStart,
@@ -160,6 +161,26 @@ export function installChannels(ctx: LinkCtx, transport: Transport): Channels {
     if (!options.developmentRoots) throw new RpcFailure('unsupported', '这台 Worker 不支持目录验证');
     return { paths: [...await options.developmentRoots(paths)] };
   });
+
+  if (options.managedRuntimeAssets) {
+    const assets = options.managedRuntimeAssets;
+    const safeState = (state: ReturnType<typeof assets.status>) => {
+      const parsed = managedRuntimeAssetStateSchema.safeParse(state);
+      if (!parsed.success) throw new RpcFailure('failed', '运行时资产状态无效');
+      return parsed.data;
+    };
+    channel.handle(managedRuntimeAssetStatus, async () => {
+      try { return safeState(assets.status()); }
+      catch { throw new RpcFailure('failed', '无法读取运行时资产状态'); }
+    });
+    channel.handle(managedRuntimeAssetInstall, async (input) => {
+      try { return safeState(assets.begin(input)); }
+      catch (error) {
+        const code = error instanceof RpcFailure && ['busy', 'conflict', 'invalid'].includes(error.code) ? error.code : 'failed';
+        throw new RpcFailure(code, '无法开始运行时资产安装');
+      }
+    });
+  }
 
   return {
     workdirTerminalFrame(command) {

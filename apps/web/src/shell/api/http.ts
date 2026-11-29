@@ -29,7 +29,7 @@ export const UNAUTHORIZED_EVENT = 'agent-hub:unauthorized';
 
 export const streamUrl = (): string => '/api/stream';
 
-export async function call<T>(path: string, init?: RequestInit): Promise<T> {
+export async function call<T>(path: string, init?: RequestInit, expectedStatus?: number, notifyUnauthorized: () => boolean = () => true): Promise<T> {
   const method = init?.method ?? 'GET';
   const response = await fetch(path, {
     ...init,
@@ -42,11 +42,12 @@ export async function call<T>(path: string, init?: RequestInit): Promise<T> {
   });
   if (!response.ok) {
     const body = (await response.json().catch(() => null)) as { error?: ApiError } | null;
-    if (response.status === 401 && !path.startsWith('/api/auth/') && typeof window !== 'undefined') {
+    if (response.status === 401 && !path.startsWith('/api/auth/') && typeof window !== 'undefined' && notifyUnauthorized()) {
       window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
     }
     throw new RequestFailed(response.status, body?.error ?? { code: 'http', message: response.statusText });
   }
+  if (expectedStatus !== undefined && response.status !== expectedStatus) throw new Error(`Unexpected HTTP status ${response.status}`);
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }

@@ -199,6 +199,7 @@ import { installAssetMarket } from './asset-market.ts';
 import { RELAY_PATH, type ProviderWiringApi } from './providers.ts';
 import { installEnrollment } from './enrollment.ts';
 import { installRuntimeInstall } from './runtime-install.ts';
+import { installManagedRuntimeAssetCachePolicy, installManagedRuntimeAssetRoutes, type ManagedRuntimeAssetsOptions } from './managed-runtime-assets.ts';
 import { installComponents } from './components.ts';
 import { installWorkerResources } from './worker-resources.ts';
 import { installWorkerAgentRoutes, type WorkerAgentsApi } from './worker-agents-routes.ts';
@@ -249,6 +250,7 @@ export interface AppOptions {
   readonly enrollment?: EnrollmentOptions;
   /** 在机器上装 / 卸 agent 运行时（ADR 0010）；只在有账号体系时装。 */
   readonly runtimeInstall?: RuntimeInstallDeps;
+  readonly managedRuntimeAssets?: ManagedRuntimeAssetsOptions;
   /** 运行时套件 P2：组件目录与组件任务。 */
   readonly components?: ComponentDeps;
   /** 机器资源历史与「满了拒绝新会话」开关（ADR 0014）。 */
@@ -355,6 +357,7 @@ function mimeOf(path: string): string {
 export function createApp(options: AppOptions): Hono {
   const { deps, hub } = options;
   const app = new Hono();
+  installManagedRuntimeAssetCachePolicy(app);
 
   // Include authentication/guard failures in the no-store policy as well.
   app.use('/api/sessions/:sessionId/terminal-availability', async (c, next) => {
@@ -508,6 +511,7 @@ export function createApp(options: AppOptions): Hono {
     return next();
   });
   if (!options.auth) installHandoffMutationGate(app, deps, '/api', subjectOf);
+  installManagedRuntimeAssetRoutes(app, options.auth ? options.managedRuntimeAssets : undefined, principalOf);
   if (!options.auth) app.get('/api/sessions/:sessionId/terminal-availability', (c) => c.json({ available: false }));
   if (!options.auth || !options.hubCredentials) installDisabledHubCredentialRoutes(app);
   if (!options.auth || !options.worktreePlans) installDisabledWorktreePlanRoutes(app);

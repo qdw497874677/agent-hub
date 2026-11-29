@@ -1,5 +1,6 @@
 import type { WebSocket } from 'ws';
 import type { ServerToWorker, WorkerToServer } from '@agent-hub/contract';
+import type { ManagedRuntimeAssetState } from '@agent-hub/contract';
 import { canInvoke, capabilityDenied } from '@agent-hub/domain';
 import type { WorkerCapability } from '@agent-hub/domain';
 import { createProviderRelay, type ProviderRelay } from '../provider-relay.ts';
@@ -51,6 +52,10 @@ export interface WorkerLinkOptions {
   readonly readiness?: HarnessRegistry;
   /** 运行时安装（ADR 0010）：每个 agent 的来源随清单上报，hub 的 runtime_job 指令交给它。不给 = 不支持在线安装。 */
   readonly provisioner?: RuntimeManager;
+  readonly managedRuntimeAssets?: {
+    status(): ManagedRuntimeAssetState;
+    begin(input: { requestId: string; releaseId: string }): ManagedRuntimeAssetState;
+  };
   /** 定时重新探测的间隔。默认 5 分钟；0 = 不定时。 */
   readonly probeIntervalMs?: number;
   readonly onLog?: (message: string) => void;
