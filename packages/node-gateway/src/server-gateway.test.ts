@@ -18,11 +18,79 @@ import { agentToDto, agentFromDto } from '@agent-hub/contract/codec';
 import { agentSchema, workerInfoSchema } from '@agent-hub/contract';
 import type { ProjectGitBundleImportInput, ProjectGitBundleImporter } from './project-git-bundle-import.ts';
 import type { RuntimeJob } from '@agent-hub/domain';
+import { RpcFailure, WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1, managedRuntimeAssetInstall, managedRuntimeAssetStatus } from '@agent-hub/contract';
 
 interface Call {
   readonly method: string;
   readonly params: unknown;
 }
+
+test('managed runtime asset protocol is strict and permits only the installable release', () => {
+  const good = { requestId: 'request-1', releaseId: 'opencode-2.4.2' };
+  assert.equal(managedRuntimeAssetInstall.params.safeParse(good).success, true);
+  assert.equal(managedRuntimeAssetInstall.params.safeParse({ ...good, requestId: 'request:1' }).success, true);
+  for (const input of [{ ...good, host: 'evil' }, { ...good, command: 'run' }, { ...good, path: '/tmp' }, { ...good, share: true }, { ...good, releaseId: 'opencode-2.4.2-omo-slim-3.0.8' }, { ...good, requestId: '../x' }])
+    assert.equal(managedRuntimeAssetInstall.params.safeParse(input).success, false);
+  assert.equal(managedRuntimeAssetStatus.params.safeParse({ path: '/tmp' }).success, false);
+  assert.equal(managedRuntimeAssetStatus.result.safeParse({ installed: [], operation: null, path: '/tmp' }).success, false);
+  assert.equal(managedRuntimeAssetStatus.result.safeParse({ installed: ['unexpected'], operation: null }).success, false);
+  assert.equal(managedRuntimeAssetStatus.result.safeParse({ installed: [], operation: { id: 'x', releaseId: good.releaseId, state: 'installing', path: '/tmp' } }).success, false);
+});
+
+test('managed runtime assets require capability and authenticated current socket, rejecting bad and stale replies', async () => {
+  let mode: 'valid' | 'malformed' | 'drop' = 'valid';
+  const h = await harness({ gateway: { echoMs: 0 }, authenticate: async ({ workerId }) => workerId === 'untrusted'
+    ? { ok: true, via: 'shared' }
+    : { ok: true, via: 'credential', enrollment: { workerId: workerId === 'wrong-binding' ? 'another' : workerId, enrolledBy: 'test', createdAt: 1 }, ...(workerId === 'restricted' ? { capabilities: ['files.read'] } : {}) },
+    drop: (method) => method.startsWith('runtime.assets.') && mode === 'drop',
+    reply: (method) => method.startsWith('runtime.assets.') ? mode === 'malformed' ? { installed: [], operation: null, path: '/secret' } : { installed: [], operation: null } : { ok: true }
+  });
+  const caps = [WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1];
+  const good = await h.connect('good', { capabilities: caps });
+  const untrusted = await h.connect('untrusted', { capabilities: caps });
+  const old = await h.connect('old');
+  const restricted = await h.connect('restricted', { capabilities: caps });
+  const wrongBinding = await h.connect('wrong-binding', { capabilities: caps });
+  let replacement: Wire | undefined;
+  try {
+    assert.deepEqual(await h.gateway.managedRuntimeAssetStatus('good'), { ok: true, value: { installed: [], operation: null } });
+    assert.equal((await h.gateway.installManagedRuntimeAsset('good', { requestId: 'id', releaseId: 'opencode-2.4.2' })).ok, true);
+    assert.equal((await h.gateway.installManagedRuntimeAsset('good', { requestId: 'id', releaseId: 'opencode-2.4.2-omo-slim-3.0.8' })).ok, false);
+    for (const id of ['untrusted', 'old', 'restricted', 'wrong-binding']) {
+      assert.equal((await h.gateway.managedRuntimeAssetStatus(id)).ok, false);
+      assert.equal((await h.gateway.installManagedRuntimeAsset(id, { requestId: 'id', releaseId: 'opencode-2.4.2' })).ok, false);
+    }
+    for (const wire of [untrusted, old, restricted, wrongBinding]) assert.equal(wire.calls.some((c) => c.method.startsWith('runtime.assets.')), false);
+    mode = 'malformed';
+    assert.equal((await h.gateway.managedRuntimeAssetStatus('good')).ok, false);
+    mode = 'drop';
+    const pending = h.gateway.installManagedRuntimeAsset('good', { requestId: 'id2', releaseId: 'opencode-2.4.2' });
+    await until(() => good.calls.filter((c) => c.method === 'runtime.assets.install.v1').length === 2);
+    replacement = await h.connect('good', { capabilities: caps });
+    assert.equal((await pending).ok, false);
+  } finally { await h.stop(good, untrusted, old, restricted, wrongBinding, ...(replacement ? [replacement] : [])); }
+});
+
+test('worker link advertises and handles injected managed runtime assets with sanitized errors', async () => {
+  const h = await harness({ gateway: { echoMs: 0 }, authenticate: async ({ workerId }) => ({ ok: true, via: 'credential', enrollment: { workerId, enrolledBy: 'test', createdAt: 1 } }) });
+  let accepted = false;
+  let calls = 0;
+  const link = connectWorkerLink({ url: h.url, token: '', workerId: 'asset-real', label: 'real', reconnect: false, runtimes: [], sessionIdleMs: 0, welcomeFallbackMs: 50,
+    managedRuntimeAssets: { status: () => ({ installed: [], operation: null }), begin: ({ requestId, releaseId }) => {
+      calls++;
+      if (requestId === 'busy') throw new RpcFailure('busy', 'secret path');
+      return { installed: [], operation: { id: requestId, releaseId, state: 'installing' } };
+    } }, onAccepted: () => { accepted = true; } });
+  try {
+    await until(() => accepted);
+    assert.deepEqual(await h.gateway.managedRuntimeAssetStatus('asset-real'), { ok: true, value: { installed: [], operation: null } });
+    assert.deepEqual(await h.gateway.installManagedRuntimeAsset('asset-real', { requestId: 'job', releaseId: 'opencode-2.4.2' }), { ok: true, value: { installed: [], operation: { id: 'job', releaseId: 'opencode-2.4.2', state: 'installing' } } });
+    const busy = await h.gateway.installManagedRuntimeAsset('asset-real', { requestId: 'busy', releaseId: 'opencode-2.4.2' });
+    assert.equal(busy.ok, false);
+    assert.equal(JSON.stringify(busy).includes('secret path'), false);
+    assert.equal(calls, 2);
+  } finally { await link.close(); await h.stop(); }
+});
 
 test('development roots require authenticated current worker and reject malformed or replaced replies', async () => {
   let mode: 'valid' | 'short' | 'old' | 'drop' = 'valid';

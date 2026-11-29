@@ -37,6 +37,7 @@ export * from './directories.ts';
 export * from './workspace.ts';
 export * from './workspace-group.ts';
 export * from './runtime-install.ts';
+export * from './managed-runtime-catalog.ts';
 
 export type { TaskRepository } from './ports/task-repository.ts';
 export type { TaskGate } from './ports/task-gate.ts';

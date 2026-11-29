@@ -10,7 +10,8 @@ import { RUNTIME_ADAPTERS } from './runtimes.ts';
 import { findNpm } from '@agent-hub/node-kit';
 import { clearBootMarker, readRollbackNote, clearRollbackNote, rollbackReport, collectInventory, connectWorkerLink, createTerminalHost, createServiceHost, hubComponentDirs, createResourceProbe, createRuntimeManager, createRuntimeStore, defaultRuntimesRoot, createHarnessRegistry, runtimeSelfCheck, SELF_CHECK_PREFIX, createWorkerAssets, missingCommandHint, resolveCommand, withMissingHint, createWorkerFiles, resolveDevelopmentRoots, defaultAssetsRoot, defaultGroupsDir, readBuildInfo, runSelfUpdate, runTarballUpdate, downloadHubArtifact, downloadHubBundle, hubHttpFrom, writeBootMarker, runReleaseUpdate, commitRelease, abortRelease, trialInProgress, defaultReleasesRoot, createPreviewClient, scanProcesses, isEqualOrDescendantPath, isStrictDescendantPath } from '@agent-hub/node-gateway';
 import type { UpdateReport } from '@agent-hub/node-gateway';
-import { createWorkdirTerminalHost } from '@agent-hub/node-gateway';
+import { createManagedRuntimeAssets, createWorkdirTerminalHost } from '@agent-hub/node-gateway';
+import { managedRuntimeArtifactFor } from '@agent-hub/domain';
 import type { AgentAlias, AgentRuntime, PreparedRuntime, RuntimeOption } from '@agent-hub/domain';
 import { applyAgentAliases, readAgentAliases, type BuiltAliasHarness } from './agent-aliases.ts';
 
@@ -175,6 +176,14 @@ const componentsEnabled = env['WORKER_COMPONENTS'] !== '0';
 
 /** 自更新标记所在目录（和 worker-id 同一处）；hub 下发的 agents.json 也放这里。 */
 const stateDir = env['WORKER_STATE_DIR'] ?? join(homedir(), '.config', 'agent-hub');
+const managedRuntimePlatform = platform() === 'linux'
+  ? arch() === 'x64' ? 'linux-x64' : arch() === 'arm64' ? 'linux-arm64' : null
+  : null;
+const managedRuntimeAssets = managedRuntimePlatform && env['WORKER_MANAGED_RUNTIME_ASSETS'] !== '0'
+  ? createManagedRuntimeAssets({
+    root: join(stateDir, 'managed-runtime-assets-v1'),
+    artifactFor: (id) => managedRuntimeArtifactFor(id, managedRuntimePlatform)
+  }) : undefined;
 function preparePlannedWorktreeDirs(): string | undefined {
   try {
     mkdirSync(join(groupsDir, 'planned-worktrees'), { recursive: true, mode: 0o700 });
@@ -489,6 +498,7 @@ const link = connectWorkerLink({
   build,
   onUpdate,
   provisioner,
+  ...(managedRuntimeAssets ? { managedRuntimeAssets } : {}),
   ...(resources ? { resources } : {}),
   ...(metricsIntervalMs ? { metricsIntervalMs } : {}),
   ...(sessionIdleMs !== undefined ? { sessionIdleMs } : {}),

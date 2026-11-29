@@ -8,6 +8,7 @@ import { INPUT, SMALL, DANGER, at, errorText, Section, Panel, Empty, useAdminAct
 import { encodeFiles, formatBytes, readPicked, type PickedFile } from './asset-files.ts';
 import { MAX_BATCH_ITEMS, combineGitBatch, parseGitBatch, type BatchCombined, type BatchLine } from './asset-git-batch.ts';
 import { AssetSets } from './asset-sets.tsx';
+import { RuntimeAssetsCatalog } from './runtime-assets.tsx';
 
 /**
  * 资产中心：技能（SKILL.md）、指令和 MCP 服务器配置，钉在不可变版本上，按机器安装。
@@ -70,6 +71,7 @@ export function Assets() {
   const shown = focus === null ? assets : assets.filter((asset) => asset.name === focus);
   return (
     <>
+      <RuntimeAssetsCatalog />
       <Section
         title="资产"
         aside={

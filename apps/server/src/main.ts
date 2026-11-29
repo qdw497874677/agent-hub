@@ -1603,6 +1603,18 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
     now: () => Date.now()
   } } : {}),
   runtimeInstall: { workers: workerControl, enrollment: store.enrollment, sessions: store.sessions, audit: store.audit, now: () => Date.now(), access: deps.access },
+  managedRuntimeAssets: {
+    users: store.users,
+    logins: store.logins,
+    access: deps.access,
+    accessRepos: store.access,
+    workers: workerControl,
+    audit: store.audit,
+    now: () => Date.now(),
+    status: async (id) => serverGateway?.managedRuntimeAssetStatus(id) ?? err(unavailable('机器连接不可用')),
+    install: async (id, input) => serverGateway?.installManagedRuntimeAsset(id, input) ?? err(unavailable('机器连接不可用')),
+    onAuditError: () => log('运行时资产安装观察审计写入失败')
+  },
   projectDeletion: {
     toolGrants: store.toolGrants,
     audit: store.audit,

@@ -6,6 +6,7 @@ import { adminApi, type AdminWorkerDto, type WorkerInfoDto } from './api.ts';
 import { AddMachineDialog } from './add-machine.tsx';
 import { HarnessBadges, RecheckButton } from './harness.tsx';
 import { InventorySection, RuntimeSection } from './runtimes.tsx';
+import { MachineRuntimeAssetsSection } from './runtime-assets.tsx';
 import { AgentAliasesSection } from './worker-agents.tsx';
 import { ResourceDetails, ResourceSummary, formatBytes } from './resources.tsx';
 import { LinkBadge } from './link-badge.tsx';
@@ -437,6 +438,7 @@ function MachineDetail({
                 </>
               ) : null}
               <RuntimeSection worker={worker} canInstall={actions.installRuntime} />
+              {account ? <MachineRuntimeAssetsSection key={`${account.id}:${worker.workerId}`} accountId={account.id} workerId={worker.workerId} /> : null}
               <AgentAliasesSection worker={worker} />
               {canAdminister(account) ? null : (
                 <p className="col-span-2 text-meta text-tertiary" data-testid="machine-aliases-note">
@@ -445,7 +447,10 @@ function MachineDetail({
               )}
             </DetailSection>
           ) : (
-            <p className="px-3 pb-2 text-meta text-tertiary">离线，回来之后再看</p>
+            <>
+              <p className="px-3 pb-2 text-meta text-tertiary">离线，回来之后再看</p>
+              {account ? <DetailSection><MachineRuntimeAssetsSection key={`${account.id}:${worker.workerId}`} accountId={account.id} workerId={worker.workerId} /></DetailSection> : null}
+            </>
           )
         ) : null}
 

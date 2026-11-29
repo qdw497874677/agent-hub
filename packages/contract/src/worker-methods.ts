@@ -657,3 +657,26 @@ export const developmentRoots = method(
   z.object({ paths: z.array(z.string().max(8192)).max(256) }),
   z.object({ paths: z.array(z.string().max(8192).nullable()).max(256) })
 );
+
+/** Opt-in, connection-scoped managed runtime assets protocol. */
+export const WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1 = 'managed_runtime_assets_v1';
+const managedAssetId = z.enum(['opencode-2.4.2', 'opencode-2.4.2-omo-slim-3.0.8']);
+const managedOperationId = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
+export const managedRuntimeAssetStateSchema = z.object({
+  installed: z.array(managedAssetId).max(2),
+  operation: z.object({
+    id: managedOperationId,
+    releaseId: managedAssetId,
+    state: z.enum(['installing', 'installed', 'failed', 'interrupted']),
+    reason: z.string().max(1000).optional()
+  }).strict().nullable()
+}).strict();
+export type ManagedRuntimeAssetState = {
+  readonly installed: readonly string[];
+  readonly operation: { readonly id: string; readonly releaseId: string; readonly state: 'installing' | 'installed' | 'failed' | 'interrupted'; readonly reason?: string } | null;
+};
+export const managedRuntimeAssetStatus = method('runtime.assets.status.v1', 'runtimes', z.object({}).strict(), managedRuntimeAssetStateSchema);
+export const managedRuntimeAssetInstall = method('runtime.assets.install.v1', 'runtimes', z.object({
+  requestId: managedOperationId,
+  releaseId: z.literal('opencode-2.4.2')
+}).strict(), managedRuntimeAssetStateSchema);

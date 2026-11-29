@@ -20,7 +20,7 @@ async function resetSettings(page: Page): Promise<void> {
   expect(response.ok()).toBe(true);
 }
 
-/** 运营后台：主人从全站导航的「运维」组进入，管用户、看机器、改设置，每一步都进审计。 */
+/** 运营后台：主人从「更多」进入，管用户、看机器、改设置，每一步都进审计。 */
 test("主人在后台停用并启用一个成员、关开注册，审计里都有记录", async ({
   page,
   baseURL,
@@ -42,11 +42,9 @@ test("主人在后台停用并启用一个成员、关开注册，审计里都�
 
   try {
     await page.goto("/");
-    // 全站导航把运营后台放在「运维」组（#221 之前它在账号菜单里）
-    await page
-      .getByRole("navigation", { name: "全站导航" })
-      .getByRole("link", { name: "运营后台" })
-      .click();
+    // 「更多」里的系统组进入运营后台
+    await page.getByTestId("shell-more").click();
+    await page.getByTestId("nav-admin").click();
     await expect(page.getByRole("heading", { name: "概览" })).toBeVisible();
     await expect(page.getByText("在线机器")).toBeVisible();
 
@@ -85,11 +83,9 @@ test("主人在后台停用并启用一个成员、关开注册，审计里都�
         .getByRole("button", { name: "停用" }),
     ).toHaveCount(0);
 
-    // 机器：不再占后台分页，全站导航的「机器」是它的家
-    await page
-      .getByRole("navigation", { name: "全站导航" })
-      .getByRole("link", { name: "机器" })
-      .click();
+    // 机器：不再占后台分页，从「更多」里的环境组进入
+    await page.getByTestId("shell-more").click();
+    await page.getByTestId("nav-machines").click();
     await expect(page).toHaveURL(/#\/machines$/);
     const localRow = page.getByTestId("machine-row").filter({ hasText: "本机" });
     await expect(localRow.first()).toBeVisible();
@@ -102,7 +98,7 @@ test("主人在后台停用并启用一个成员、关开注册，审计里都�
     await expect(page.getByTestId("machine-update")).toContainText("和 hub 同源");
     await expect(page.getByTestId("machine-update-button")).toHaveCount(0);
 
-    // harness 就绪：本机列出各 harness；「重新检测」真的发到 Worker（202），不报「不在线」
+    // 本机列出各 harness（pi 未安装也列出）；「重新检测」真的发到 Worker（202），不报「不在线」
     await page.getByTestId("worker-tab-agent").click();
     await expect(page.getByTestId("worker-harnesses")).toContainText("pi");
     const probed = page.waitForResponse((r) => /\/api\/workers\/[^/]+\/probe$/.test(r.url()));
@@ -112,10 +108,8 @@ test("主人在后台停用并启用一个成员、关开注册，审计里都�
     await expect(page.getByTestId("worker-harnesses")).not.toContainText("不在线");
 
     // 平台设置并进了概览底部（后台不再有「设置」分页），开关还是原来的 role=switch
-    await page
-      .getByRole("navigation", { name: "全站导航" })
-      .getByRole("link", { name: "运营后台" })
-      .click();
+    await page.getByTestId("shell-more").click();
+    await page.getByTestId("nav-admin").click();
     await page.getByRole("link", { name: "概览" }).click();
     const open = page.getByRole("switch", { name: /开放注册/ });
     await expect(open).toBeChecked();

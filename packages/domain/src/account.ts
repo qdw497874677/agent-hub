@@ -232,6 +232,8 @@ export type AuditAction =
   | 'runtime.install'
   | 'runtime.uninstall'
   | 'runtime.switch'
+  | 'runtime.asset.install_requested'
+  | 'runtime.asset.install_observed'
   | 'runtime.component.install'
   | 'runtime.component.uninstall'
   | 'bundle.submit'
