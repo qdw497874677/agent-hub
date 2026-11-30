@@ -4,7 +4,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, assetsApi } from '../api.ts';
 import type { AssetsOverviewDto, GitScanDto } from '../api.ts';
 import { DialogShell, PRIMARY_BUTTON, SECONDARY_BUTTON } from '../dialog-shell.tsx';
-import { INPUT, SMALL, DANGER, at, errorText, Section, Panel, Empty, useAdminAction } from './shared.tsx';
+import { INPUT, SMALL, at, errorText, useAdminAction } from './shared.tsx';
+import { ManagementSection as Section, ManagementPanel as Panel, ManagementStatus as Empty, managementField, managementAction, managementDanger, managementPrimary, managementRow } from '../../ui/management.tsx';
 import { encodeFiles, formatBytes, readPicked, type PickedFile } from './asset-files.ts';
 import { MAX_BATCH_ITEMS, combineGitBatch, parseGitBatch, type BatchCombined, type BatchLine } from './asset-git-batch.ts';
 import { AssetSets } from './asset-sets.tsx';
@@ -75,7 +76,7 @@ export function Assets() {
       <Section
         title="资产"
         aside={
-          <button data-testid="asset-add" className={PRIMARY_BUTTON} onClick={() => setAdding(true)}>
+          <button data-testid="asset-add" className={managementPrimary} onClick={() => setAdding(true)}>
             添加
           </button>
         }
@@ -88,7 +89,7 @@ export function Assets() {
               .map((asset, index) => (
                 <span key={asset.id}>
                   {index > 0 ? '、' : ''}
-                  <button className="text-link underline-offset-2 hover:underline" onClick={() => setDiffing(asset)}>
+                  <button className="min-h-[44px] min-w-[44px] px-1 text-link underline-offset-2 [overflow-wrap:anywhere] hover:underline md:pointer-fine:min-h-0 md:pointer-fine:min-w-0" onClick={() => setDiffing(asset)}>
                     {asset.name}
                   </button>
                 </span>
@@ -103,7 +104,7 @@ export function Assets() {
             className="mb-3 flex flex-wrap items-center gap-2 rounded-sm border border-warning/60 px-3 py-2 text-meta text-secondary"
           >
             只看「<span className="break-all text-primary">{focus}</span>」
-            <button className={SMALL} onClick={() => setFocus(null)}>
+            <button className={managementAction} onClick={() => setFocus(null)}>
               显示全部
             </button>
           </div>
@@ -122,7 +123,7 @@ export function Assets() {
               ))}
             </ul>
           ) : (
-            <Empty text={overview.isLoading ? '载入中…' : focus === null ? '还没有资产。' : `没有叫「${focus}」的资产。`} />
+            <Empty text={overview.isLoading ? '载入中…' : overview.isError ? '资产读取失败' : focus === null ? '还没有资产。' : `没有叫「${focus}」的资产。`} state={overview.isLoading ? 'loading' : overview.isError ? 'error' : 'empty'} />
           )}
         </Panel>
       </Section>
@@ -138,11 +139,11 @@ export function Assets() {
                   <li
                     key={worker.workerId}
                     data-testid="asset-sync"
-                    className="flex items-start gap-2 border-b border-hair px-3 py-2.5 last:border-b-0"
+                    className={`${managementRow} flex items-start gap-2`}
                   >
                     <span className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${TONE[status.tone]}`} />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-body text-primary">{worker.label}</p>
+                      <p className="text-body text-primary [overflow-wrap:anywhere]">{worker.label}</p>
                       <p className={`break-words text-meta ${status.tone === 'bad' ? 'text-rust' : 'text-tertiary'}`}>
                         {worker.assetIds.length} 项已分配 · {status.text}
                       </p>
@@ -152,7 +153,7 @@ export function Assets() {
               })}
             </ul>
           ) : (
-            <Empty text="还没有机器" />
+            <Empty text={overview.isLoading ? '正在读取机器…' : overview.isError ? '机器同步状态读取失败' : '还没有机器'} state={overview.isLoading ? 'loading' : overview.isError ? 'error' : 'empty'} />
           )}
         </Panel>
       </Section>
@@ -189,16 +190,16 @@ function AssetItem({
   const upgradable = asset.latest !== asset.pinned;
   const error = install.error ?? refresh.error ?? remove.error;
   return (
-    <li data-testid="asset-item" data-name={asset.name} className="border-b border-hair px-3 py-3 last:border-b-0">
+    <li data-testid="asset-item" data-name={asset.name} className={managementRow}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="rounded border border-strong px-1.5 text-meta text-secondary">{KIND_TEXT[asset.kind]}</span>
-        <span className="min-w-0 truncate text-body font-medium text-primary">{asset.name}</span>
+        <span className="min-w-0 text-body font-medium text-primary [overflow-wrap:anywhere]">{asset.name}</span>
         <ScopeBadge projectId={asset.projectId} />
         {asset.source.type === 'builtin' ? <BuiltinBadge version={asset.source.version} /> : null}
         {upgradable ? (
           <button
             data-testid="asset-upgrade"
-            className="rounded border border-strong px-1.5 text-meta text-primary hover:bg-action hover:text-action-fg"
+            className={managementAction}
             onClick={onDiff}
           >
             有新版本 · 查看并升级
@@ -227,7 +228,7 @@ function AssetItem({
               aria-pressed={on}
               disabled={install.isPending}
               title={on ? (synced ? '已同步到这台机器；点一下卸载' : '已分配，等待同步；点一下卸载') : '点一下装到这台机器'}
-              className={`flex max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-meta transition-colors ${
+              className={`flex min-h-[44px] min-w-[44px] max-w-full items-center gap-1.5 rounded-full border px-2.5 py-1 text-meta transition-colors md:pointer-fine:min-h-[30px] ${
                 on ? 'border-fg/40 bg-selected text-primary' : 'border-hair text-tertiary hover:border-strong hover:text-secondary'
               } ${worker.state === 'online' ? '' : 'opacity-60'}`}
               onClick={() => install.mutate({ workerId: worker.workerId, installed: !on })}
@@ -235,20 +236,20 @@ function AssetItem({
               <span
                 className={`h-1.5 w-1.5 shrink-0 rounded-full ${on ? (synced ? 'bg-sage' : 'bg-accent animate-pulse') : 'bg-strong'}`}
               />
-              <span className="truncate">{worker.label}</span>
+              <span className="min-w-0 text-left [overflow-wrap:anywhere]">{worker.label}</span>
             </button>
           );
         })}
       </div>
       )}
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <button className={SMALL} onClick={onBrowse}>
+        <button className={managementAction} onClick={onBrowse}>
           版本与文件
         </button>
         {asset.source.type === 'git' ? (
           <button
             data-testid="asset-check"
-            className={SMALL}
+            className={managementAction}
             disabled={refresh.isPending}
             onClick={() => refresh.mutate(undefined)}
           >
@@ -256,7 +257,7 @@ function AssetItem({
           </button>
         ) : (
           <>
-            <button className={SMALL} disabled={refresh.isPending} onClick={() => upload.current?.click()}>
+            <button className={managementAction} disabled={refresh.isPending} onClick={() => upload.current?.click()}>
               {refresh.isPending ? '上传中…' : '上传新版本'}
             </button>
             <input
@@ -277,7 +278,7 @@ function AssetItem({
         {note ? <span className="text-meta text-tertiary">{note}</span> : null}
         <span className="flex-1" />
         <button
-          className={DANGER}
+          className={managementDanger}
           disabled={remove.isPending}
           onClick={() => {
             if (window.confirm(`删除「${asset.name}」？已装的机器会在下次同步时把它移除。`)) remove.mutate(undefined);
@@ -1029,20 +1030,20 @@ function Secrets() {
                 key={row.name}
                 data-testid="asset-secret"
                 data-name={row.name}
-                className="flex flex-wrap items-center gap-2 border-b border-hair px-3 py-2.5 last:border-b-0"
+                className={`${managementRow} flex flex-wrap items-center gap-2`}
               >
-                <code className="text-body text-primary">{row.name}</code>
-                <span className={`text-meta ${row.missing ? 'text-rust' : 'text-tertiary'}`}>
+                <code className="text-body text-primary [overflow-wrap:anywhere]">{row.name}</code>
+                <span className={`text-meta [overflow-wrap:anywhere] ${row.missing ? 'text-rust' : 'text-tertiary'}`}>
                   {row.missing ? '未设置' : `已设置 · ${at(row.updatedAt)}`}
                   {row.usedBy.length ? ` · 用于 ${row.usedBy.join('、')}` : ' · 没有资产在用'}
                 </span>
                 <span className="flex-1" />
-                <button className={SMALL} onClick={() => setName(row.name)}>
+                <button className={managementAction} onClick={() => setName(row.name)}>
                   {row.missing ? '设置' : '替换'}
                 </button>
                 {row.missing ? null : (
                   <button
-                    className={DANGER}
+                    className={managementDanger}
                     disabled={remove.isPending}
                     onClick={() => {
                       if (window.confirm(`删除密钥 ${row.name}？用到它的 MCP 服务器在新会话里会被跳过。`)) remove.mutate(row.name);
@@ -1055,12 +1056,12 @@ function Secrets() {
             ))}
           </ul>
         ) : (
-          <Empty text={secrets.isLoading ? '载入中…' : '还没有密钥。'} />
+          <Empty text={secrets.isLoading ? '载入中…' : secrets.isError ? '密钥列表读取失败' : '还没有密钥。'} state={secrets.isLoading ? 'loading' : secrets.isError ? 'error' : 'empty'} />
         )}
-        <div className="flex flex-wrap gap-2 border-t border-hair px-3 py-2.5">
+        <div className="flex flex-wrap gap-2 border-t border-hair px-3 py-2.5 md:px-4">
           <input
             data-testid="secret-name"
-            className={`${INPUT} w-48! font-mono`}
+            className={`${managementField} min-w-0 flex-[1_1_150px] font-mono`}
             placeholder="名字，如 GITHUB_TOKEN"
             value={name}
             onChange={(event) => setName(event.target.value.trim().toUpperCase())}
@@ -1069,12 +1070,12 @@ function Secrets() {
             data-testid="secret-value"
             type="password"
             autoComplete="new-password"
-            className={`${INPUT} min-w-0 flex-1`}
+            className={`${managementField} min-w-0 flex-[1_1_180px]`}
             placeholder="值（保存后不可再查看）"
             value={value}
             onChange={(event) => setValue(event.target.value)}
           />
-          <button data-testid="secret-save" className={PRIMARY_BUTTON} disabled={!name || !value || save.isPending} onClick={submit}>
+          <button data-testid="secret-save" className={managementPrimary} disabled={!name || !value || save.isPending} onClick={submit}>
             保存
           </button>
         </div>

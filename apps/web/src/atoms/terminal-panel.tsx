@@ -406,7 +406,7 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
     state.phase === 'reconnecting' || state.phase === 'closed' || state.phase === 'failed' || (state.phase === 'exited' && !socketPath);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-canvas" data-testid="terminal-pane">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas" data-testid="terminal-pane">
       <div ref={hostRef} className="terminal-host min-h-0 min-w-0 flex-1 overflow-hidden px-2 py-1.5" />
       {/* 按键条是独立一块（不是盖在 xterm 上）：xterm 少几行，末行永远露得出来。只在粗指针出现。 */}
       {coarse ? (
@@ -422,10 +422,10 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
                 type="button"
                 data-testid={`terminal-key-${key.id}`}
                 aria-pressed={key.id === 'ctrl' ? ctrlArmed : undefined}
-                className={`flex h-[44px] min-w-[44px] shrink-0 select-none items-center justify-center rounded-sm border px-3 font-mono text-body leading-none ${
+                className={`flex h-[44px] min-w-[44px] shrink-0 select-none items-center justify-center rounded-md border px-3 font-mono text-body leading-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
                   armed
                     ? 'border-action bg-action text-action-fg'
-                    : 'border-strong bg-card text-secondary active:border-strong active:text-primary'
+                    : 'border-hair bg-card text-secondary hover:bg-hover active:border-strong active:text-primary'
                 }`}
                 // 按下只做 preventDefault：一夺焦软键盘就收起来，终端也跟着失去光标。
                 // 发货放在 click 上——横着拖动按键条是滚动，不能一路把 Esc/Tab 敲出去。
@@ -449,7 +449,7 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
       ) : null}
       <div
         data-testid="terminal-status"
-        className="flex h-8 shrink-0 items-center gap-2 border-t border-hair bg-panel px-2.5 text-meta"
+        className="flex min-h-8 shrink-0 items-center gap-2 border-t border-hair bg-panel px-2.5 text-meta"
       >
         <span
           aria-hidden="true"
@@ -469,7 +469,7 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
           <button
             type="button"
             data-testid="terminal-reconnect"
-            className="ml-auto h-6 shrink-0 rounded-sm border border-strong px-2 text-meta text-primary hover:border-strong hover:text-primary"
+            className="ml-auto min-h-8 shrink-0 rounded-md px-2 text-meta text-link hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]"
             onClick={() => restartRef.current(state.phase === 'exited')}
           >
             {retryLabel}

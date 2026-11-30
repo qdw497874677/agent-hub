@@ -49,7 +49,7 @@ function agentBlock(worker: WorkerInfoDto | undefined, agent: AgentOffer | undef
   return undefined;
 }
 
-export function useHandoffCandidates(session: SessionDto, projectId: string, conflict?: string): { alternatives: SessionModelScope[]; note: string; dialog: ReactNode } {
+export function useHandoffCandidates(session: SessionDto, projectId: string, conflict?: string): { alternatives: SessionModelScope[]; notice?: SessionModelScope['notice']; dialog: ReactNode } {
   const workers = useWorkers();
   const account = useAccount();
   const worker = resolveWorker(workers.list, session.workerId);
@@ -86,7 +86,7 @@ export function useHandoffCandidates(session: SessionDto, projectId: string, con
     return {
       id: agent.agentId,
       label: canvas?.agents.find((item) => item.id === agent.agentId)?.label ?? agent.agentId,
-      note: unavailable ?? `当前会话不能更换 Agent；${HANDOFF_ACTION}。`,
+      notice: unavailable ? { text: unavailable, warning: true } : undefined,
       unavailable: !!unavailable,
       rows: [...new Set(agent.models)].filter((model) => model && modelScope(model).kind === 'native').map((model) => ({
         id: model, label: model, source: '本机', detail: HANDOFF_ACTION, unavailable,
@@ -142,8 +142,12 @@ export function useHandoffCandidates(session: SessionDto, projectId: string, con
       <div className="flex flex-wrap justify-end gap-2"><button className={SECONDARY_BUTTON} disabled={busy} onClick={() => setTarget(null)}>取消</button><button className={PRIMARY_BUTTON} disabled={busy || !!blocked} onClick={() => void confirm()}>{busy ? '正在确认…' : error ? '再次确认' : '确认新建会话'}</button></div>
     </div>
   </DialogShell> : null;
-  const note = workers.loading ? '正在读取当前机器的 Agent 和模型…' : workers.failed ? '无法读取当前机器的 Agent 和模型' : !worker ? '无法确认当前会话所在机器' : worker.state !== 'online' ? '当前机器离线' : !worker.agentModels ? '当前机器尚未提供 Agent 模型清单' : sourceBlock ?? (alternatives.length === 0 ? '这台机器没有其他可浏览的 Agent' : '换 Agent 会新建会话，需另行确认。');
-  return { alternatives, note, dialog };
+  const notice = workers.loading ? { text: '正在读取清单…' }
+    : workers.failed ? { text: '无法读取机器的 Agent 和模型', warning: true }
+    : !worker ? { text: '无法确认会话机器', warning: true }
+    : worker.state !== 'online' ? { text: '当前机器离线', warning: true }
+    : !worker.agentModels ? { text: '机器未提供 Agent 清单' } : undefined;
+  return { alternatives, notice, dialog };
 }
 
 type FirstAttempt = { clientMessageId: string; withHistory: boolean; salt: string; digest: string | null };

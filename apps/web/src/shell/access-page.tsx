@@ -4,7 +4,8 @@ import { api, mcpAccessApi, tokensApi, type ApiScopeDto, type ApiTokenDto } from
 import { useAccount } from './auth.tsx';
 import { AppShell, PageBody, PageHeader } from './page-shell.tsx';
 import { PRIMARY_BUTTON } from './dialog-shell.tsx';
-import { INPUT, SMALL, DANGER, at, errorText, Section, Panel, Empty } from './admin/shared.tsx';
+import { at, errorText } from './admin/shared.tsx';
+import { managementAction as SMALL, managementDanger as DANGER, managementField, managementRow, ManagementSection as Section, ManagementPanel as Panel, ManagementStatus as Empty } from '../ui/management.tsx';
 import { McpGuidePanel } from './mcp-guide.tsx';
 import { EXPIRY, SCOPES } from './tokens-dialog.tsx';
 import { maskToken, mcpGuide } from '../atoms/mcp-guide.ts';
@@ -20,6 +21,7 @@ const day = (ms: number) => new Date(ms).toLocaleDateString('zh-CN', { year: 'nu
  * 测试连接、令牌列表（最近使用、能用几个工具、调用记录、轮换、吊销后记录保留）。
  */
 const KEY = ['api-tokens'] as const;
+const INPUT = `${managementField} w-full`;
 
 function CliGuide() {
   const location = window.location;
@@ -82,7 +84,7 @@ function WritesSwitch() {
           aria-checked={data.readOnly}
           data-testid="access-writes-toggle"
           disabled={set.isPending}
-          className={`rounded-full border px-3 py-1 text-meta ${data.readOnly ? 'border-strong bg-card text-primary' : 'border-hair text-secondary'}`}
+          className={`${SMALL} rounded-full ${data.readOnly ? 'border-strong bg-selected text-primary' : ''}`}
           onClick={() => set.mutate(!data.readOnly)}
         >
           {data.readOnly ? '开' : '关'}
@@ -209,7 +211,7 @@ function CreateForm({ onCreated }: { onCreated: (token: string) => void }) {
             aria-checked={preset === p.id}
             data-testid="token-preset"
             data-preset={p.id}
-            className={`rounded-sm border px-2 py-1.5 text-left ${preset === p.id ? 'border-strong bg-card' : 'border-hair hover:border-strong'}`}
+            className={`min-h-[44px] rounded-control border px-2 py-1.5 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${preset === p.id ? 'border-strong bg-selected' : 'border-hair hover:bg-hover'}`}
             onClick={() => choose(p.id)}
           >
             <span className="block text-meta text-primary">{p.label}</span>
@@ -266,7 +268,7 @@ function CreateForm({ onCreated }: { onCreated: (token: string) => void }) {
                   key={project.id}
                   aria-pressed={on}
                   data-testid="token-project"
-                  className={`rounded-full border px-2.5 py-1 text-meta ${on ? 'border-strong bg-card text-primary' : 'border-hair text-tertiary'}`}
+                  className={`${SMALL} rounded-full ${on ? 'border-strong bg-selected text-primary' : ''}`}
                   onClick={() => setPicked((old) => (on ? old.filter((id) => id !== project.id) : [...old, project.id]))}
                 >
                   {project.name}
@@ -282,7 +284,7 @@ function CreateForm({ onCreated }: { onCreated: (token: string) => void }) {
       </div>
       <label className="flex items-center gap-2 text-meta text-secondary">
         有效期
-        <select aria-label="有效期" className="flex-1 rounded-sm border border-hair bg-card px-2 py-1.5 text-primary" value={days} onChange={(e) => setDays(Number(e.target.value))}>
+        <select aria-label="有效期" className={`${managementField} min-w-0 flex-1`} value={days} onChange={(e) => setDays(Number(e.target.value))}>
           {EXPIRY.map((option) => (
             <option key={option.days} value={option.days}>
               {option.label}
@@ -316,7 +318,7 @@ function TokenRow({ token, projectName, onRotated }: { token: ApiTokenDto; proje
   const revoked = token.revokedAt !== null;
   const scope = token.projectIds?.length ? `限 ${token.projectIds.map(projectName).join('、')}` : '所有项目';
   return (
-    <li data-testid="token-row" data-token-name={token.name} data-revoked={revoked ? 'true' : undefined} className="border-b border-hair px-3 py-2.5 last:border-0">
+    <li data-testid="token-row" data-token-name={token.name} data-revoked={revoked ? 'true' : undefined} className={managementRow}>
       <div className="flex flex-wrap items-center gap-2">
         <span className={`min-w-0 truncate text-body ${revoked ? 'text-tertiary line-through' : 'text-primary'}`}>{token.name}</span>
         {token.kind === 'service' ? <span className="rounded-sm border border-hair px-1.5 py-0.5 text-[11px] text-secondary">服务账号</span> : null}
@@ -419,8 +421,11 @@ export function AccessPage() {
           </Section>
           <Section title={`令牌（${active.length}）`}>
             <Panel>
+              {list.isError && list.data ? <Empty state="error" text={errorText(list.error)} /> : null}
               {list.isPending ? (
-                <Empty text="加载中…" />
+                <Empty state="loading" text="加载中…" />
+              ) : list.isError && !list.data ? (
+                <Empty state="error" text={errorText(list.error)} />
               ) : active.length === 0 ? (
                 <Empty text="还没有令牌。" />
               ) : (
@@ -433,7 +438,7 @@ export function AccessPage() {
             </Panel>
             {revoked.length ? (
               <div className="mt-2">
-                <button className="text-meta text-tertiary hover:text-secondary" data-testid="access-show-revoked" onClick={() => setShowRevoked((v) => !v)}>
+                <button className={SMALL} data-testid="access-show-revoked" onClick={() => setShowRevoked((v) => !v)}>
                   {showRevoked ? '收起已吊销' : `已吊销（${revoked.length}）`}
                 </button>
                 {showRevoked ? (

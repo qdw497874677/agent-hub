@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import { createPortal } from 'react-dom';
-import { useNarrow } from '../shell/device.ts';
-import { useModalFocus } from '../shell/focus-trap.ts';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { Popover as BasePopover } from '@base-ui/react/popover';
+import { coarsePointer } from '../shell/device.ts';
+import { Icon } from './icons.tsx';
+import { SessionAgentMark } from './session-agent-mark.tsx';
 
 export interface SessionModelRow {
   readonly id: string;
@@ -18,16 +19,16 @@ export interface SessionModelScope {
   readonly id: string;
   readonly label: string;
   readonly rows: readonly SessionModelRow[];
-  readonly note?: string;
+  readonly notice?: { readonly text: string; readonly detail?: string; readonly warning?: boolean };
   readonly unavailable?: boolean;
 }
 
-interface Props {
+export interface SessionModelPickerProps {
   readonly current: SessionModelScope;
   readonly currentModel: string;
-  readonly next?: string;
+  readonly next?: { readonly text: string; readonly target: string };
   readonly alternatives: readonly SessionModelScope[];
-  readonly catalogNote?: string;
+  readonly catalogNotice?: SessionModelScope['notice'];
   readonly pending: boolean;
   readonly className?: string;
   readonly disabled?: boolean;
@@ -36,187 +37,173 @@ interface Props {
 const FOCUS = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring';
 const UNKNOWN = '当前模型未确认';
 
-export function SessionModelPicker({ current, currentModel, next, alternatives, catalogNote, pending, className = '', disabled }: Props) {
+type Panel = typeof import('./session-model-picker-panel.tsx');
+let loadedPanel: Panel | undefined;
+let panelRequest: Promise<Panel> | undefined;
+
+function loadPanel() {
+  return panelRequest ??= import('./session-model-picker-panel.tsx').then((module) => {
+    loadedPanel = module;
+    return module;
+  }, (error: unknown) => {
+    panelRequest = undefined;
+    throw error;
+  });
+}
+
+function preloadPanel() {
+  if (!loadedPanel) void loadPanel().catch(() => undefined);
+}
+
+function visible(element: HTMLElement | null | undefined): element is HTMLElement {
+  if (!element?.isConnected || element.checkVisibility?.() === false
+    || element.closest('[inert]') || element.matches(':disabled')) return false;
+  const { top, right, bottom, left, width, height } = element.getBoundingClientRect();
+  const clip = element.closest('.react-flow')?.getBoundingClientRect();
+  const viewport = window.visualViewport;
+  const x = viewport?.offsetLeft ?? 0, y = viewport?.offsetTop ?? 0;
+  return width > 0 && height > 0 && bottom > Math.max(y, clip?.top ?? y) && right > Math.max(x, clip?.left ?? x)
+    && top < Math.min(y + (viewport?.height ?? innerHeight), clip?.bottom ?? Infinity)
+    && left < Math.min(x + (viewport?.width ?? innerWidth), clip?.right ?? Infinity);
+}
+
+function fallbackFocus(scope?: Element | null) {
+  const local = scope?.querySelector<HTMLElement>('[data-model-picker-focus-fallback]');
+  if (visible(local)) return local;
+  return [...document.querySelectorAll<HTMLElement>('[data-testid="view-switch"] [aria-pressed="true"], [aria-label="全局菜单"]')]
+    .find(visible);
+}
+
+export function SessionModelPicker({ current, currentModel, next, alternatives, catalogNotice, pending, className = '', disabled }: SessionModelPickerProps) {
   const [open, setOpen] = useState(false);
+  const [touch, setTouch] = useState(false);
+  const [module, setModule] = useState(loadedPanel);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const loadStatusId = useId();
+  const actions = useRef<BasePopover.Root.Actions>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const id = useId();
+  const panel = useRef<HTMLDivElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const origin = useRef<Element | null>(null);
+  const anchorVisible = useRef(true);
+  const selection = useRef<SessionModelRow | null>(null);
   const title = current.rows.find((row) => row.id === currentModel)?.label ?? currentModel;
   const short = title.slice(title.lastIndexOf('/') + 1) || UNKNOWN;
-  const close = useCallback(() => {
-    setOpen(false);
-    trigger.current?.focus({ preventScroll: true });
-  }, []);
-  return <>
-    <button ref={trigger} type="button" className={`flex min-w-0 items-center justify-between gap-1 text-left ${FOCUS} ${className}`}
-      data-testid="session-model-trigger" aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? id : undefined}
-      aria-label={`Agent 与模型：${current.label} · ${title || UNKNOWN}${pending ? '（切换中…）' : ''}`}
-      aria-busy={pending || undefined} disabled={disabled}
-      title={`${current.label} · ${title || UNKNOWN}`}
-      onClick={(event) => { event.stopPropagation(); if (open) close(); else setOpen(true); }}
-      onDoubleClick={(event) => event.stopPropagation()}>
-      <span className="min-w-0 truncate">{current.label} · {short}{pending ? ' · 切换中…' : ''}</span>
-      <span aria-hidden className="shrink-0 text-tertiary">▾</span>
-    </button>
-    {open ? createPortal(<PickerPanel key={current.id} id={id} current={current} currentModel={currentModel} next={next}
-      alternatives={alternatives} catalogNote={catalogNote} pending={pending} trigger={trigger} close={close} />, document.body) : null}
-  </>;
-}
-
-function ModalTabOrder({ panel }: { panel: RefObject<HTMLElement | null> }) {
-  useModalFocus(panel, { initial: false, restore: false });
-  return null;
-}
-
-function PickerPanel({ id, current, currentModel, next, alternatives, catalogNote, trigger, close }: Props & {
-  id: string;
-  trigger: RefObject<HTMLButtonElement | null>;
-  close: () => void;
-}) {
-  const mobile = useNarrow();
-  const panel = useRef<HTMLElement>(null);
-  const search = useRef<HTMLInputElement>(null);
-  const results = useRef<HTMLDivElement>(null);
-  const [browsingId, setBrowsingId] = useState(current.id);
-  const [query, setQuery] = useState('');
-  const chosen = alternatives.find((scope) => scope.id === browsingId);
-  const scope = chosen ?? current;
-  const filter = (browsingId === scope.id ? query : '').trim().toLowerCase();
-  const rows = scope.rows.filter((row) => !filter || [row.label, row.source, row.id, ...(row.keywords ?? [])].some((text) => text.toLowerCase().includes(filter)));
-  const active = current.rows.find((row) => row.id === currentModel);
+  const Body = module?.PickerPanel;
+  const Content = module?.PopoverContent;
+  const loading = open && !module;
+  const loadStatus = loading ? '正在载入模型选择器…'
+    : loadFailed ? '模型选择器未载入。请先保留草稿，再刷新页面重试。' : '';
 
   useLayoutEffect(() => {
-    // On phones opening the sheet must not summon the keyboard.
-    (mobile ? panel.current : search.current)?.focus({ preventScroll: true });
-  }, [mobile]);
-  useLayoutEffect(() => { if (results.current) results.current.scrollTop = 0; }, [filter, scope.id]);
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault();
-      event.stopPropagation();
-      close();
-    };
-    const outside = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!panel.current?.contains(target) && !trigger.current?.contains(target)) close();
-    };
-    document.addEventListener('keydown', onKey, true);
-    if (!mobile) document.addEventListener('pointerdown', outside, true);
+    if (!loading) return;
+    if (disabled) { setOpen(false); return; }
+    let active = true;
+    const leave = () => setOpen(false);
+    const focusMoved = (event: FocusEvent) => { if (event.target !== trigger.current) leave(); };
+    document.addEventListener('focusin', focusMoved);
+    window.addEventListener('blur', leave);
+    // Import can outlive this intent or composer. Its result never opens a picker.
+    void loadPanel().then(
+      (ready) => {
+        if (!active) return;
+        if (visible(trigger.current)) setModule(ready);
+        else setOpen(false);
+      },
+      () => { if (active) { setLoadFailed(true); setOpen(false); } },
+    );
     return () => {
-      document.removeEventListener('keydown', onKey, true);
-      document.removeEventListener('pointerdown', outside, true);
+      active = false;
+      document.removeEventListener('focusin', focusMoved);
+      window.removeEventListener('blur', leave);
     };
-  }, [close, mobile, trigger]);
+  }, [loading, disabled]);
 
-  const geometry = usePickerGeometry(trigger, mobile);
-  const clear = () => { setQuery(''); search.current?.focus(); };
-  return <>
-    {mobile ? <><div aria-hidden className="fixed inset-0 z-[70] bg-black/45" onPointerDown={close} /><ModalTabOrder panel={panel} /></> : null}
-    <section ref={panel} id={id} role="dialog" aria-modal={mobile || undefined} aria-labelledby={`${id}-heading`} tabIndex={-1}
-      data-testid="session-model-picker" style={geometry}
-      className={`fixed z-[71] flex flex-col overflow-hidden border border-strong bg-overlay text-primary shadow-overlay outline-none ${mobile ? 'rounded-t-xl pb-[env(safe-area-inset-bottom)]' : 'rounded-lg'}`}
-      onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-hair px-3">
-        <h2 id={`${id}-heading`} className="text-sub font-semibold">选择 Agent 与模型</h2>
-        <button type="button" aria-label="关闭" onClick={close} className={`grid size-[44px] shrink-0 place-items-center rounded-sm text-lg text-secondary hover:bg-hover hover:text-primary ${FOCUS}`}>×</button>
-      </header>
-      <div className={`grid min-h-0 flex-1 ${mobile ? 'grid-rows-[auto_minmax(0,1fr)]' : 'grid-cols-[10rem_minmax(0,1fr)]'}`}>
-        <div role="group" aria-label="浏览 Agent"
-          className={mobile ? 'flex min-w-0 gap-1 overflow-x-auto overscroll-x-contain border-b border-hair px-2 py-1' : 'min-h-0 space-y-1 overflow-y-auto overscroll-contain border-r border-hair p-2'}>
-          {!mobile ? <p aria-hidden className="px-2 py-1 text-meta text-tertiary">Agent</p> : null}
-          {[current, ...alternatives].map((agent) => (
-             <button key={agent.id} type="button" aria-pressed={agent.id === scope.id}
-               onClick={() => { if (agent.id !== scope.id) { setBrowsingId(agent.id); setQuery(''); } }}
-               onFocus={(event) => event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })}
-               className={`flex min-h-[44px] min-w-[44px] items-center gap-2 rounded-md px-2 text-left text-meta hover:bg-hover ${FOCUS} ${mobile ? 'max-w-[200px] shrink-0' : 'w-full'} ${agent.id === scope.id ? 'bg-selected text-primary' : 'text-secondary'}`}>
-               <span className="min-w-0 break-words font-medium">{agent.label}</span>
-               {agent.id === current.id ? <span className="shrink-0 text-tertiary">当前</span>
-                 : agent.unavailable ? <span aria-hidden className="shrink-0 text-tertiary">不可用</span> : null}
-            </button>
-          ))}
-        </div>
-        <div ref={results} className="min-h-0 min-w-0 overflow-y-auto overscroll-contain">
-          <div className="sticky top-0 z-10 flex gap-1 border-b border-hair bg-overlay px-2 py-1">
-            <input ref={search} type="search" aria-label={`搜索 ${scope.label} 的模型`} placeholder={`搜索 ${scope.label} 的模型…`}
-               className={`h-[44px] min-w-0 flex-1 rounded-md bg-transparent px-2 text-[16px] text-primary placeholder:text-tertiary md:text-sub ${FOCUS} [&::-webkit-search-cancel-button]:hidden`}
-              value={browsingId === scope.id ? query : ''} onChange={(event) => { setBrowsingId(scope.id); setQuery(event.target.value); }} />
-             <button type="button" onClick={clear} disabled={!query || browsingId !== scope.id} className={`min-h-[44px] min-w-[44px] shrink-0 rounded-md px-2 text-meta text-secondary enabled:hover:bg-hover disabled:text-tertiary ${FOCUS}`}>清空</button>
-          </div>
-          <div className="space-y-1 border-b border-hair px-3 py-2 text-meta text-secondary">
-            <p data-testid="session-model-current" className="break-words">当前会话：{current.label} · <strong className="font-medium text-primary">{active?.label ?? (currentModel || UNKNOWN)}</strong>{active ? ` · ${active.source}` : ''}</p>
-            {next ? <p className="break-words">{next}</p> : null}
-            {scope.note || catalogNote ? <p role="status">{scope.note ?? catalogNote}</p> : null}
-          </div>
-          <ul aria-label={`${scope.label} 的模型`} className="space-y-1 p-2">
-            {rows.map((row) => {
-              const isCurrent = scope.id === current.id && row.id === currentModel;
-              return <li key={row.id}>
-                <button type="button" aria-disabled={!isCurrent && !!row.unavailable || undefined}
-                  data-testid={row.newSession ? 'new-session-with-model' : 'session-model-row'}
-                   className={`flex min-h-[44px] w-full scroll-mt-[56px] items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left ${FOCUS} ${isCurrent ? 'bg-selected' : row.unavailable ? 'cursor-not-allowed' : 'hover:bg-hover'}`}
-                   onFocus={(event) => event.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' })}
-                  onClick={() => { if (!isCurrent && row.unavailable) return; close(); if (!isCurrent) row.select(); }}>
-                  <span className="min-w-0 space-y-0.5">
-                    <span className="block break-words text-sub font-medium text-primary">{row.label}</span>
-                    <span className="block break-all text-meta text-secondary">{row.source}{row.label !== row.id ? ` · ${row.id}` : ''}</span>
-                    {!isCurrent && (row.unavailable || row.detail) ? <span className="block break-words text-meta text-secondary">{row.unavailable ?? row.detail}</span> : null}
-                  </span>
-                  {isCurrent ? <span className="shrink-0 text-meta text-sage">当前 ✓</span>
-                    : row.newSession && !row.unavailable ? <span className="shrink-0 rounded border border-hair px-1 text-meta text-secondary">新建会话</span> : null}
-                </button>
-              </li>;
-            })}
-          </ul>
-           {!rows.length ? <p role="status" className="px-3 pb-3 text-sub text-secondary">{filter ? `${scope.label} 没有匹配的模型` : scope.note ? '没有可选模型' : '没有可用模型'}{filter ? <> · <button type="button" onClick={clear} className={`min-h-[44px] rounded-sm px-1 text-link underline ${FOCUS}`}>清空搜索</button></> : null}</p> : null}
-        </div>
-      </div>
-    </section>
-  </>;
-}
-
-function usePickerGeometry(trigger: RefObject<HTMLButtonElement | null>, mobile: boolean): CSSProperties | undefined {
-  const [geometry, setGeometry] = useState<CSSProperties>();
   useLayoutEffect(() => {
-    function place() {
-      const anchor = trigger.current?.getBoundingClientRect();
-      if (!anchor) return;
-      const vv = window.visualViewport;
-      const x = vv?.offsetLeft ?? 0, y = vv?.offsetTop ?? 0;
-      const width = vv?.width ?? window.innerWidth, height = vv?.height ?? window.innerHeight;
-      if (mobile) {
-        const size = Math.min(520, height * 0.88);
-        setGeometry({ left: x, top: y + height - size, width, height: size });
-        return;
-      }
-      const gap = 8;
-      const panelWidth = Math.min(568, width - gap * 2);
-      const above = anchor.top - y - gap * 2;
-      const below = y + height - anchor.bottom - gap * 2;
-      const preferAbove = above >= 400 || above >= below;
-      const room = preferAbove ? above : below;
-      const panelHeight = Math.min(400, height - gap * 2, Math.max(240, room));
-      const position = preferAbove ? anchor.top - gap - panelHeight : anchor.bottom + gap;
-      setGeometry({
-        left: Math.max(x + gap, Math.min(anchor.left, x + width - panelWidth - gap)),
-        top: Math.max(y + gap, Math.min(position, y + height - panelHeight - gap)),
-        width: panelWidth,
-        height: panelHeight
-      });
-    }
-    place();
-    const observer = new ResizeObserver(place);
-    if (trigger.current) observer.observe(trigger.current);
-    window.addEventListener('resize', place);
-    window.addEventListener('scroll', place, true);
-    window.visualViewport?.addEventListener('resize', place);
-    window.visualViewport?.addEventListener('scroll', place);
+    if (open || panel.current) return;
+    // Before the lazy Popup exists, there is no exit transition to release the Portal.
+    // Keep the touch backdrop through the dismissing gesture, not through the next tap.
+    const frame = requestAnimationFrame(() => actions.current?.unmount());
+    return () => cancelAnimationFrame(frame);
+  }, [open]);
+
+  useLayoutEffect(() => {
+    const anchor = trigger.current;
+    if (!open || !anchor) return;
+    const scope = origin.current;
+    // Base UI handles positioning; this observer only dismisses if the canvas anchor is clipped away.
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry?.isIntersecting) return;
+      anchorVisible.current = false;
+      setOpen(false);
+    });
+    observer.observe(anchor);
     return () => {
       observer.disconnect();
-      window.removeEventListener('resize', place);
-      window.removeEventListener('scroll', place, true);
-      window.visualViewport?.removeEventListener('resize', place);
-      window.visualViewport?.removeEventListener('scroll', place);
+      queueMicrotask(() => {
+        if (anchor.isConnected || document.activeElement !== document.body) return;
+        fallbackFocus(scope)?.focus({ preventScroll: true });
+      });
     };
-  }, [mobile, trigger]);
-  return geometry;
+  }, [open]);
+
+  const focusTarget = () => anchorVisible.current && visible(trigger.current) ? trigger.current : fallbackFocus(origin.current);
+
+  return <BasePopover.Root actionsRef={actions} open={open} onOpenChange={(nextOpen, details) => {
+    if (nextOpen) {
+      if (selection.current) { details.cancel(); return; }
+      anchorVisible.current = true;
+      origin.current = trigger.current?.closest('[data-model-picker-focus-scope]') ?? null;
+      setTouch('pointerType' in details.event && details.event.pointerType === 'touch');
+      setLoadFailed(false);
+      if (loadedPanel && !module) setModule(loadedPanel);
+    }
+    setOpen(nextOpen);
+  }} onOpenChangeComplete={(isOpen) => {
+    if (isOpen) return;
+    const row = selection.current;
+    selection.current = null;
+    if (!row) return;
+    // Present confirmation only after the picker releases focus. The existing dialog captures
+    // this target so cancelling it returns to the same composer, not to an unmounted list item.
+    if (row.newSession) focusTarget()?.focus({ preventScroll: true });
+    row.select();
+  }}>
+    <BasePopover.Trigger ref={trigger} type="button" className={`flex min-w-0 items-center gap-1.5 text-left max-md:min-h-[44px] max-md:min-w-[44px] [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] ${FOCUS} ${className}`}
+      data-testid="session-model-trigger"
+      aria-label={`Agent 与模型：${current.label} · ${title || UNKNOWN}${pending ? '（切换中…）' : ''}`}
+      aria-busy={pending || loading || undefined} aria-describedby={loadStatus ? loadStatusId : undefined} disabled={disabled}
+      title={loadStatus || `${current.label} · ${title || UNKNOWN}`}
+      onPointerEnter={(event) => { if (event.pointerType === 'mouse') preloadPanel(); }}
+      onPointerDown={preloadPanel}
+      onKeyDown={(event) => { if (loading && event.key === 'Tab') setOpen(false); }}
+      onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
+      <span className="flex shrink-0"><SessionAgentMark agentId={current.id} size={14} /></span>
+      <span className={`min-w-0 flex-1 truncate ${loadFailed ? 'text-warning' : ''}`}>{loadFailed ? '未载入' : short}</span>
+      {pending ? <span title="正在切换" className="shrink-0 text-warning"><Icon name="activity" size={13} /></span> : null}
+      {loadFailed ? <Icon name="warning" size={12} className="shrink-0 text-warning" />
+        : loading ? <Icon name="activity" size={12} className="shrink-0 text-secondary" />
+        : <Icon name="chevron-down" size={12} className="shrink-0 text-tertiary" />}
+    </BasePopover.Trigger>
+    <span id={loadStatusId} role="status" className="sr-only">{loadStatus}</span>
+    <BasePopover.Portal>
+      {/* The same transparent mask consumes an outside touch while the panel is downloading. */}
+      <BasePopover.Backdrop aria-hidden data-touch={touch || undefined}
+        className="pointer-events-none fixed inset-0 z-[70] touch-none data-[touch]:pointer-events-auto [@media(pointer:coarse)]:pointer-events-auto"
+        onClick={(event) => event.stopPropagation()} />
+      {Content && Body && <Content ref={panel} aria-label="选择 Agent 与模型" data-testid="session-model-picker"
+        initialFocus={(type) => ((type !== 'touch' && (type === 'keyboard' || !coarsePointer())) && search.current) || panel.current}
+        finalFocus={() => anchorVisible.current && visible(trigger.current) ? true : fallbackFocus(origin.current)}
+        className="grid w-[min(410px,calc(100vw-16px),var(--available-width))] grid-cols-[50px_minmax(0,1fr)] overflow-hidden"
+        onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
+        <Body key={current.id} current={current} currentModel={currentModel} next={next}
+          alternatives={alternatives} catalogNotice={catalogNotice} search={search}
+          close={() => setOpen(false)} select={(row) => {
+            if (selection.current) return;
+            selection.current = row;
+            setOpen(false);
+          }} />
+      </Content>}
+    </BasePopover.Portal>
+  </BasePopover.Root>;
 }

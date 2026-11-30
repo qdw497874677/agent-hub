@@ -4,7 +4,8 @@ import { adminApi, teamApi } from '../api.ts';
 import type { AdminUserDto } from '../api.ts';
 import { useAccount } from '../auth.tsx';
 import { VisitPanel } from '../team-roles.tsx';
-import { INPUT, SMALL, DANGER, at, errorText, Section, Panel, Empty, useAdminAction } from './shared.tsx';
+import { at, errorText, useAdminAction } from './shared.tsx';
+import { ManagementSection as Section, ManagementPanel as Panel, ManagementStatus as Empty, managementField, managementAction as SMALL, managementDanger as DANGER, managementRow } from '../../ui/management.tsx';
 
 export function Users() {
   const me = useAccount();
@@ -24,10 +25,10 @@ export function Users() {
     }
   );
   return (
-    <Section title="用户" aside={<span className="text-meta text-tertiary">{users.data?.length ?? 0} 人</span>}>
+    <Section title="用户" aside={users.data ? <span className="text-meta tabular-nums text-tertiary">{users.data.length} 人</span> : null}>
       <VisitPanel myTeamId={users.data?.find((user) => user.id === me?.id)?.teamId ?? null} />
       <input
-        className={`${INPUT} mb-2`}
+        className={`${managementField} mb-2 w-full`}
         placeholder="按邮箱或名字搜索"
         aria-label="搜索用户"
         value={q}
@@ -44,10 +45,10 @@ export function Users() {
             {users.data.map((user) => {
               const self = user.id === me?.id;
               return (
-                <li key={user.id} data-testid="admin-user" className="border-b border-hair px-3 py-2.5 last:border-b-0">
+                <li key={user.id} data-testid="admin-user" className={managementRow}>
                   <div className="flex flex-wrap items-baseline gap-x-2">
                     <span
-                      className={`min-w-0 truncate text-body ${user.disabled ? 'text-tertiary line-through' : 'text-primary'}`}
+                      className={`min-w-0 text-body [overflow-wrap:anywhere] ${user.disabled ? 'text-tertiary line-through' : 'text-primary'}`}
                     >
                       {user.email}
                     </span>
@@ -153,7 +154,7 @@ export function Users() {
             })}
           </ul>
         ) : (
-          <Empty text={users.isLoading ? '载入中…' : '没有匹配的用户'} />
+          <Empty text={users.isLoading ? '载入中…' : users.isError ? '用户列表读取失败' : '没有匹配的用户'} state={users.isLoading ? 'loading' : users.isError ? 'error' : 'empty'} />
         )}
       </Panel>
     </Section>

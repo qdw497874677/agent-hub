@@ -192,7 +192,7 @@ test('配置、归档和停止都在回执后立刻反馈，不被旧画布或�
     await modelButton.click();
     await expect(sheet).toBeVisible();
     await sheet.getByTestId('session-model-row').filter({ hasText: /^B/ }).click();
-    await expect(modelButton).toContainText('切换中…');
+    await expect(modelButton).toContainText('A');
     await expect(modelButton).toHaveAttribute('aria-busy', 'true');
     await expect(modelButton).toHaveAttribute('aria-label', /切换中…/);
     expect(heldModelCanvas.settled, '旧画布还按着').toBe(false);
@@ -220,7 +220,7 @@ test('配置、归档和停止都在回执后立刻反馈，不被旧画布或�
     await sheet.getByTestId('session-model-row').filter({ hasText: /^A/ }).click();
     await staleAck;
     await expect(modelButton).toHaveAttribute('aria-label', / · B$/);
-    await expect(modelButton).not.toContainText('切换中…');
+    await expect(modelButton).not.toHaveAttribute('aria-busy', 'true');
     await page.unroute('**/api/sessions/*/options');
 
     // —— 停止：先让这一轮真的跑起来并卡在 gate 里。

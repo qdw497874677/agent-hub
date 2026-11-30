@@ -57,6 +57,10 @@ async function expectAligned(row: Locator, label: string, touch: boolean, compac
     expect(b.left, `${label}：${b.name} 没超出底栏左边`).toBeGreaterThanOrEqual(rowBox.left - 1);
     expect(b.left + b.width, `${label}：${b.name} 没超出底栏右边`).toBeLessThanOrEqual(rowBox.right + 1);
   }
+  if (touch) for (const b of boxes.filter((box) => ['添加附件', '拍照', '发送', '中断'].includes(box.name))) {
+    expect(b.width, `${label}：${b.name} 触屏宽度至少 44px`).toBeGreaterThanOrEqual(44);
+    expect(b.height, `${label}：${b.name} 触屏高度至少 44px`).toBeGreaterThanOrEqual(44);
+  }
   if (touch) for (const b of options) expect(Math.abs(b.height - 44), `${label}：${b.name} 是 44px 触屏目标`).toBeLessThanOrEqual(0.5);
   const model = boxes.find((b) => b.name.startsWith('Agent 与模型：'));
   const effort = boxes.find((b) => b.name === '思考强度');
@@ -77,6 +81,23 @@ async function exercise(page: Page, scope: Locator, label: string, touch: boolea
   const attach = scope.getByRole('button', { name: '添加附件' });
   await expect(attach).toBeVisible({ timeout: 10_000 });
   const row = attach.locator('xpath=ancestor::*[@data-testid="composer-controls"][1]');
+  const lane = scope.getByTestId('composer-lane');
+  const surface = lane.getByTestId('composer-surface');
+  const log = scope.getByRole('log', { name: '会话记录' });
+  const [laneBox, surfaceBox, logBox] = await Promise.all([lane.boundingBox(), surface.boundingBox(), log.boundingBox()]);
+  expect(laneBox, `${label}：输入区可见`).not.toBeNull();
+  expect(surfaceBox, `${label}：输入面板可见`).not.toBeNull();
+  expect(logBox, `${label}：会话记录可见`).not.toBeNull();
+  expect(laneBox!.width, `${label}：阅读与输入宽度受限`).toBeLessThanOrEqual(800.5);
+  // 有些浏览器的滚动条占用布局宽度，不能误判为两条内容栏没有对齐。
+  expect(Math.abs(laneBox!.x - logBox!.x), `${label}：记录与输入区左边对齐`).toBeLessThanOrEqual(16);
+  expect(Math.abs(laneBox!.width - logBox!.width), `${label}：记录与输入区等宽`).toBeLessThanOrEqual(16);
+  expect(surfaceBox!.x).toBeGreaterThanOrEqual(laneBox!.x);
+  expect(surfaceBox!.x + surfaceBox!.width).toBeLessThanOrEqual(laneBox!.x + laneBox!.width + 1);
+  const viewportBox = await log.locator('xpath=..').boundingBox();
+  expect(viewportBox!.y + viewportBox!.height, `${label}：输入区在滚动视口之后`).toBeLessThanOrEqual(surfaceBox!.y + 1);
+  const status = lane.getByTestId('composer-status');
+  if (await status.isVisible()) expect((await status.boundingBox())!.y).toBeGreaterThanOrEqual(surfaceBox!.y + surfaceBox!.height - 1);
   if (SHOTS) await page.screenshot({ path: join(SHOTS, `${label.replace(/\s+/g, '-')}.png`) });
   const compact = (page.viewportSize()?.width ?? 0) < 768;
   await expectAligned(row, label, touch, compact);
@@ -109,11 +130,16 @@ async function exercise(page: Page, scope: Locator, label: string, touch: boolea
   await attach.click();
   await (await chooser).setFiles({ name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('hi') });
   await expect(scope.getByRole('list', { name: '待发送的附件' })).toContainText('a.txt');
+  if (touch) {
+    const remove = (await scope.getByRole('button', { name: '移除 a.txt' }).boundingBox())!;
+    expect(remove.width).toBeGreaterThanOrEqual(44);
+    expect(remove.height).toBeGreaterThanOrEqual(44);
+  }
   await expect(send, '有附件就能发').toBeEnabled();
   if (!sharedDraft) await text.fill('跨宿主保留的草稿');
 }
 
-for (const mode of [{ name: '320px 触屏', w: 320, h: 700, touch: true }, { name: '390px 触屏', w: 390, h: 844, touch: true }, { name: '1280px', w: 1280, h: 844, touch: false }]) {
+for (const mode of [{ name: '320px 触屏', w: 320, h: 700, touch: true }, { name: '390px 触屏', w: 390, h: 844, touch: true }, { name: '768px', w: 768, h: 844, touch: false }, { name: '1280px', w: 1280, h: 844, touch: false }]) {
   test.describe(mode.name, () => {
     test.use({ hasTouch: mode.touch, viewport: { width: mode.w, height: mode.h } });
     test(`${mode.name}：输入框底栏对齐，会话页和画布窗口一致`, async ({ page, baseURL }) => {
@@ -200,3 +226,42 @@ for (const mode of [{ name: '320px 触屏', w: 320, h: 700, touch: true }, { nam
     });
   });
 }
+
+test.describe('768px 触屏的附件操作', () => {
+  test.use({ viewport: { width: 768, height: 844 }, hasTouch: true, isMobile: true });
+  test('会话页和画布窗口的拍照与移除附件有 44px 空间', async ({ page, baseURL }) => {
+    const { projectId, id, dir } = await setup(page, baseURL!);
+    try {
+      expect(await page.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(true);
+      const check = async (scope: Locator) => {
+        const surface = scope.getByTestId('composer-surface');
+        const camera = surface.getByRole('button', { name: '拍照' });
+        await expect(camera).toBeVisible();
+        const chooser = page.waitForEvent('filechooser');
+        await surface.getByRole('button', { name: '添加附件' }).click();
+        await (await chooser).setFiles({ name: 'touch.txt', mimeType: 'text/plain', buffer: Buffer.from('hi') });
+        const remove = surface.getByRole('button', { name: '移除 touch.txt' });
+        await expect(remove).toBeVisible();
+        const bounds = (await surface.boundingBox())!;
+        for (const control of [camera, remove]) {
+          const box = (await control.boundingBox())!;
+          expect(box.width).toBeGreaterThanOrEqual(44);
+          expect(box.height).toBeGreaterThanOrEqual(44);
+          expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+          expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width + 1);
+        }
+        await remove.click();
+      };
+      await page.goto(`/#/p/${projectId}/focus/${id}`);
+      await check(page.locator('body'));
+      await page.goto(`/#/p/${projectId}/canvas`);
+      await page.locator(`.react-flow__node-session[data-id="${id}"] header`).dblclick({ position: { x: 60, y: 8 } });
+      const win = page.locator(`[data-testid="canvas-window"][data-session-id="${id}"]`);
+      await expect(win).toBeVisible();
+      await check(win);
+    } finally {
+      stopFakeWorker();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

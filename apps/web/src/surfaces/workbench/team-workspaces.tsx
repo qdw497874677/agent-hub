@@ -8,6 +8,7 @@ import { DirectoryPicker } from './directory-picker.tsx';
 import { useWorkers } from '../../shell/workers.tsx';
 import { errorText } from '../../shell/admin/shared.tsx';
 import { shortPath, workspaceName } from '../../atoms/workspace-format.ts';
+import { managementAction, managementDanger, managementRow, ManagementPanel, ManagementSection, ManagementStatus } from '../../ui/management.tsx';
 
 /**
  * 团队工作目录页（#/workspaces，ADR 0026 Q1）：机器上的目录。
@@ -43,18 +44,17 @@ export function TeamWorkspacesPage() {
       <PageBody className="flex flex-col gap-4">
         <p className="text-meta text-tertiary">一个目录只属于一个项目；分配或转移在项目设置的「代码与空间」里。</p>
           {creating ? <CreateWorkspace onDone={() => setCreating(false)} /> : null}
-          {list.isLoading ? <p className="text-meta text-tertiary">加载中…</p> : null}
-          {list.error ? <p className="text-meta text-rust">{errorText(list.error)}</p> : null}
+          {list.isLoading ? <ManagementPanel><ManagementStatus state="loading" text="加载中…" /></ManagementPanel> : null}
+          {list.error ? <ManagementPanel><ManagementStatus state="error" text={errorText(list.error)} /></ManagementPanel> : null}
           {list.data && rows.length === 0 ? (
-            <p className="text-meta text-tertiary">还没有工作目录。</p>
+            <ManagementPanel><ManagementStatus text="还没有工作目录。" /></ManagementPanel>
           ) : null}
           {[...groups].map(([workerId, views]) => (
-            <section key={workerId}>
-              <h2 className="mb-1 text-meta text-secondary">{workers.byId(workerId || null)?.label ?? (workerId ? '未知机器' : '本机')}</h2>
-              <ul className="space-y-1.5">
+            <ManagementSection key={workerId} title={workers.byId(workerId || null)?.label ?? (workerId ? '未知机器' : '本机')}>
+              <ManagementPanel><ul>
                 {views.map((row) => <TeamWorkspaceRow key={row.workspace.id} row={row} canManage={canManage} />)}
-              </ul>
-            </section>
+              </ul></ManagementPanel>
+            </ManagementSection>
           ))}
       </PageBody>
     </AppShell>
@@ -74,15 +74,15 @@ function TeamWorkspaceRow({ row, canManage }: { row: TeamWorkspaceViewDto; canMa
   });
   const linked = row.projects.length + row.hiddenProjects;
   return (
-    <li data-testid="team-ws-row" className="rounded-sm border border-hair px-3 py-2">
+    <li data-testid="team-ws-row" className={managementRow}>
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
-          <div className="truncate text-sub text-primary">{workspaceName(workspace)}</div>
+          <div className="break-words text-sub text-primary">{workspaceName(workspace)}</div>
           <div className="break-all font-mono text-meta text-tertiary" title={workspace.path}>{shortPath(workspace.path)}</div>
-          {workspace.repoUrl ? <div className="truncate font-mono text-meta text-tertiary">{workspace.repoUrl}</div> : null}
+          {workspace.repoUrl ? <div className="break-all font-mono text-meta text-tertiary">{workspace.repoUrl}</div> : null}
           <div className="mt-1 flex flex-wrap gap-1 text-meta">
             {row.projects.map((project) => (
-              <a key={project.id} className="rounded-sm bg-card px-1.5 text-secondary hover:text-primary" href={formatRoute({ page: 'project', projectId: project.id, view: 'canvas', sessionId: null })}>
+              <a key={project.id} className="inline-flex min-h-[44px] items-center rounded-control bg-card px-2 text-secondary outline-none hover:bg-hover hover:text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:pointer-fine:min-h-[28px]" href={formatRoute({ page: 'project', projectId: project.id, view: 'canvas', sessionId: null })}>
                 {project.name}
               </a>
             ))}
@@ -92,7 +92,7 @@ function TeamWorkspaceRow({ row, canManage }: { row: TeamWorkspaceViewDto; canMa
           </div>
         </div>
         {canManage && row.runningSessions === 0 ? (
-          <button className="shrink-0 rounded-sm px-2 py-1 text-meta text-tertiary hover:text-rust" onClick={() => setConfirm(true)}>取消登记</button>
+          <button className={`${managementDanger} shrink-0`} onClick={() => setConfirm(true)}>取消登记</button>
         ) : null}
       </div>
       {confirm ? (
@@ -102,8 +102,8 @@ function TeamWorkspaceRow({ row, canManage }: { row: TeamWorkspaceViewDto; canMa
           </p>
           {remove.error ? <p className="mb-2 text-meta text-rust">{errorText(remove.error)}</p> : null}
           <div className="flex justify-end gap-2">
-            <button className={SECONDARY_BUTTON} onClick={() => setConfirm(false)}>取消</button>
-            <button className="rounded-sm bg-rust px-3 py-1.5 text-sub text-canvas disabled:opacity-40" disabled={remove.isPending} onClick={() => remove.mutate()}>确认取消登记</button>
+            <button className={managementAction} onClick={() => setConfirm(false)}>取消</button>
+            <button className="min-h-[44px] rounded-control bg-rust px-3 py-1.5 text-sub text-canvas outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40 md:pointer-fine:min-h-[30px]" disabled={remove.isPending} onClick={() => remove.mutate()}>确认取消登记</button>
           </div>
         </div>
       ) : null}

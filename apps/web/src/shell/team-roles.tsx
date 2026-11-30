@@ -1,7 +1,11 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { accessApi, RequestFailed, type AccessCatalogDto, type PermissionScope, type RoleViewDto } from './api.ts';
-import { INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON } from './dialog-shell.tsx';
+import { managementAction, managementField, managementPrimary } from '../ui/management.tsx';
+
+const INPUT = `${managementField} w-full min-w-0 [@media(any-pointer:coarse)]:!min-h-[44px]`;
+const PRIMARY_BUTTON = `${managementPrimary} [@media(any-pointer:coarse)]:!min-h-[44px]`;
+const SECONDARY_BUTTON = `${managementAction} [@media(any-pointer:coarse)]:!min-h-[44px]`;
 
 /**
  * 团队角色（ADR 0017 决定 3A / 6B）：内置 owner / admin / member / viewer + 团队自定义角色。
@@ -71,7 +75,7 @@ export function RoleMatrix({ catalog, roles }: { catalog: AccessCatalogDto; role
       <div className="flex flex-col gap-2 md:hidden">
         {kinds.map((kind) => (
           <details key={kind} className="rounded-sm border border-hair bg-card px-3 py-2">
-            <summary className="cursor-pointer text-meta text-primary">{KIND_LABEL[kind] ?? kind}</summary>
+            <summary className="min-h-[44px] cursor-pointer py-2 text-meta text-primary outline-none focus-visible:ring-2 focus-visible:ring-ring md:pointer-fine:min-h-0 md:pointer-fine:py-0 [@media(any-pointer:coarse)]:!min-h-[44px]">{KIND_LABEL[kind] ?? kind}</summary>
             <ul className="mt-2 flex flex-col gap-1.5">
               {(catalog.catalog[kind] ?? []).map((perm) => (
                 <li key={perm} className="text-[12px]">
@@ -114,7 +118,7 @@ function RoleEditor({ catalog, initial, onDone }: { catalog: AccessCatalogDto; i
   return (
     <form
       data-testid="role-editor"
-      className="flex flex-col gap-3 rounded-sm border border-hair bg-card p-3"
+      className="flex min-w-0 flex-col gap-3 rounded-control border border-hair bg-panel p-3 md:p-4"
       onSubmit={(event) => {
         event.preventDefault();
         if (name.trim() && !save.isPending) save.mutate();
@@ -134,7 +138,7 @@ function RoleEditor({ catalog, initial, onDone }: { catalog: AccessCatalogDto; i
               .map((perm) => {
                 const options: (PermissionScope | null)[] = TEAM_ONLY_KINDS.has(kind) ? [null, 'team'] : [null, 'own', 'team'];
                 return (
-                  <div key={perm} className="flex items-center justify-between gap-2">
+                  <div key={perm} className="flex flex-wrap items-center justify-between gap-2">
                     <span className="min-w-0 truncate text-meta text-primary">{permLabel(kind, perm)}</span>
                     <div role="radiogroup" aria-label={perm} className="flex shrink-0 overflow-hidden rounded-sm border border-hair">
                       {options.map((option) => {
@@ -148,7 +152,7 @@ function RoleEditor({ catalog, initial, onDone }: { catalog: AccessCatalogDto; i
                             data-perm={perm}
                             data-option={option ?? 'none'}
                             onClick={() => set(perm, option)}
-                            className={`min-h-[32px] min-w-[52px] px-2 text-[12px] ${on ? 'bg-action text-action-fg' : 'text-secondary hover:text-primary'}`}
+                            className={`min-h-[44px] min-w-[52px] px-2 text-[12px] outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:pointer-fine:min-h-[32px] [@media(any-pointer:coarse)]:!min-h-[44px] ${on ? 'bg-action text-action-fg' : 'text-secondary hover:text-primary'}`}
                           >
                             {option === null ? '无' : option === 'own' ? '自己的' : '全团队'}
                           </button>

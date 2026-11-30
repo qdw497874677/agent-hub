@@ -25,6 +25,8 @@ import { DeleteProjectDialog, TrashList } from './delete-project.tsx';
 import { ProjectListSheet, ProjectRow } from './project-list.tsx';
 import { UndoToast } from '../../atoms/undo-toast.tsx';
 import { Icon } from '../../atoms/icons.tsx';
+import { ghostControl } from '../../ui/button.tsx';
+import { fieldSurface, sectionLabel } from '../../ui/management.tsx';
 import { DialogShell, SECONDARY_BUTTON } from '../../shell/dialog-shell.tsx';
 import { homeSessionRows, homeSessionTitle, type HomeSessionRow } from '../../atoms/recent-session.ts';
 import { NewProjectRepos } from './new-project-repos.tsx';
@@ -217,7 +219,7 @@ export function HomePage({
   });
 
   const projectList = (
-    <ul className="space-y-0.5" data-testid="home-project-list">
+    <ul className="space-y-0.5 rounded-control" data-testid="home-project-list">
       {projects.map((project, index) => (
         <li
           key={project.id}
@@ -253,9 +255,9 @@ export function HomePage({
     // 项目在会话后面（键盘 Tab 与眼睛看到的一致），桌面靠 grid 把项目放回左栏。
     <div
       data-testid="home-root"
-      className="flex h-full flex-col overflow-y-auto md:grid md:h-full md:grid-cols-[220px_minmax(0,1fr)] md:grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] md:overflow-hidden"
+      className="flex h-full flex-col overflow-y-auto md:grid md:grid-cols-[220px_minmax(0,1fr)] md:grid-rows-[auto_auto_minmax(0,1fr)_auto_auto] md:overflow-hidden md:bg-panel"
     >
-      <header className="order-1 flex items-center justify-between gap-2 px-3 pb-3 pt-4 max-md:border-b max-md:border-hair md:col-start-1 md:row-start-1 md:px-3 md:py-3">
+      <header className="order-1 flex min-h-[52px] shrink-0 items-center justify-between gap-2 border-b border-hair px-3 md:col-start-1 md:row-start-1">
         <h1 className="min-w-0 truncate text-head text-primary">
           agent-hub<span className="sr-only"> · 首页</span>
         </h1>
@@ -267,10 +269,11 @@ export function HomePage({
             aria-haspopup="dialog"
             aria-label={`所有项目（${projects.length}）`}
             title="所有项目"
-            className="flex size-[44px] items-center justify-center rounded-sm text-tertiary hover:text-primary md:hidden"
+            className={`${ghostControl} inline-flex min-h-[44px] min-w-[44px] items-center gap-1.5 px-2 text-sub font-medium md:hidden`}
             onClick={() => setSheet(true)}
           >
-            <Icon name="folder" />
+            <Icon name="folder" className="shrink-0" />
+            <span>项目</span>
           </button>
           <GlobalMenuButton />
         </div>
@@ -279,12 +282,12 @@ export function HomePage({
       <main
         id="home-main"
         aria-labelledby="home-title"
-        className="order-3 min-w-0 md:col-start-2 md:row-start-1 md:row-span-5 md:min-h-0 md:overflow-y-auto md:border-l md:border-hair"
+        className="order-3 min-w-0 md:col-start-2 md:row-start-1 md:row-span-5 md:min-h-0 md:overflow-y-auto md:border-l md:border-hair md:bg-bg"
       >
         <h2 id="home-title" className="sr-only">
           首页
         </h2>
-        <div className="mx-auto w-full max-w-[760px] px-4 py-6 md:px-8">
+        <div className="mx-auto w-full max-w-[760px] px-4 py-4 md:px-8 md:py-6">
           {creating ? null : (
             <div className="mb-1">
               {!inboxOpen ? <AttentionInbox
@@ -319,11 +322,11 @@ export function HomePage({
               }}
             />
           ) : (
-            <div className="mb-1 flex items-center gap-2 rounded-md border border-hair bg-card px-3 py-1 max-md:min-h-[44px] md:py-2">
-              <span className="text-tertiary">⌕</span>
+            <div className={`${fieldSurface} mb-1 flex min-h-[44px] items-center gap-2 px-2.5 md:pointer-fine:min-h-[38px]`}>
+              <Icon name="search" className="shrink-0 text-fg-faint" />
               <input
                 ref={searchRef}
-                className="min-w-0 flex-1 bg-transparent text-body text-primary outline-none placeholder:text-tertiary"
+                className="min-h-[44px] min-w-0 flex-1 bg-transparent text-[16px] text-fg outline-none placeholder:text-fg-faint md:pointer-fine:min-h-[34px] md:pointer-fine:text-body"
                 aria-label="搜项目、任务或会话"
                 placeholder="搜项目、任务或会话"
                 role="combobox"
@@ -340,7 +343,7 @@ export function HomePage({
                 // 44 是手指能稳稳点到的最小边；whitespace-nowrap + shrink-0 防它在窄屏被压成竖排两字。
                 <button
                   aria-label="清除搜索"
-                  className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center whitespace-nowrap rounded-sm text-meta text-tertiary hover:text-secondary md:min-h-0 md:min-w-0 md:px-1"
+                  className={`${ghostControl} flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center whitespace-nowrap text-meta md:pointer-fine:min-h-[30px]`}
                   onClick={() => {
                     setFilter('');
                     searchRef.current?.focus();
@@ -379,7 +382,7 @@ export function HomePage({
               </div>
             ) : null}
             {home.error ? (
-              <p className="mb-4 border-l border-rust pl-2 text-meta text-secondary">
+              <p role="alert" className="mb-4 border-l border-rust pl-2 text-meta text-secondary [overflow-wrap:anywhere]">
                 读不到会话：{(home.error as Error).message}
                 <button className="ml-2 text-link hover:underline" onClick={() => void home.refetch()}>
                   重试
@@ -389,7 +392,7 @@ export function HomePage({
 
             {groups.map(([label, sessions]) => (
               <div key={label} className="mb-5" role="group" aria-labelledby={`day-${label}`}>
-                <h3 id={`day-${label}`} className="mb-1 px-1 text-meta text-tertiary">
+                <h3 id={`day-${label}`} className="mb-1 flex items-center gap-2 px-1 text-meta font-medium text-fg-muted after:h-px after:flex-1 after:bg-hair">
                   {label}
                 </h3>
                 <ul>
@@ -424,16 +427,19 @@ export function HomePage({
         className="order-6 mt-2 px-4 pb-2 md:col-start-1 md:row-start-3 md:mt-0 md:min-h-0 md:overflow-y-auto md:px-3"
         aria-label="首页侧栏"
       >
-        <div className="mb-1 flex items-center justify-between">
-          <h2 className="text-meta text-tertiary">项目</h2>
+        <div className="mb-1 flex min-w-0 items-center justify-between gap-2 border-b border-hair px-1">
+          <h2 className={`${sectionLabel} flex min-w-0 items-center gap-2`}>
+            <Icon name="folder" size={14} className="shrink-0 text-fg-faint" />项目
+            <span className="text-meta font-normal tabular-nums text-fg-faint" aria-hidden="true">{home.data ? projects.length : null}</span>
+          </h2>
           <button
-            className="-mr-2 flex size-[44px] items-center justify-center rounded-sm text-body text-secondary hover:text-primary md:mr-0 md:h-8 md:w-8 md:text-meta"
+            className={`${ghostControl} flex size-[44px] shrink-0 items-center justify-center md:pointer-fine:size-[34px]`}
             onClick={() => setCreating((open) => !open)}
             title="新建项目"
             aria-label="新建项目"
             data-testid="new-project"
           >
-            ＋
+            <Icon name="plus" />
           </button>
         </div>
         {projectList}
@@ -636,7 +642,7 @@ function HitGroup({
   if (empty !== false) return null;
   return (
     <div role="group" aria-label={title} data-testid={testId}>
-      <h3 className="mb-1 px-1 text-meta text-tertiary">{title}</h3>
+      <h3 className="mb-1 border-b border-hair px-1 pb-1 text-meta font-medium text-fg-muted">{title}</h3>
       <div>{children}</div>
     </div>
   );
@@ -672,7 +678,7 @@ function HitOption({
       aria-label={label}
       data-testid={testId}
       data-active={active ? 'true' : undefined}
-      className="flex min-h-[44px] w-full items-center gap-3 rounded-sm px-2 py-1.5 text-left hover:bg-card data-[active=true]:bg-card"
+      className={`${ghostControl} flex min-h-[44px] w-full items-center gap-3 px-2 py-1.5 text-left data-[active=true]:bg-selected`}
       onMouseEnter={() => onActive(index)}
       onClick={onOpen}
     >
@@ -680,8 +686,8 @@ function HitOption({
         <Icon name={icon} />
       </span>
       <span className="min-w-0 flex-1">
-        <span className="block truncate text-body text-primary">{primary}</span>
-        <span className="block truncate text-meta text-tertiary">{secondary}</span>
+        <span className="block text-body text-fg [overflow-wrap:anywhere]">{primary}</span>
+        <span className="block text-meta text-fg-faint [overflow-wrap:anywhere]">{secondary}</span>
       </span>
     </button>
   );
@@ -893,7 +899,7 @@ function RecentSessionRow({
     <div className="flex items-stretch gap-1">
       <button
         data-testid="home-session-row"
-        className={`grid min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-0.5 rounded-sm px-1 py-1.5 text-left hover:bg-card md:grid-cols-[auto_minmax(0,1fr)_auto_auto] ${isSettled ? 'opacity-60' : ''}`}
+        className={`${ghostControl} grid min-h-[44px] min-w-0 flex-1 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-0.5 px-1 py-1.5 text-left md:grid-cols-[auto_minmax(0,1fr)_minmax(0,0.55fr)_auto] md:pointer-fine:min-h-[34px] ${isSettled ? 'opacity-60' : ''}`}
         onClick={onOpen}
         title={homeSessionTitle(session)}
       >

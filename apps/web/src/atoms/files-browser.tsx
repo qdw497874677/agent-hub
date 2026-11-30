@@ -388,14 +388,14 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
         <aside
           ref={listRef}
           style={wide ? { width: listWidth } : undefined}
-          className={`min-h-0 flex-col ${wide ? 'flex shrink-0' : reading ? 'hidden' : 'flex flex-1'}`}
+          className={`min-h-0 min-w-0 flex-col bg-panel ${wide ? 'flex shrink-0' : reading ? 'hidden' : 'flex flex-1'}`}
           data-testid="files-list"
           data-reading={!wide && reading ? 'true' : undefined}
         >
           {tab === 'files' ? (
             <>
               <div className="flex shrink-0 items-center gap-2 px-3 py-2">
-                <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="找文件…" className="min-w-0 flex-1 rounded bg-card px-2 py-1 text-sub outline-none" data-testid="files-find" />
+                <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="找文件…" className="min-h-9 min-w-0 flex-1 rounded-md border border-hair bg-canvas px-2.5 text-sub text-primary outline-none placeholder:text-tertiary focus-visible:border-strong focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]" data-testid="files-find" />
                 <label className="flex shrink-0 items-center gap-1 text-meta text-tertiary">
                   <input type="checkbox" checked={showSensitive} onChange={(e) => setShowSensitive(e.target.checked)} data-testid="files-show-sensitive" />
                   显示敏感文件
@@ -409,7 +409,7 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
                     const m = mark(p);
                     return (
                       <button key={p} aria-current={m.on ? 'true' : undefined} data-last-read={m.last ? 'true' : undefined}
-                        className={`flex h-7 w-full items-center rounded-md px-3 text-left font-mono text-sub text-secondary transition-colors [scroll-margin-block:8px] hover:bg-hair/40 ${m.on ? 'bg-hair/60' : ''}`}
+                        className={`flex min-h-8 w-full items-center rounded-md px-3 text-left font-mono text-sub transition-colors [scroll-margin-block:8px] hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] ${m.on ? 'bg-selected text-primary' : 'text-secondary'}`}
                         onClick={() => open({ path: p, sensitive: /(^|\/)(\.env|id_rsa|id_ed25519)|\.(pem|key|p12)$/.test(p) })}>
                         <span className="min-w-0 truncate">{p}</span>
                       </button>
@@ -423,10 +423,10 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
           ) : (
             <div className="min-h-0 flex-1 overflow-y-auto" data-testid="changes-list">
               {/* 改动页的标题：先选范围，再用一行字说清这个范围比的是什么、边界在哪 */}
-              <div className="sticky top-0 z-10 shrink-0 border-b border-hair/60 bg-canvas px-3 py-2" data-testid="changes-heading">
+              <div className="sticky top-0 z-10 shrink-0 border-b border-hair bg-panel px-3 py-2" data-testid="changes-heading">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-meta">
                   <span className="text-secondary">对比</span>
-                  <select value={base} onChange={(e) => setBase(e.target.value as Base)} className="rounded bg-card px-1 py-0.5 text-sub text-secondary" data-testid="changes-base">
+                  <select value={base} onChange={(e) => setBase(e.target.value as Base)} className="min-h-8 min-w-0 rounded-md border border-hair bg-canvas px-2 text-sub text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]" data-testid="changes-base">
                     <option value="session">会话开始以来</option>
                     <option value="head">相对当前 HEAD</option>
                     <option value="branch">相对分支起点</option>
@@ -471,7 +471,7 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
                           return (
                             <button key={`${item.workspaceId}:${f.path}`} onClick={() => open({ path: f.path, member: item.workspaceId }, true)} data-testid="change-row"
                               aria-current={m.on ? 'true' : undefined} data-last-read={m.last ? 'true' : undefined}
-                              className={`flex h-7 w-full items-center gap-2 rounded-md px-2 text-left transition-colors [scroll-margin-block:8px] hover:bg-hair/40 ${m.on ? 'bg-hair/60' : ''}`}>
+                              className={`flex min-h-8 w-full items-center gap-2 rounded-md px-2 text-left transition-colors [scroll-margin-block:8px] hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] ${m.on ? 'bg-selected' : ''}`}>
                               <span className="w-3 shrink-0 font-mono text-meta text-warning">{GIT_LABEL[f.status] ?? '?'}</span>
                               <span className="min-w-0 flex-1 truncate font-mono text-sub text-secondary">{f.path}</span>
                               <span className="shrink-0 font-mono text-meta text-sage">+{f.additions}</span>
@@ -500,7 +500,7 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
                     return (
                       <button key={f.path} onClick={() => open({ path: f.path }, true)} data-testid="change-row"
                         aria-current={m.on ? 'true' : undefined} data-last-read={m.last ? 'true' : undefined}
-                        className={`flex h-7 w-full items-center gap-2 rounded-md px-2 text-left transition-colors [scroll-margin-block:8px] hover:bg-hair/40 ${m.on ? 'bg-hair/60' : ''}`}>
+                        className={`flex min-h-8 w-full items-center gap-2 rounded-md px-2 text-left transition-colors [scroll-margin-block:8px] hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] ${m.on ? 'bg-selected' : ''}`}>
                         <span className="w-3 shrink-0 font-mono text-meta text-warning">{GIT_LABEL[f.status] ?? '?'}</span>
                         <span className="min-w-0 flex-1 truncate font-mono text-sub text-secondary">{f.path}</span>
                         <span className="shrink-0 font-mono text-meta text-sage">+{f.additions}</span>
@@ -572,7 +572,7 @@ function Directory(props: { sessionId: string; member: string | null; keys: File
             <button onClick={() => (isDir ? props.toggle(e.path) : props.open(e))} data-testid="file-row" data-path={e.path}
               aria-current={props.selected === e.path ? 'true' : undefined}
               data-last-read={props.selected === e.path && !isDir ? 'true' : undefined}
-              className={`flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left transition-colors [scroll-margin-block:8px] hover:bg-hair/40 ${props.selected === e.path ? 'bg-hair/60' : ''} ${e.ignored ? 'opacity-50' : ''}`}
+              className={`flex min-h-8 w-full items-center gap-1.5 rounded-md pr-2 text-left transition-colors [scroll-margin-block:8px] hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] ${props.selected === e.path ? 'bg-selected' : ''} ${e.ignored ? 'opacity-50' : ''}`}
               style={{ paddingLeft: 12 + depth * 14 }}>
               <span className="w-3 shrink-0 text-meta text-tertiary">{isDir ? (isOpen ? '▾' : '▸') : ''}</span>
               <span className={`min-w-0 flex-1 truncate text-sub ${isDir ? 'text-primary' : 'text-secondary'}`}>{e.name}{e.type === 'symlink' ? ' ↗' : ''}</span>
@@ -616,10 +616,10 @@ function PathBar({ path, root, wide, download, size, range, onCrumb, onBack }: {
 }) {
   const trail = crumbs(path).slice(1);
   return (
-    <div className="flex shrink-0 flex-col gap-0.5 border-b border-hair px-3 py-2" data-testid="file-header">
+    <div className="flex shrink-0 flex-col gap-0.5 border-b border-hair bg-panel px-3 py-2" data-testid="file-header">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         {!wide && onBack ? (
-          <button className="shrink-0 text-sub text-secondary hover:text-primary" onClick={onBack} data-testid="files-back">‹ 返回</button>
+          <button className="min-h-8 shrink-0 rounded-md px-2 text-sub text-secondary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]" onClick={onBack} data-testid="files-back">‹ 返回</button>
         ) : null}
         {wide && onCrumb ? (
           <span className="flex min-w-0 flex-1 select-text flex-wrap items-baseline font-mono text-sub leading-tight" title={path} data-testid="file-path">
@@ -640,7 +640,7 @@ function PathBar({ path, root, wide, download, size, range, onCrumb, onBack }: {
         )}
         <span className="ml-auto flex shrink-0 items-center gap-3 text-meta text-tertiary">
           {size !== undefined ? <span className="font-mono">{humanSize(size)}</span> : null}
-          {download ? <a href={download} download className="text-link" data-testid="file-download">下载</a> : null}
+          {download ? <a href={download} download className="inline-flex min-h-8 items-center rounded-md px-2 text-link hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]" data-testid="file-download">下载</a> : null}
         </span>
       </div>
       {range ? (
@@ -787,7 +787,7 @@ function DiffView({ sessionId, member, needsMember, keys, path, base, scope, wid
       {rows.length > 0 ? (
         <>
           {/* 工具条在滚动区外面：不悬停、不浮在代码上，手机上换行也压不到内容 */}
-          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-hair px-3 py-1.5" data-testid="diff-toolbar">
+          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-hair bg-panel px-3 py-1.5" data-testid="diff-toolbar">
             {picked && range ? (
               <>
                 <span className="font-mono text-meta text-secondary">
@@ -796,13 +796,13 @@ function DiffView({ sessionId, member, needsMember, keys, path, base, scope, wid
                 </span>
                 {onQuote && ref ? (
                   <button type="button" onClick={quote} data-testid="diff-quote"
-                    className="min-h-6 cursor-pointer rounded bg-action px-2 text-meta font-medium text-action-fg transition-colors hover:bg-action/90 [@media(pointer:coarse)]:min-h-8 [@media(pointer:coarse)]:px-3">
+                    className="min-h-8 cursor-pointer rounded-md bg-action px-2 text-meta font-medium text-action-fg transition-colors hover:bg-action/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:px-3">
                     引用到对话
                   </button>
                 ) : null}
-                {canReview ? <button type="button" data-testid="review-add" onClick={() => setEditing({ path, member: data!.reviewMember !== undefined ? data!.reviewMember : member, base, side: picked.side, start: range.start, end: range.end, version: data!.reviewVersion! })} className="min-h-8 rounded bg-card-raised px-2 text-meta text-primary hover:bg-hair">添加备注</button> : null}
+                {canReview ? <button type="button" data-testid="review-add" onClick={() => setEditing({ path, member: data!.reviewMember !== undefined ? data!.reviewMember : member, base, side: picked.side, start: range.start, end: range.end, version: data!.reviewVersion! })} className="min-h-8 rounded-md border border-hair bg-card px-2 text-meta text-primary hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]">添加备注</button> : null}
                 <button type="button" onClick={() => setPicked(null)} data-testid="diff-quote-clear"
-                  className="min-h-6 cursor-pointer rounded px-2 text-meta text-tertiary transition-colors hover:bg-card-raised hover:text-primary [@media(pointer:coarse)]:min-h-8 [@media(pointer:coarse)]:px-3">
+                  className="min-h-8 cursor-pointer rounded-md px-2 text-meta text-tertiary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:px-3">
                   清除
                 </button>
               </>
@@ -810,7 +810,7 @@ function DiffView({ sessionId, member, needsMember, keys, path, base, scope, wid
               <span className="text-meta text-tertiary">点行号选起止行{onQuote ? '，可引用到对话' : ''}</span>
             )}
             {contentRows.length < rows.length ? <button type="button" aria-expanded={showHeaders} onClick={() => setShowHeaders(!showHeaders)}
-              className="ml-auto min-h-6 shrink-0 rounded px-2 text-meta text-link hover:bg-card-raised [@media(pointer:coarse)]:min-h-8">Git 头信息</button> : null}
+              className="ml-auto min-h-8 shrink-0 rounded-md px-2 text-meta text-link hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]">Git 头信息</button> : null}
           </div>
           {needsMember ? <p className="px-3 py-1 text-meta text-tertiary">添加备注前，请在仓库切换栏或改动列表中明确选择仓库（包括主仓库）。</p> : base === 'turn' ? <p className="px-3 py-1 text-meta text-tertiary">添加备注前，请在对比范围中选择具体回合。</p> : picked && !canReview ? <p className="px-3 py-1 text-meta text-tertiary">当前差异无法保存备注，仍可引用到对话。</p> : null}
           {reviewNote && reviewNote.path === path && reviewNote.base === base && !reopen ? <p className="px-3 py-1 text-meta text-rust">原备注位置已变化或无法确认，未自动定位到当前行。</p> : null}

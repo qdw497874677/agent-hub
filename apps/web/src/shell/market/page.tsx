@@ -8,7 +8,8 @@ import { marketApi, teamApi, type AssetKindDto, type AssetScopeDto, type MarketA
 import { useAccount } from '../auth.tsx';
 import { DialogShell, PRIMARY_BUTTON, SECONDARY_BUTTON } from '../dialog-shell.tsx';
 import { formatRoute, type MarketTab } from '../route.ts';
-import { INPUT, SMALL, DANGER, at, errorText, Section, Panel, Empty } from '../admin/shared.tsx';
+import { at, errorText, INPUT as dialogInput, SMALL as dialogSmall } from '../admin/shared.tsx';
+import { managementAction as SMALL, managementDanger as DANGER, managementField, managementRow, ManagementSection as Section, ManagementPanel as Panel, ManagementStatus as Empty } from '../../ui/management.tsx';
 import { encodeFiles, readPicked, type PickedFile } from '../admin/asset-files.ts';
 import { ReviewPage } from './review.tsx';
 import { SCOPE_TEXT, STATUS_TEXT, KIND_TEXT, targetText } from './labels.ts';
@@ -27,6 +28,7 @@ const TABS: readonly { id: MarketTab; label: string }[] = [
 
 
 const KEY = ['market'] as const;
+const INPUT = `${managementField} w-full`;
 function useMarketAction<T>(run: (input: T) => Promise<unknown>) {
   const client = useQueryClient();
   return useMutation({ mutationFn: run, onSuccess: () => client.invalidateQueries({ queryKey: KEY }) });
@@ -86,7 +88,7 @@ function AssetCard({ item, showStatus }: { item: MarketAssetDto; showStatus: boo
   const account = useAccount();
   const sub = item.latestSubmission;
   return (
-    <li data-testid="market-asset" className="border-b border-hair px-3 py-2.5 last:border-b-0">
+    <li data-testid="market-asset" className={managementRow}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-meta text-tertiary">{KIND_TEXT[item.asset.kind as AssetKindDto]}</span>
         <span className="min-w-0 break-all font-mono text-body text-primary">{item.asset.name}</span>
@@ -94,7 +96,7 @@ function AssetCard({ item, showStatus }: { item: MarketAssetDto; showStatus: boo
         {item.asset.source.type === 'builtin' ? <BuiltinBadge version={item.asset.source.version} /> : null}
         {!item.published ? <span className="text-meta text-rust">未上架</span> : null}
       </div>
-      <p className="mt-0.5 text-meta text-secondary">{item.asset.description || '（无描述）'}</p>
+      <p className="mt-0.5 break-words text-meta text-secondary">{item.asset.description || '（无描述）'}</p>
       <p className="mt-0.5 text-meta text-tertiary">
         作者 {item.owner} · 更新于 {at(item.asset.updatedAt)} · 装在 {item.workerIds.length} 台机器
       </p>
@@ -211,7 +213,7 @@ function WorkersDialog({ item, onClose }: { item: MarketAssetDto; onClose: () =>
                 {worker.local ? <span className="ml-1 text-meta text-tertiary">（本机，仅 hub 管理员）</span> : null}
               </span>
               <button
-                className={SMALL}
+                className={dialogSmall}
                 disabled={toggle.isPending}
                 onClick={() => toggle.mutate({ workerId: worker.workerId, installed: !installed })}
               >
@@ -237,7 +239,7 @@ function RevokeDialog({ item, onClose }: { item: MarketAssetDto; onClose: () => 
   return (
     <DialogShell title={`下架 ${item.asset.name}`} onClose={onClose}>
       <p className="mb-2 text-meta text-tertiary">下架后从所有机器卸掉，作者会收到通知。</p>
-      <textarea className={`${INPUT} min-h-[80px]`} placeholder="原因（必填）" value={reason} onChange={(e) => setReason(e.target.value)} />
+      <textarea className={`${dialogInput} min-h-[80px]`} placeholder="原因（必填）" value={reason} onChange={(e) => setReason(e.target.value)} />
       {revoke.error ? <p className="mt-1 text-meta text-rust">{errorText(revoke.error)}</p> : null}
       <div className="mt-2 flex justify-end">
         <button className={PRIMARY_BUTTON} disabled={!reason.trim() || revoke.isPending} onClick={() => revoke.mutate(undefined, { onSuccess: onClose })}>
@@ -256,9 +258,10 @@ function Catalog() {
     <Section title="已上架的资产" aside={<SubmitButton />}>
       <input className={`${INPUT} mb-2`} placeholder="搜索名字或描述" value={query} onChange={(e) => setQuery(e.target.value)} />
       <Panel>
-        {catalog.error ? <p className="px-3 py-2 text-meta text-rust">{errorText(catalog.error)}</p> : null}
+        {catalog.isPending ? <Empty state="loading" text="载入…" /> : null}
+        {catalog.error ? <Empty state="error" text={errorText(catalog.error)} /> : null}
         <ul>{shown.map((item) => <AssetCard key={item.asset.id} item={item} showStatus={false} />)}</ul>
-        {catalog.data && !shown.length ? <Empty text="还没有资产。" /> : null}
+        {catalog.data && !catalog.error && !shown.length ? <Empty text="还没有资产。" /> : null}
       </Panel>
     </Section>
   );
@@ -271,8 +274,10 @@ function Mine() {
     <>
       <Section title="我上架的" aside={<SubmitButton />}>
         <Panel>
+          {mine.isPending ? <Empty state="loading" text="载入…" /> : null}
+          {mine.error ? <Empty state="error" text={errorText(mine.error)} /> : null}
           <ul>{(mine.data ?? []).map((item) => <AssetCard key={item.asset.id} item={item} showStatus />)}</ul>
-          {mine.data && !mine.data.length ? <Empty text="还没有资产。" /> : null}
+          {mine.data && !mine.error && !mine.data.length ? <Empty text="还没有资产。" /> : null}
         </Panel>
       </Section>
       {requests.data?.mine.length ? (
@@ -316,12 +321,14 @@ function Pending() {
         }
       >
         <Panel>
+          {reviews.isPending ? <Empty state="loading" text="载入…" /> : null}
+          {reviews.error ? <Empty state="error" text={errorText(reviews.error)} /> : null}
           <ul>
             {(reviews.data ?? []).map(({ submission, asset, submitter, routedToHub }) => (
               <li key={submission.id} data-testid="review-item" className="border-b border-hair last:border-b-0">
-                <a className="block px-3 py-2.5 hover:bg-card" href={formatRoute({ page: 'assets', tab: 'pending', reviewId: submission.id })}>
+                <a className="block min-h-[44px] px-3 py-2.5 outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:px-4" href={formatRoute({ page: 'assets', tab: 'pending', reviewId: submission.id })}>
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-mono text-body text-primary">{asset.name}</span>
+                    <span className="min-w-0 break-all font-mono text-body text-primary">{asset.name}</span>
                     <ScopeBadge scope={submission.targetScope ?? asset.scope} />
                     {submission.report.findings.some((f) => f.level === 'high') ? <span className="text-meta text-rust">有高风险项</span> : null}
                     {routedToHub ? <span className="text-meta text-tertiary">转给 hub 管理员</span> : null}
@@ -333,7 +340,7 @@ function Pending() {
               </li>
             ))}
           </ul>
-          {reviews.data && !reviews.data.length ? <Empty text="没有等你审核的提交" /> : null}
+          {reviews.data && !reviews.error && !reviews.data.length ? <Empty text="没有等你审核的提交" /> : null}
         </Panel>
         {refresh.error ? (
           <p role="alert" data-testid="market-pending-refresh-error" className="mt-2 text-meta text-rust">
@@ -343,6 +350,8 @@ function Pending() {
       </Section>
       <Section title="安装申请（装到我管的机器）">
         <Panel>
+          {requests.isPending ? <Empty state="loading" text="载入…" /> : null}
+          {requests.error ? <Empty state="error" text={errorText(requests.error)} /> : null}
           <ul>
             {(requests.data?.toDecide ?? []).map((r) => (
               <li key={r.id} data-testid="install-request" className="flex flex-wrap items-center gap-2 border-b border-hair px-3 py-2 last:border-b-0">
@@ -358,7 +367,7 @@ function Pending() {
               </li>
             ))}
           </ul>
-          {requests.data && !requests.data.toDecide.length ? <Empty text="没有待批的安装申请" /> : null}
+          {requests.data && !requests.error && !requests.data.toDecide.length ? <Empty text="没有待批的安装申请" /> : null}
           {decide.error ? <p className="px-3 py-2 text-meta text-rust">{errorText(decide.error)}</p> : null}
         </Panel>
       </Section>
@@ -443,10 +452,10 @@ function SubmitDialog({ onClose }: { onClose: () => void }) {
           <Choice value={from} onChange={setFrom} options={[['upload', '上传'], ['git', '从 Git']]} label="来源" />
           {from === 'git' ? (
             <>
-              <input className={INPUT} placeholder="仓库地址 https://…" value={git.url} onChange={(e) => setGit({ ...git, url: e.target.value })} />
+              <input className={dialogInput} placeholder="仓库地址 https://…" value={git.url} onChange={(e) => setGit({ ...git, url: e.target.value })} />
               <div className="flex gap-2">
-                <input className={INPUT} placeholder="分支 / tag（默认分支）" value={git.ref} onChange={(e) => setGit({ ...git, ref: e.target.value })} />
-                <input className={INPUT} placeholder="子目录 / 文件" value={git.path} onChange={(e) => setGit({ ...git, path: e.target.value })} />
+                <input className={dialogInput} placeholder="分支 / tag（默认分支）" value={git.ref} onChange={(e) => setGit({ ...git, ref: e.target.value })} />
+                <input className={dialogInput} placeholder="子目录 / 文件" value={git.path} onChange={(e) => setGit({ ...git, path: e.target.value })} />
               </div>
             </>
           ) : kind === 'skill' ? (
@@ -469,11 +478,11 @@ function SubmitDialog({ onClose }: { onClose: () => void }) {
           ) : (
             <>
               {kind === 'instruction' ? (
-                <input className={INPUT} placeholder="名字：小写字母、数字、-" value={name} onChange={(e) => setName(e.target.value.trim().toLowerCase())} />
+                <input className={dialogInput} placeholder="名字：小写字母、数字、-" value={name} onChange={(e) => setName(e.target.value.trim().toLowerCase())} />
               ) : null}
               <textarea
                 data-testid="market-text"
-                className={`${INPUT} min-h-[140px] font-mono text-meta`}
+                className={`${dialogInput} min-h-[140px] font-mono text-meta`}
                 placeholder={kind === 'mcp' ? '{ "name": "…", "command": "…", "args": [] }' : '指令内容（Markdown）'}
                 value={text}
                 onChange={(e) => setText(e.target.value)}

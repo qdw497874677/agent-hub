@@ -85,34 +85,34 @@ export function ReviewPanel({ sessionId, accountId, state, onOpen }: { sessionId
     // A rejection of a retry does not prove that an earlier ambiguous request was not admitted.
     void perform(() => reviewApi.send(sessionId, next), !attempt);
   };
-  return <section data-testid="review-panel" className="border-b border-hair px-3 py-3 text-sub">
-    <div className="flex items-center justify-between gap-2"><h3 className="font-medium text-primary">审阅备注 <span className="text-tertiary">{review.data?.notes.length ?? ''}</span></h3><button type="button" data-testid="review-refresh" onClick={() => void refresh()} className="min-h-8 text-link">刷新</button></div>
+  return <section data-testid="review-panel" className="border-b border-hair bg-panel px-3 py-2 text-sub">
+    <div className="flex items-center justify-between gap-2"><h3 className="font-medium text-primary">审阅备注 <span className="text-tertiary">{review.data?.notes.length ?? ''}</span></h3><button type="button" data-testid="review-refresh" onClick={() => void refresh()} className="min-h-8 rounded-md px-2 text-link hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]">刷新</button></div>
     {review.isPending ? <p className="text-tertiary">读取备注中…</p> : null}
     {review.error ? <p role="alert" className="text-rust">读取备注失败：{message(review.error)}</p> : null}
     {error ? <p role="alert" className="my-1 text-rust">操作失败：{error}</p> : null}
     {!review.isPending && !review.error && notes.length === 0 ? <p className="text-tertiary">在改动中选择行，添加备注。</p> : null}
     <div className="space-y-3 py-2">
-      {notes.map((note) => <div key={note.id} data-testid="review-note" className="min-w-0 border-l-2 border-hair pl-2">
+      {notes.map((note) => <div key={note.id} data-testid="review-note" className="min-w-0 rounded-md bg-canvas px-2.5 py-2">
         <div className="flex items-start gap-2">
           <input data-testid="review-select" aria-label={`选择备注 ${note.path}:${note.start}`} type="checkbox" className="mt-1" disabled={busy || !!attempt || (!selected.includes(note.id) && (selected.length >= 20 || note.anchorState !== 'current' || !!note.delivery))} checked={selected.includes(note.id)} onChange={(e) => setSelected((old) => e.target.checked && old.length < 20 ? [...old, note.id] : e.target.checked ? old : old.filter((id) => id !== note.id))} />
-          <div className="min-w-0 flex-1"><button type="button" data-testid="review-open" onClick={() => onOpen(note)} className="break-all text-left font-mono text-link">{note.member ? `${note.member} · ` : ''}{note.path}:{note.start}{note.end !== note.start ? `–${note.end}` : ''}</button>
+          <div className="min-w-0 flex-1"><button type="button" data-testid="review-open" onClick={() => onOpen(note)} className="min-h-8 break-all rounded-md text-left font-mono text-link hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]">{note.member ? `${note.member} · ` : ''}{note.path}:{note.start}{note.end !== note.start ? `–${note.end}` : ''}</button>
             <p className="text-meta text-tertiary">{note.base} · {note.side === 'old' ? '改前' : '改后'} · <span className={note.anchorState === 'current' ? 'text-sage' : 'text-rust'}>{note.anchorState === 'current' ? '当前版本' : note.anchorState === 'stale' ? '版本已变化' : '版本未知'}</span>{note.delivery ? ` · ${deliveryText[note.delivery.state]}` : ' · 未发送'}</p>
             <p className="whitespace-pre-wrap break-words text-secondary">{note.text}</p>
-            {!note.delivery && note.anchorState === 'unknown' ? <button type="button" data-testid="review-revalidate" disabled={busy} onClick={() => void perform(() => revalidate(note.id), false, false)} className="mr-3 min-h-8 text-meta text-link">重新确认版本</button> : null}
-            {!note.delivery ? <button type="button" data-testid="review-delete" disabled={busy || !!attempt?.noteIds.includes(note.id)} onClick={() => void perform(() => reviewApi.remove(sessionId, note.id))} className="min-h-8 text-meta text-tertiary hover:text-rust">删除备注</button> : null}
-            {note.delivery?.state === 'undelivered' ? <button type="button" data-testid="review-retry" disabled={busy} onClick={() => void perform(() => reviewApi.retry(sessionId, note.delivery!.batchId))} className="min-h-8 text-meta text-link">重试发送</button> : null}
+            {!note.delivery && note.anchorState === 'unknown' ? <button type="button" data-testid="review-revalidate" disabled={busy} onClick={() => void perform(() => revalidate(note.id), false, false)} className="mr-3 min-h-8 rounded-md text-meta text-link focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]">重新确认版本</button> : null}
+            {!note.delivery ? <button type="button" data-testid="review-delete" disabled={busy || !!attempt?.noteIds.includes(note.id)} onClick={() => void perform(() => reviewApi.remove(sessionId, note.id))} className="min-h-8 rounded-md text-meta text-tertiary hover:text-rust focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]">删除备注</button> : null}
+            {note.delivery?.state === 'undelivered' ? <button type="button" data-testid="review-retry" disabled={busy} onClick={() => void perform(() => reviewApi.retry(sessionId, note.delivery!.batchId))} className="min-h-8 rounded-md text-meta text-link focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]">重试发送</button> : null}
           </div>
         </div>
       </div>)}
     </div>
     {notes.length ? <div className="space-y-2">
       <label className="block text-meta text-secondary">发送到会话
-        <select data-testid="review-target" value={target} disabled={busy || !!attempt} onChange={(e) => setTarget(e.target.value)} className="mt-1 min-h-9 w-full rounded bg-card px-2 text-sub text-primary"><option value="">选择会话</option>{review.data?.targets.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}</select>
+        <select data-testid="review-target" value={target} disabled={busy || !!attempt} onChange={(e) => setTarget(e.target.value)} className="mt-1 min-h-9 w-full rounded-md border border-hair bg-canvas px-2 text-sub text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-[44px]"><option value="">选择会话</option>{review.data?.targets.map((t) => <option key={t.id} value={t.id}>{t.title}</option>)}</select>
       </label>
       {attempt ? <p className="text-meta text-rust">上次发送结果尚未确认。重试会使用同一批次；请先刷新确认。</p> : null}
       <p className="text-meta text-tertiary">一次最多选择 20 条备注{selected.length ? `，已选 ${selected.length} 条` : ''}。</p>
-      <button type="button" data-testid="review-send" disabled={busy || (!attempt && (!target || eligible.length === 0 || eligible.length > 20 || eligible.length !== selected.length))} onClick={send} className="min-h-9 rounded bg-action px-3 text-action-fg disabled:opacity-50">{attempt ? '重试确认发送' : `发送已选备注${eligible.length ? ` (${eligible.length})` : ''}`}</button>
-      {canCancel && attempt ? <button type="button" data-testid="review-cancel-attempt" className="ml-2 min-h-9 text-meta text-secondary" onClick={() => { remember(null); setCanCancel(false); }}>取消这次重试</button> : null}
+      <button type="button" data-testid="review-send" disabled={busy || (!attempt && (!target || eligible.length === 0 || eligible.length > 20 || eligible.length !== selected.length))} onClick={send} className="min-h-9 rounded-md bg-action px-3 text-action-fg hover:bg-action/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-[44px]">{attempt ? '重试确认发送' : `发送已选备注${eligible.length ? ` (${eligible.length})` : ''}`}</button>
+      {canCancel && attempt ? <button type="button" data-testid="review-cancel-attempt" className="ml-2 min-h-9 rounded-md px-2 text-meta text-secondary hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]" onClick={() => { remember(null); setCanCancel(false); }}>取消这次重试</button> : null}
     </div> : null}
   </section>;
 }
@@ -129,11 +129,11 @@ export function ReviewEditor({ draft, sessionId, disabled, onSaved, onCancel }: 
     catch (e) { setError(message(e)); }
     finally { lock.current = false; setBusy(false); }
   };
-  return <div className="shrink-0 space-y-2 border-b border-hair bg-card px-3 py-2" data-testid="review-editor">
+  return <div className="shrink-0 space-y-2 border-b border-hair bg-panel px-3 py-2" data-testid="review-editor">
     <p className="text-meta text-secondary">备注 · {draft.side === 'old' ? '改前' : '改后'} {draft.start}{draft.end === draft.start ? '' : `–${draft.end}`} 行</p>
-    <label className="sr-only" htmlFor="review-text">备注内容</label><textarea id="review-text" data-testid="review-text" value={text} onChange={(e) => setText(e.target.value)} rows={3} maxLength={8000} className="w-full rounded bg-canvas p-2 text-sub text-primary" placeholder="写下你的备注…" />
+    <label className="sr-only" htmlFor="review-text">备注内容</label><textarea id="review-text" data-testid="review-text" value={text} onChange={(e) => setText(e.target.value)} rows={3} maxLength={8000} className="w-full rounded-md border border-hair bg-canvas p-2 text-sub text-primary outline-none placeholder:text-tertiary focus-visible:border-strong focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" placeholder="写下你的备注…" />
     {error ? <p role="alert" className="text-meta text-rust">保存失败：{error}</p> : null}
     {disabled ? <p role="alert" className="text-meta text-rust">差异版本正在更新或无法确认，暂不能保存。请重新选择行。</p> : null}
-    <div className="flex gap-3"><button type="button" data-testid="review-save" disabled={disabled || busy || !text.trim()} onClick={() => void save()} className="min-h-9 rounded bg-action px-3 text-sub text-action-fg disabled:opacity-50">保存备注</button><button type="button" disabled={busy} onClick={onCancel} className="min-h-9 text-sub text-secondary">取消</button></div>
+    <div className="flex flex-wrap gap-2"><button type="button" data-testid="review-save" disabled={disabled || busy || !text.trim()} onClick={() => void save()} className="min-h-9 rounded-md bg-action px-3 text-sub text-action-fg hover:bg-action/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-[44px]">保存备注</button><button type="button" disabled={busy} onClick={onCancel} className="min-h-9 rounded-md px-3 text-sub text-secondary hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-50 [@media(pointer:coarse)]:min-h-[44px]">取消</button></div>
   </div>;
 }

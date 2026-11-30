@@ -60,9 +60,9 @@ for (const width of [1280, 390]) {
       const running = await post<{ deliveryId: string }>(`${sourceApi}/prompt`, { text: 'source busy please-hold:source-busy' });
       await expect.poll(() => count(join(root, 'hold-source-busy.started'))).toBe(1);
       const dialog = await showSessionAgent(page, 'handoffacp');
-      const unavailable = dialog.getByRole('button', { name: /fake\/m1/ });
+      const unavailable = dialog.getByRole('option', { name: /fake\/m1/ });
       await expect(unavailable).toBeDisabled();
-      await expect(unavailable).toContainText('有进行中或待送达的消息');
+      await expect(dialog.getByTestId('session-model-status')).toContainText('有进行中或待送达的消息');
       expect(reservations).toHaveLength(0);
       writeFileSync(join(root, 'hold-source-busy.go'), 'go\n');
       await expect.poll(async () => (await get<Entry[]>(`${sourceApi}/events`)).some(({ event }) => event.kind === 'ended' && event.deliveryId === running.deliveryId && event.outcome === 'done')).toBe(true);

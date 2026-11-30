@@ -1218,7 +1218,7 @@ export function FocusView({
             role="log"
             aria-label="会话记录"
             data-compact={settings.compact ? 'true' : undefined}
-            className={`mx-auto flex max-w-[760px] flex-col ${settings.compact ? 'gap-2 px-3 py-3 text-[0.95em]' : 'gap-4 px-4 py-6'}`}
+            className={`mx-auto flex w-full max-w-[800px] flex-col px-3 md:px-4 ${settings.compact ? 'gap-2 py-3 text-[0.95em]' : 'gap-5 py-6'}`}
           >
             {origin.kind === 'fork' && inherited.length > 0 ? (
               <section aria-label="分叉前的会话" className="flex flex-col gap-4 opacity-60" data-testid="fork-inherited">
@@ -1368,8 +1368,8 @@ export function FocusView({
         <ScrollToEnd visible={!nearEnd} onClick={() => scrollToEnd()} />
       </div>
 
-      <div className="shrink-0 border-t border-hair px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-4">
-        <div className="mx-auto max-w-[760px]">
+      <div className="shrink-0 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+        <div className="mx-auto w-full max-w-[800px] px-3 md:px-4" data-testid="composer-lane">
           {linkedSessions.length > 0 ? (
             <div
               ref={chipsRef}
@@ -1403,34 +1403,6 @@ export function FocusView({
                   />
                 );
               })}
-            </div>
-          ) : null}
-          {/* 输入框上方保留工作区、分支和上下文用量，不重复回合进度。 */}
-          {showStatusRow ? (
-            <div className="mb-1.5 flex min-h-5 items-center justify-between gap-3 px-1" data-testid="composer-status">
-              <span />
-              <div className="flex min-w-0 shrink-0 items-center gap-3">
-                {!narrow ? (
-                  <>
-                    {switcher}
-                    {gitState?.isGit ? (
-                      <button
-                        type="button"
-                        className="flex min-w-0 items-center gap-1 text-meta text-tertiary hover:text-primary"
-                        title={`${gitState.branch ?? '分离 HEAD'}${gitState.ahead > 0 ? ` · 领先 ${gitState.ahead}` : ''}${gitState.files.length > 0 ? ` · ${gitState.files.length} 个未提交改动` : ''}`}
-                        data-testid="git-branch"
-                        onClick={() => setGitOpen(true)}
-                      >
-                        <span aria-hidden>⎇</span>
-                        <span className="max-w-[160px] truncate font-mono">{gitState.branch ?? 'HEAD'}</span>
-                        {gitState.files.length > 0 ? <span className="shrink-0 text-secondary">{gitState.files.length} 改动</span> : null}
-                        {gitState.ahead > 0 ? <span className="shrink-0 text-tertiary">↑{gitState.ahead}</span> : null}
-                      </button>
-                    ) : null}
-                  </>
-                ) : null}
-                {live?.contextUsage ? <ContextMeter usage={live.contextUsage} /> : null}
-              </div>
             </div>
           ) : null}
           <SubagentTrack blocks={blocks} onSelect={(id) => setSubagentPath([id])} triggerRef={subagentTrackRef} />
@@ -1490,6 +1462,33 @@ export function FocusView({
             projectId={canvas.project.id}
             quote={quote}
           /></HandoffGate>
+          {/* 环境信息留在输入面板下方，和可编辑内容区分开。 */}
+          {showStatusRow ? (
+            <div className="flex min-h-6 items-center justify-end gap-3 px-1 pt-1" data-testid="composer-status">
+              <div className="flex min-w-0 items-center gap-3">
+                {!narrow ? (
+                  <>
+                    {switcher}
+                    {gitState?.isGit ? (
+                      <button
+                        type="button"
+                        className="flex min-w-0 items-center gap-1 text-meta text-tertiary hover:text-primary"
+                        title={`${gitState.branch ?? '分离 HEAD'}${gitState.ahead > 0 ? ` · 领先 ${gitState.ahead}` : ''}${gitState.files.length > 0 ? ` · ${gitState.files.length} 个未提交改动` : ''}`}
+                        data-testid="git-branch"
+                        onClick={() => setGitOpen(true)}
+                      >
+                        <span aria-hidden>⎇</span>
+                        <span className="max-w-[160px] truncate font-mono">{gitState.branch ?? 'HEAD'}</span>
+                        {gitState.files.length > 0 ? <span className="shrink-0 text-secondary">{gitState.files.length} 改动</span> : null}
+                        {gitState.ahead > 0 ? <span className="shrink-0 text-tertiary">↑{gitState.ahead}</span> : null}
+                      </button>
+                    ) : null}
+                  </>
+                ) : null}
+                {live?.contextUsage ? <ContextMeter usage={live.contextUsage} /> : null}
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>
       </div>

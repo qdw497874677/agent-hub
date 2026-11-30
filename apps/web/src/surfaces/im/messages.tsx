@@ -332,8 +332,8 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center gap-2 border-b border-hair px-3 py-2">
-        <a className="text-meta text-tertiary md:hidden" aria-label="返回群列表" href={formatRoute({ page: 'messages', projectId: group.projectId, groupId: null })}>←</a>
+      <div className="flex min-w-0 items-center gap-2 border-b border-hair bg-panel px-3 py-2">
+        <a className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md text-meta text-tertiary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:hidden" aria-label="返回群列表" href={formatRoute({ page: 'messages', projectId: group.projectId, groupId: null })}>←</a>
         <h2 className="min-w-0 truncate text-body text-primary" data-testid="chat-title">{group.name}</h2>
         {group.needsUser ? <span data-testid="needs-you" className="shrink-0 rounded-sm border border-rust px-1.5 text-meta text-rust">需要你</span> : null}
         <div className="ml-auto flex shrink-0 items-center gap-1">
@@ -510,7 +510,7 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
             }}
           />
         </div>
-        <button type="submit" data-testid="group-send" aria-label="发送" className={`${SMALL} shrink-0`} disabled={send.isPending || !text.trim()}>
+        <button type="submit" data-testid="group-send" aria-label="发送" className={`${SMALL} min-h-[44px] min-w-[44px] shrink-0 bg-panel`} disabled={send.isPending || !text.trim()}>
           {compact ? (
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
               <path d="M12 19V5M5 12l7-7 7 7" />
@@ -555,7 +555,7 @@ export function MessagesPage({ projectId, groupId }: { projectId: string | null;
         }
       />
       <div className="flex min-h-0 flex-1">
-        <aside className={`${current ? 'hidden md:flex' : 'flex'} w-full min-w-0 flex-col border-r border-hair md:w-64 md:shrink-0`}>
+        <aside className={`${current ? 'hidden md:flex' : 'flex'} w-full min-w-0 flex-col border-r border-hair bg-panel md:w-64 md:shrink-0`}>
           <ul data-testid="group-list" className="min-h-0 flex-1 overflow-y-auto">
             {list.map((g) => (
               <li key={g.id}>
@@ -563,7 +563,7 @@ export function MessagesPage({ projectId, groupId }: { projectId: string | null;
                   data-testid="group-item"
                   href={formatRoute({ page: 'messages', projectId: pid, groupId: g.id })}
                   aria-current={g.id === current?.id ? 'page' : undefined}
-                  className={`flex items-start gap-2 border-b border-hair px-3 py-2.5 text-body ${g.id === current?.id ? 'bg-card text-primary' : 'text-secondary hover:bg-card'}`}
+                  className={`flex min-h-[44px] items-start gap-2 border-b border-l-2 border-hair px-3 py-2.5 text-body focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${g.id === current?.id ? 'border-l-ring bg-selected text-primary' : 'border-l-transparent text-secondary hover:bg-hover hover:text-primary'}`}
                 >
                   <span className="min-w-0 flex-1">
                     <span className="flex items-center gap-1.5">
@@ -610,7 +610,7 @@ export function MessagesPage({ projectId, groupId }: { projectId: string | null;
             <section className="flex min-w-0 flex-1 flex-col">
               <Chat group={current} onDrawer={openDrawer} />
             </section>
-            <aside className="hidden w-72 flex-col overflow-y-auto border-l border-hair lg:flex">
+            <aside className="hidden w-72 flex-col overflow-y-auto border-l border-hair bg-panel lg:flex">
               <h3 className="px-3 pt-2 text-meta text-tertiary">成员</h3>
               <MembersPanel groupId={current.id} projectId={pid} />
               <h3 className="px-3 pt-2 text-meta text-tertiary">调用链</h3>

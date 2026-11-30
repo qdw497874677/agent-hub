@@ -11,7 +11,7 @@ const OPTIONS: readonly [ThemePref, string, 'monitor' | 'moon' | 'sun'][] = [
 export function ThemeSwitch({ withLabel = true }: { withLabel?: boolean }) {
   const [pref, , setPref] = useThemePref();
   return (
-    <div className="flex items-center justify-between gap-3" data-testid="theme-switch">
+    <div className="flex flex-wrap items-center justify-between gap-3" data-testid="theme-switch">
       {withLabel ? <span className="text-meta text-secondary">主题</span> : null}
       <div role="radiogroup" aria-label="主题" className="flex gap-0.5 rounded-control border border-hair bg-canvas p-0.5">
         {OPTIONS.map(([value, label, icon]) => (
@@ -23,7 +23,7 @@ export function ThemeSwitch({ withLabel = true }: { withLabel?: boolean }) {
             aria-label={label}
             title={label}
             onClick={() => setPref(value)}
-            className={`flex h-7 items-center gap-1 rounded-[4px] px-2 text-meta ${pref === value ? 'bg-selected text-primary' : 'text-tertiary hover:text-primary'}`}
+            className={`flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-[4px] px-2 text-meta outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:pointer-fine:min-h-[28px] [@media(any-pointer:coarse)]:!min-h-[44px] ${pref === value ? 'bg-selected text-primary' : 'text-tertiary hover:text-primary'}`}
           >
             <Icon name={icon} size={13} />
             <span className="hidden sm:inline">{label}</span>

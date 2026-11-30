@@ -121,7 +121,7 @@ export function sessionTitle(canvas: CanvasDto, session: SessionDto): string {
   return `${task?.title ?? session.taskId} · ${agent?.label ?? session.agentId}`;
 }
 
-const BTN = 'flex h-9 w-8 shrink-0 items-center justify-center rounded-sm text-meta text-tertiary hover:bg-hair/40 hover:text-primary';
+const BTN = 'flex h-9 w-8 shrink-0 items-center justify-center rounded-md text-meta text-tertiary transition-colors hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40 [@media(any-pointer:coarse)]:h-[44px] [@media(any-pointer:coarse)]:w-[44px]';
 
 /**
  * 画布上面的窗口层（屏幕坐标）：画布平移缩放时窗口不动，字始终清楚。
@@ -235,9 +235,9 @@ export function CanvasWindowLayer({ windows, narrow, canvas, live, history, onRe
           }}
           onPointerCancel={() => { standaloneSwipe.current = null; }}
         >{pane(shown, <>
-          <button className="min-h-[44px] min-w-[44px] shrink-0 text-sub text-tertiary hover:text-primary" aria-label="‹ 画布" onClick={() => act((current) => minimizeWindow(current, shown.windowId))}>‹</button>
-          <button className="min-h-[44px] min-w-[44px] shrink-0 text-meta text-secondary hover:text-primary" aria-label={`窗口 ${index + 1}/${open.length}`} aria-haspopup="dialog" onClick={() => setChooser(true)}><span className="font-mono" data-testid="window-count">{index + 1}/{open.length}</span></button>
-          <button className="min-h-[44px] min-w-[44px] shrink-0 text-meta text-tertiary hover:text-primary" aria-label="关闭窗口" onClick={() => act((current) => closeWindow(current, shown.windowId))}>×</button>
+          <button className="min-h-[44px] min-w-[44px] shrink-0 rounded-md text-sub text-tertiary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" aria-label="‹ 画布" onClick={() => act((current) => minimizeWindow(current, shown.windowId))}>‹</button>
+          <button className="min-h-[44px] min-w-[44px] shrink-0 rounded-md text-meta text-secondary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" aria-label={`窗口 ${index + 1}/${open.length}`} aria-haspopup="dialog" onClick={() => setChooser(true)}><span className="font-mono" data-testid="window-count">{index + 1}/{open.length}</span></button>
+          <button className="min-h-[44px] min-w-[44px] shrink-0 rounded-md text-meta text-tertiary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" aria-label="关闭窗口" onClick={() => act((current) => closeWindow(current, shown.windowId))}>×</button>
         </>, go)}</div>
         {chooser ? (
           <Sheet title="已打开的窗口" testId="window-chooser" onClose={() => setChooser(false)} footer={
@@ -303,7 +303,7 @@ export function CanvasWindowLayer({ windows, narrow, canvas, live, history, onRe
               data-window-id={w.windowId}
               data-mode={w.mode}
               data-focused={isTop ? 'true' : undefined}
-              className={`flex h-full flex-col overflow-hidden rounded-md border bg-canvas shadow-lg ${isTop ? 'border-fg/40' : 'border-hair'}`}
+              className={`flex h-full flex-col overflow-hidden rounded-md border bg-canvas shadow-lg ${isTop ? 'border-ring' : 'border-hair'}`}
             >
               {pane(
                 w,
@@ -355,13 +355,13 @@ function WindowBar({
       {items.map(({ windowId, session, title, waiting, blocks, agentLabel }) => {
         const style = session ? statusStyle(session.status, session.lastSeq) : null;
         return (
-          <span key={windowId} className="flex shrink-0 items-center rounded-sm border border-hair">
-            <button className="flex h-9 max-w-[14rem] items-center gap-1.5 px-2 text-meta text-secondary hover:text-primary" onClick={() => onRestore(windowId)} title={title}>
+          <span key={windowId} className="flex shrink-0 items-center rounded-md border border-hair bg-panel">
+            <button className="flex min-h-9 max-w-[14rem] items-center gap-1.5 rounded-md px-2 text-meta text-secondary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]" onClick={() => onRestore(windowId)} title={title}>
               {style ? <span className={`block size-[7px] shrink-0 ${style.dot} ${style.shape}`} /> : null}
               <span className="truncate">{title}</span>
               {waiting && session ? <WaitingDot sessionId={session.id} blocks={blocks} agentLabel={agentLabel} /> : null}
             </button>
-            <button className="h-9 px-1.5 text-meta text-tertiary hover:text-primary" aria-label={`关闭 ${title}`} onClick={() => onClose(windowId)}>
+            <button className="min-h-9 rounded-md px-2 text-meta text-tertiary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px]" aria-label={`关闭 ${title}`} onClick={() => onClose(windowId)}>
               ×
             </button>
           </span>

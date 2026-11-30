@@ -1,11 +1,16 @@
 import type { AccountDto, ProviderModelDto } from './api.ts';
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON, SMALL_BUTTON } from './dialog-shell.tsx';
+import { managementAction, managementDanger, managementField, managementPrimary, ManagementStatus } from '../ui/management.tsx';
 import { providersApi, type ProviderDto, type ProviderInputDto } from './api.ts';
 import { useWorkers } from './workers.tsx';
 import { ModelEditor } from './provider-model-editor.tsx';
 import { buildProviderModels, draftFromModels, type ModelDraft } from './provider-models.ts';
+
+const INPUT = `${managementField} w-full min-w-0 [@media(any-pointer:coarse)]:!min-h-[44px]`;
+const PRIMARY_BUTTON = `${managementPrimary} [@media(any-pointer:coarse)]:!min-h-[44px]`;
+const SECONDARY_BUTTON = `${managementAction} [@media(any-pointer:coarse)]:!min-h-[44px]`;
+const SMALL_BUTTON = SECONDARY_BUTTON;
 
 /**
  * 模型提供商（ADR 0013）：个人 / 团队 / 全站三种作用域。
@@ -53,10 +58,10 @@ export function ProviderSettings({ me }: { me: AccountDto | null }) {
           }}
         />
       ) : (
-        <div className="mt-3 min-h-0 flex-1 overflow-y-auto">
-          {list.isPending ? <p className="text-meta text-tertiary">加载中…</p> : null}
-          {list.error ? <p className="text-meta text-rust">{errorText(list.error)}</p> : null}
-          {providers.length === 0 && !list.isPending ? <p className="text-meta text-tertiary">还没有模型提供商。</p> : null}
+        <div className="mt-3 min-w-0">
+          {list.isPending ? <ManagementStatus state="loading" text="加载中…" /> : null}
+          {list.error ? <ManagementStatus state="error" text={errorText(list.error) ?? '出错了'} /> : null}
+          {providers.length === 0 && !list.isPending && !list.error ? <ManagementStatus text="还没有模型提供商。" /> : null}
           <ul className="flex flex-col gap-2">
             {providers.map((provider) => (
               <ProviderRow key={provider.id} provider={provider} onEdit={() => setEditing(provider)} onChanged={refresh} />
@@ -80,7 +85,7 @@ function ProviderRow({ provider, onEdit, onChanged }: { provider: ProviderDto; o
   const remove = useMutation({ mutationFn: () => providersApi.remove(provider.id), onSuccess: onChanged });
   const check = test.data ?? provider.lastCheck;
   return (
-    <li className="rounded-sm border border-hair p-3" data-testid={`provider-${provider.slug}`}>
+    <li className="min-w-0 rounded-control border border-hair bg-panel p-3 md:p-4" data-testid={`provider-${provider.slug}`}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-sub text-primary">{provider.name}</span>
         <span className="text-meta text-tertiary">hub-{provider.slug}</span>
@@ -119,7 +124,7 @@ function ProviderRow({ provider, onEdit, onChanged }: { provider: ProviderDto; o
             编辑
           </button>
           <button
-            className={SMALL_BUTTON}
+            className={`${managementDanger} [@media(any-pointer:coarse)]:!min-h-[44px]`}
             disabled={remove.isPending}
             onClick={() => {
               if (window.confirm(`删除模型提供商「${provider.name}」？用它的会话下次启动会失败。`)) remove.mutate();
@@ -161,7 +166,7 @@ function ProviderForm({ existing, canHub, canTeam, onDone }: { existing: Provide
   const label = 'mb-1 mt-3 block text-meta text-secondary';
   return (
     <form
-      className="mt-2 min-h-0 flex-1 overflow-y-auto"
+      className="mt-4 min-w-0 rounded-control border border-hair bg-panel p-3 md:p-4"
       onKeyDown={(event) => {
         // 输入框里按回车不要提交整个表单；多行额外参数、按钮和「看示例」的展开保持原生行为。
         const tag = (event.target as HTMLElement).tagName;
@@ -228,7 +233,7 @@ function ProviderForm({ existing, canHub, canTeam, onDone }: { existing: Provide
         <option value="direct">机器直连（默认：密钥下发到机器的本机中继）</option>
         <option value="hub">经 hub 中转（密钥不离开 hub；机器要能连到 hub）</option>
       </select>
-      <label className="mt-3 flex items-center gap-2 text-meta text-secondary">
+      <label className="mt-3 flex min-h-[44px] items-center gap-2 text-meta text-secondary md:pointer-fine:min-h-[30px] [@media(any-pointer:coarse)]:!min-h-[44px]">
         <input type="checkbox" checked={form.enabled} onChange={(event) => set('enabled', event.target.checked)} /> 启用
       </label>
       {save.error ? <p className="mt-2 text-meta text-rust">{errorText(save.error)}</p> : null}

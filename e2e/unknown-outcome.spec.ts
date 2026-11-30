@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect } from '@playwright/test';
@@ -58,6 +58,11 @@ for (const width of [1280, 390]) {
       await expect(card).toBeVisible();
       await expect(card).toContainText('这一轮结果待确认');
       await expect(card.getByTestId('unknown-guidance')).toContainText('先核对工作目录和会话记录');
+      if (process.env['E2E_SCREENSHOTS']) {
+        mkdirSync(process.env['E2E_SCREENSHOTS'], { recursive: true });
+        await card.scrollIntoViewIfNeeded();
+        await page.screenshot({ path: join(process.env['E2E_SCREENSHOTS'], `timeline-unknown-${width}.png`) });
+      }
       // 没有「重发 / 不用了」这类可以假装结论的按钮。
       await expect(card.getByRole('button')).toHaveCount(0);
       await expect(page.getByTestId('turn-progress-elapsed')).toHaveCount(0);

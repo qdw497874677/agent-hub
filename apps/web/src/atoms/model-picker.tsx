@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { Command } from 'cmdk';
+import { ComboboxCollection, ComboboxEmpty, ComboboxGroup, ComboboxGroupLabel, ComboboxInput, ComboboxItem, ComboboxList, InlineCombobox } from '../ui/combobox.tsx';
 import { Sheet } from '../shell/dialog-shell.tsx';
 import { useNarrow } from '../shell/device.ts';
 import { groupModels, pushRecent, type ModelItem } from './model-list.ts';
@@ -25,7 +25,7 @@ function readRecent(scope: string): string[] {
 /**
  * 全站唯一的模型选择器（输入框、派生对话框、Bot 设置共用）：照 VS Code Quick Pick / Raycast 的做法，一个按钮打开「搜索框 + 分组列表」。
  * 不论清单长短都用它，不替人自动选：值为空就显示占位。
- * cmdk 管键盘和无障碍；按提供方分组，最近用过的置顶（按 agent 记在本机浏览器里）。
+ * 按提供方分组，最近用过的置顶（按 agent 记在本机浏览器里）。
  * 宽屏是居中的浮层，窄屏走底部抽屉（Sheet：贴底、占满宽度、可拖把手关），行高够手指点。
  * 用 portal 挂到 body，画布的缩放变换不影响它。
  */
@@ -191,17 +191,35 @@ function ModelSheet({
   const narrow = useNarrow();
   const recent = useMemo(() => readRecent(scope), [scope]);
   const groups = useMemo(() => groupModels(items, query, recent), [items, query, recent]);
-  // 同一个模型可能同时在「最近用过」和它的提供方组里，cmdk 的 value 用「组:模型」保证唯一
-  const keyOf = (heading: string, model: string) => `${heading}:${model}`;
+  // 最近用过和提供方组可能包含同一模型；行身份与模型值分开。
+  const rows = useMemo(() => groups.map((group, groupIndex) => {
+    const isRecent = !query.trim() && groupIndex === 0 && recent.some((id) => items.some((item) => item.value === id));
+    const occurrences = new Map<string, number>();
+    return {
+      ...group,
+      items: group.items.map((item) => {
+        const occurrence = occurrences.get(item.value) ?? 0;
+        occurrences.set(item.value, occurrence + 1);
+        return { item, id: JSON.stringify([isRecent ? 'recent' : 'provider', group.heading, item.value, occurrence]) };
+      })
+    };
+  }), [groups, items, query, recent]);
   const title = dialogTitle ?? `选择${label}`;
-  const [selected, setSelected] = useState(() => {
-    const home = groups.find((group) => group.items.some((item) => item.value === value));
-    return home ? keyOf(home.heading, value) : '';
-  });
+  const composing = useRef(false);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
-    const first = groups[0];
-    if (query !== '' && first?.items[0]) setSelected(keyOf(first.heading, first.items[0].value));
-  }, [groups, query]);
+    // Sheet 和外层对话框都在 window 监听 Escape；最上层先截获，避免同时关闭。
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.stopImmediatePropagation();
+      if (composing.current || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      closeRef.current();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
 
   const pick = (picked: string) => {
     if (recordRecent) {
@@ -215,40 +233,34 @@ function ModelSheet({
   };
 
   const command = (
-        <Command
-          label={title}
-          shouldFilter={false}
-          value={selected}
-          onValueChange={setSelected}
-          loop
-          className={`flex min-h-0 flex-1 flex-col ${narrow ? 'pb-[env(safe-area-inset-bottom)]' : ''}`}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              // 别让外层对话框（DialogShell 在 window 上听 Esc）跟着一起关
-              event.preventDefault();
-              event.stopPropagation();
-              onClose();
-            }
-          }}
-        >
+        <InlineCombobox<(typeof rows)[number]['items'][number]> inline items={rows} filteredItems={rows} filter={null}
+          value={null} inputValue={query} autoHighlight highlightItemOnHover={false}
+          itemToStringLabel={(row) => row.item.label} itemToStringValue={(row) => row.id}
+          onInputValueChange={(next, details) => { if (details.reason === 'input-change' || details.reason === 'input-clear') setQuery(next); }}
+          onValueChange={(row) => { if (!row || row.item.disabled) return; newSessionModels?.has(row.item.value) ? onNewSession(row.item.value) : pick(row.item.value); }}>
+        <div className={`flex min-h-0 flex-1 flex-col ${narrow ? 'pb-[env(safe-area-inset-bottom)]' : ''}`}
+          onKeyDownCapture={(event) => {
+            if (event.key === 'Enter' && (composing.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)) event.stopPropagation();
+          }}>
           <div className="flex items-center gap-2 border-b border-hair px-3">
             <span aria-hidden className="text-tertiary">
               ⌕
             </span>
-            <Command.Input
+            <ComboboxInput
               autoFocus={!sessionPicker || !narrow}
               aria-label={`搜索${label}`}
-              value={query}
-              onValueChange={setQuery}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={() => { composing.current = false; }}
+              onBlur={() => { composing.current = false; }}
               placeholder={agentLabel ? '搜索模型或提供方…' : `搜索${label}或提供方…（共 ${items.length} 个）`}
               spellCheck={false}
               autoCapitalize="off"
               autoCorrect="off"
-              className="min-w-0 flex-1 bg-transparent py-3 text-body text-primary outline-none placeholder:text-tertiary"
+              className="flex-1 rounded-control px-1"
             />
             <button
               type="button"
-              className="-mr-1 min-h-[44px] shrink-0 rounded-sm px-2 text-meta text-secondary hover:bg-card-raised sm:min-h-0 sm:py-1"
+              className="-mr-1 min-h-[44px] shrink-0 rounded-control px-2 text-meta text-secondary hover:bg-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [@media(pointer:fine)]:min-h-0 [@media(pointer:fine)]:py-1"
               onClick={onClose}
             >
               取消
@@ -265,23 +277,19 @@ function ModelSheet({
               {note}
             </p>
           ) : null}
-          <Command.List data-testid={sessionPicker && agentLabel ? 'session-model-list' : undefined} className="min-h-0 flex-1 overflow-y-auto p-1.5 [scroll-padding-block:6px]">
-            <Command.Empty className="px-3 py-3 text-meta text-tertiary">没有匹配的{label}</Command.Empty>
-            {groups.map((group) => (
-              <Command.Group
-                key={group.heading}
-                heading={group.heading}
-                className="[&_[cmdk-group-heading]]:px-3 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:pt-2 [&_[cmdk-group-heading]]:text-meta [&_[cmdk-group-heading]]:text-tertiary"
-              >
-                {group.items.map((item) => (
-                  <Command.Item
-                    key={keyOf(group.heading, item.value)}
-                    value={keyOf(group.heading, item.value)}
+          <ComboboxList data-testid={sessionPicker && agentLabel ? 'session-model-list' : undefined} className="flex-1 p-1.5">
+            {rows.map((group, groupIndex) => (
+              <ComboboxGroup key={`${groupIndex}:${group.heading}`} items={group.items}>
+                <ComboboxGroupLabel className="px-3 pb-1 pt-2 text-meta text-tertiary">{group.heading}</ComboboxGroupLabel>
+                <ComboboxCollection>{(row: (typeof group.items)[number]) => {
+                  const { item } = row;
+                  return <ComboboxItem
+                    key={row.id}
+                    value={row}
                     disabled={item.disabled === true}
-                    onSelect={() => newSessionModels?.has(item.value) ? onNewSession(item.value) : pick(item.value)}
-                    aria-label={newSessionModels?.has(item.value) ? `${item.label}，用此模型新开会话` : undefined}
+                    aria-label={newSessionModels?.has(item.value) ? `${item.label}，用此模型新开会话` : item.label}
                     data-testid={newSessionModels?.has(item.value) ? 'new-session-with-model' : undefined}
-                    className="flex min-h-[48px] cursor-pointer items-center gap-2 rounded-sm px-3 text-body text-secondary data-[disabled=true]:cursor-not-allowed data-[disabled=true]:opacity-45 data-[selected=true]:bg-selected data-[selected=true]:text-primary sm:min-h-0 sm:py-1.5"
+                    className="min-h-[44px] w-full cursor-pointer gap-2 px-3 text-body text-secondary data-[disabled]:opacity-45 [&:not([data-disabled]):hover]:bg-hover [@media(pointer:fine)]:min-h-0 [@media(pointer:fine)]:py-1.5"
                   >
                     <span aria-hidden className="w-4 shrink-0 text-center text-primary">
                       {item.value === value ? '✓' : ''}
@@ -298,12 +306,14 @@ function ModelSheet({
                       {item.description ? <span className="block text-meta text-tertiary">{item.description}</span> : null}
                       {newSessionModels?.has(item.value) ? <span className="block text-meta text-link">用此模型新开会话 →</span> : null}
                     </span>
-                  </Command.Item>
-                ))}
-              </Command.Group>
+                  </ComboboxItem>;
+                }}</ComboboxCollection>
+              </ComboboxGroup>
             ))}
-          </Command.List>
-        </Command>
+          </ComboboxList>
+          <ComboboxEmpty className="px-3 py-3 text-meta text-tertiary empty:hidden">没有匹配的{label}</ComboboxEmpty>
+        </div>
+        </InlineCombobox>
   );
 
   // 窄屏：底部抽屉，把手能拖、遮罩能点、Esc 能关（都收在 dialog-shell 里）

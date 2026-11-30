@@ -148,15 +148,16 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
           });
           const targetRow = status && rows.find((row) => row.id === status.target);
           const target = targetRow ? `${targetRow.label} · ${targetRow.source}` : status && String(status.target);
-          const next = status?.state === 'pending' ? `正在切换：${target}（等待运行时确认）`
-            : status?.state === 'saved' && status.target !== currentModel ? `待下次启动生效：${target}`
-            : status?.state === 'unconfirmed' ? `未确认的切换：${target}` : undefined;
+          const nextText = status?.state === 'pending' ? '等待切换回执'
+            : status?.state === 'saved' && status.target !== currentModel ? '待下次启动生效'
+            : status?.state === 'unconfirmed' ? '切换未确认' : undefined;
           return (
             <SessionModelPicker
               key={`${sessionId}:${option.id}`}
-              current={{ id: session.agentId, label: agentLabel, rows, note: !hasModel ? '运行时尚未报告模型清单，或不支持在会话中换模型' : undefined }}
-              currentModel={currentModel} alternatives={handoff.alternatives} catalogNote={handoff.note}
-              next={next} disabled={disabled} pending={waiting}
+              current={{ id: session.agentId, label: agentLabel, rows, notice: !hasModel ? { text: '运行时未报告模型', warning: true }
+                : !currentModel && !nextText ? { text: '当前模型未确认', warning: true } : undefined }}
+              currentModel={currentModel} alternatives={handoff.alternatives} catalogNotice={handoff.notice}
+              next={nextText && target ? { text: nextText, target } : undefined} disabled={disabled} pending={waiting}
               className={`${compact ? `min-w-[44px] ${mobile ? 'min-h-[44px] flex-1 basis-0' : 'shrink basis-auto option-control'} ${CHIP}` : 'rounded-sm border border-hair bg-card px-1 py-0.5'} max-w-[180px] text-meta text-secondary outline-none hover:border-strong focus:border-ring`}
             />
           );

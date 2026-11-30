@@ -1053,7 +1053,7 @@ export function ChatBlock({
           <ProvenanceView text={block.text} author={block.author} messageSource={block.messageSource} sessionId={sessionId} />
         ) : block.text !== '' ? (
           <div
-            className={`max-w-[85%] whitespace-pre-wrap rounded-[var(--radius-overlay)] rounded-br-sm bg-card-raised px-3 py-2 text-chat text-primary transition-opacity duration-150 ${
+            className={`max-w-[85%] whitespace-pre-wrap break-words rounded-[var(--radius-overlay)] rounded-br-sm bg-card-raised px-4 py-3 text-chat text-primary motion-safe:transition-opacity motion-safe:duration-150 ${
               queued ? 'opacity-80' : ''
             }`}
           >
@@ -1271,7 +1271,7 @@ export function WorkGroup({
   const spent = durationText(summary.durationMs);
   return (
     <div
-      className="min-w-0"
+      className="min-w-0 border-b border-hair/70 pb-1"
       data-testid="work-group"
       data-live={live && !stale ? 'true' : undefined}
     >
@@ -1289,7 +1289,7 @@ export function WorkGroup({
         ) : null}
         {spent ? <span className="ml-auto shrink-0 tabular-nums">{spent}</span> : null}
       </button>
-      <div className="flex min-w-0 flex-col gap-2">{children(open, visited || forceOpen)}</div>
+      <div className="flex min-w-0 flex-col gap-2 border-l border-hair pl-3">{children(open, visited || forceOpen)}</div>
     </div>
   );
 }

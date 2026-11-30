@@ -306,7 +306,7 @@ function BotGrants({ bot, projectId }: { bot: BotRecordDto; projectId: string })
   });
   const error = add.error ?? revoke.error;
   return (
-    <div data-testid="bot-grants" className="flex min-w-0 flex-col gap-2 rounded-sm border border-hair bg-card p-2">
+    <div data-testid="bot-grants" className="flex min-w-0 flex-col gap-2 rounded-md border border-hair bg-card p-3">
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
         <p className="text-meta text-secondary">项目授权</p>
         <p className="min-w-0 text-meta text-tertiary">{BOT_GRANTS_HINT}</p>
@@ -386,7 +386,7 @@ function GrantPicker({ teamId, projectId, grantedIds, onClose }: {
           {view.items.map((b) => (
             <li key={b.id} className="min-w-0">
               <button type="button" data-testid="bot-grant-option" data-id={b.id} data-name={b.name}
-                className="flex w-full min-w-0 items-start gap-2 rounded-sm border border-hair bg-card p-2 text-left hover:border-strong disabled:opacity-40"
+                className="flex w-full min-w-0 items-start gap-2 rounded-md border border-hair bg-card p-2 text-left hover:border-strong hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40"
                 disabled={grant.isPending} onClick={() => grant.mutate(b.id)}>
                 <BotAvatar bot={b} size={28} />
                 <span className="min-w-0 flex-1">
@@ -462,7 +462,7 @@ function BotForm({ projectId, bot, onDone }: { projectId: string; bot: BotRecord
           {RUNTIMES.map((r) => (
             <button key={r.id} type="button" role="radio" aria-checked={agentId === r.id} data-testid="bot-runtime" data-runtime={r.id}
               onClick={() => setAgentId(r.id)}
-              className={`rounded-sm border px-2.5 py-1 ${agentId === r.id ? 'border-fg/40 bg-selected text-primary' : 'border-hair text-secondary'}`}>{r.label}</button>
+              className={`min-h-9 rounded-md border px-2.5 py-1 hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] ${agentId === r.id ? 'border-strong bg-selected text-primary' : 'border-hair text-secondary'}`}>{r.label}</button>
           ))}
           {!known ? <span className="rounded-sm border border-fg/40 bg-selected px-2.5 py-1 text-primary">{agentId}</span> : null}
         </div>
@@ -637,7 +637,7 @@ export function BotsPage({ projectId }: { projectId: string | null }) {
       <PageBody className="flex flex-col gap-3">
         <div className="flex flex-wrap items-start gap-2">
           <p data-testid="bots-scope-note" className="min-w-0 text-meta text-tertiary">{BOT_SCOPE_NOTE}</p>
-          <div className="ml-auto flex shrink-0 flex-wrap gap-1.5">
+          <div className="ml-auto flex min-w-0 flex-wrap gap-1.5">
             {/* 列表非空时也要能「把团队里已有的拿过来」，否则第 N 个 bot 没入口。 */}
             {pid && teamId && !bots.isLoading ? (
               <button data-testid="bot-grant-open" className={SMALL} onClick={() => setPicking(true)}>
@@ -658,7 +658,7 @@ export function BotsPage({ projectId }: { projectId: string | null }) {
           {list.map((b) => editing === b.id && pid ? (
             <li key={b.id}><BotForm projectId={pid} bot={b} onDone={() => setEditing(null)} /></li>
           ) : (
-            <li key={b.id} data-testid="bot-item" data-name={b.name} className="flex items-start gap-3 rounded-md border border-hair bg-card p-3">
+            <li key={b.id} data-testid="bot-item" data-name={b.name} className="flex min-w-0 items-start gap-3 rounded-md border border-hair bg-panel p-3">
               <BotAvatar bot={b} size={36} />
               <div className="min-w-0 flex-1">
                 <p className="text-body text-primary">{botLabel(b)} <span className="text-meta text-tertiary">@{b.name}</span></p>

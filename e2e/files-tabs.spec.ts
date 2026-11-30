@@ -61,6 +61,8 @@ for (const [name, width, height] of [['mobile-390', 390, 844], ['desktop-1280', 
     await openSessionTool(page, 'files');
     const files = page.getByTestId('files-panel-files');
     await expect(files).toBeVisible();
+    await expect(files.getByTestId('files-find')).toBeVisible();
+    if (width >= 768) await expect(files.getByTestId('files-resizer')).toBeVisible();
     if (width < 768) await expect(page.getByRole('log', { name: '会话记录' })).toBeHidden();
     else await expect(page.getByRole('log', { name: '会话记录' })).toBeVisible();
     await files.locator('[data-path="src"]').click();
@@ -69,8 +71,13 @@ for (const [name, width, height] of [['mobile-390', 390, 844], ['desktop-1280', 
     expect(await fits()).toBe(true);
     await page.screenshot({ path: `${SHOTS}/files-${name}.png` });
     if (width < 768) {
+      await expect(files.getByTestId('files-list')).toBeHidden();
       await files.getByTestId('files-back').click();
       await expect(files.locator('[data-path="README.md"]')).toBeVisible();
+      await expect(files.locator('[data-path="src/app.ts"]')).toBeFocused();
+      await expect(files.locator('[data-path="src/app.ts"]')).toHaveAttribute('data-last-read', 'true');
+    } else {
+      await expect(files.getByTestId('files-list')).toBeVisible();
     }
 
     await openSessionTool(page, 'changes');

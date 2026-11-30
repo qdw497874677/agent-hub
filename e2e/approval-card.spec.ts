@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect } from '@playwright/test';
@@ -62,6 +62,11 @@ test('批准卡：显示、手机尺寸、点允许发出回答；不存在的�
   await expect(card.locator('xpath=ancestor::*[@data-testid="work-group"]')).toHaveCount(0);
   await expect(card).toContainText('rm -rf build/');
   await expect(card.getByTestId('approval-countdown')).toContainText('秒内不回答就当拒绝');
+  if (process.env['E2E_SCREENSHOTS']) {
+    mkdirSync(process.env['E2E_SCREENSHOTS'], { recursive: true });
+    await card.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: join(process.env['E2E_SCREENSHOTS'], 'timeline-approval-390.png') });
+  }
   for (const button of [card.getByTestId('approval-allow'), card.getByTestId('approval-deny')]) {
     const box = await button.boundingBox();
     expect(box!.height).toBeGreaterThanOrEqual(44);

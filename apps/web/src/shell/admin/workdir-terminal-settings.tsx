@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { call } from '../api/http.ts';
-import { DANGER, INPUT, Panel, Section, SMALL } from './shared.tsx';
+import { ManagementPanel as Panel, ManagementSection as Section, managementField, managementAction as SMALL, managementDanger as DANGER } from '../../ui/management.tsx';
+
+const INPUT = `${managementField} w-full min-w-0`;
 
 type Settings = {
   mode: 'managed' | 'deployment' | 'unavailable';
@@ -93,7 +95,7 @@ export function WorkdirTerminalSettings() {
                       {data.mode === 'managed' && !data.enabled && !data.canEnable && data.blockedReason ? <p className="mt-1 text-meta text-rust">{data.blockedReason}</p> : null}
                     </div>
                     {data.mode === 'managed' ? (
-                      <label className="flex min-h-11 min-w-11 shrink-0 cursor-pointer items-center justify-center">
+                      <label className="flex size-[44px] shrink-0 cursor-pointer items-center justify-center rounded-control focus-within:ring-2 focus-within:ring-ring">
                         <input
                           type="checkbox"
                           role="switch"

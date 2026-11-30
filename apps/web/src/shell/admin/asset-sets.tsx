@@ -3,7 +3,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { assetSetsApi, assetsApi } from '../api.ts';
 import type { AssetSetDto, AssetSetInputDto } from '../api.ts';
 import { DialogShell, INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON } from '../dialog-shell.tsx';
-import { DANGER, Empty, Panel, SMALL, Section, at, errorText } from './shared.tsx';
+import { DANGER, at, errorText } from './shared.tsx';
+import { ManagementStatus as Empty, ManagementPanel as Panel, ManagementSection as Section, managementAction, managementPrimary, managementRow } from '../../ui/management.tsx';
 import {
   ASSET_SET_DESCRIPTION_MAX,
   ASSET_SET_ITEMS_MAX,
@@ -28,14 +29,14 @@ export function AssetSets() {
       <Section
         title="资产组合"
         aside={
-          <button data-testid="asset-set-new" className={PRIMARY_BUTTON} onClick={() => setEditing('new')}>
+          <button data-testid="asset-set-new" className={managementPrimary} onClick={() => setEditing('new')}>
             新建组合
           </button>
         }
       >
         <Panel>
           {sets.isLoading ? (
-            <Empty text="载入中…" />
+            <Empty text="载入中…" state="loading" />
           ) : list.length ? (
             <ul data-testid="asset-sets">
               {list.map((set) => (
@@ -44,10 +45,10 @@ export function AssetSets() {
                   data-testid="asset-set"
                   data-set-id={set.id}
                   data-name={set.name}
-                  className="flex flex-wrap items-start gap-2 border-b border-hair px-3 py-2.5 last:border-b-0"
+                  className={`${managementRow} flex flex-wrap items-start gap-2`}
                 >
                   <div className="min-w-0 flex-1">
-                    <p className="break-words text-body text-primary">{set.name}</p>
+                    <p className="text-body font-medium text-primary [overflow-wrap:anywhere]">{set.name}</p>
                     <p className="break-words text-meta text-tertiary">
                       {itemCountText(set.items.length)} · 更新于 {at(set.updatedAt)}
                     </p>
@@ -55,14 +56,14 @@ export function AssetSets() {
                       <p className="mt-0.5 line-clamp-2 break-words text-meta text-secondary">{set.description}</p>
                     ) : null}
                   </div>
-                  <button className={SMALL} onClick={() => setEditing(set)}>
+                  <button className={managementAction} onClick={() => setEditing(set)}>
                     编辑
                   </button>
                 </li>
               ))}
             </ul>
           ) : (
-            <Empty text="还没有资产组合。" />
+            <Empty text={sets.isError ? '资产组合读取失败' : '还没有资产组合。'} state={sets.isError ? 'error' : 'empty'} />
           )}
         </Panel>
         {sets.error ? (

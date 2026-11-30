@@ -4,7 +4,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { marketApi, type FindingLineDto, type McpRiskSummaryDto, type SubmissionDetailDto } from '../api.ts';
 import { PRIMARY_BUTTON, SECONDARY_BUTTON } from '../dialog-shell.tsx';
 import { formatRoute } from '../route.ts';
-import { INPUT, SMALL, DANGER, at, errorText, Section, Panel } from '../admin/shared.tsx';
+import { at, errorText } from '../admin/shared.tsx';
+import { managementAction as SMALL, managementDanger as DANGER, managementField, ManagementSection as Section, ManagementPanel as Panel } from '../../ui/management.tsx';
 import { CHANGE_TEXT } from '../admin/assets.tsx';
 import { SCOPE_TEXT, STATUS_TEXT, KIND_TEXT, targetText } from './labels.ts';
 
@@ -17,6 +18,7 @@ const LEVEL_CLASS = { info: 'text-tertiary', warn: 'text-warning', high: 'text-r
 const RISK_TEXT = { low: '低', medium: '中', high: '高' } as const;
 const ORIGIN_TEXT = { user: '手动提交', git: 'Git 更新', token: '开放 API 令牌', migration: '迁移' } as const;
 const SECRET_FROM = { personal: '个人', team: '团队', hub: 'hub', null: '缺失' } as const;
+const INPUT = `${managementField} w-full`;
 
 type Comment = SubmissionDetailDto['comments'][number];
 
@@ -27,8 +29,8 @@ export function ReviewPage({ submissionId }: { submissionId: string }) {
   const d = detail.data;
   const s = d.submission;
   return (
-    <div data-testid="review-page">
-      <a className="text-meta text-tertiary hover:text-primary" href={formatRoute({ page: 'assets', tab: 'pending', reviewId: null })}>
+    <div data-testid="review-page" className="min-w-0">
+      <a className={SMALL} href={formatRoute({ page: 'assets', tab: 'pending', reviewId: null })}>
         ← 待审
       </a>
       <div className="mb-3 mt-1 flex flex-wrap items-baseline gap-2">
@@ -42,7 +44,7 @@ export function ReviewPage({ submissionId }: { submissionId: string }) {
           {STATUS_TEXT[s.status] ?? s.status}
         </span>
       </div>
-      <p className="mb-1 text-meta text-secondary">
+      <p className="mb-1 break-words text-meta text-secondary">
         {d.submitter} · {ORIGIN_TEXT[s.origin]} · {at(s.createdAt)} · 版本 <span className="font-mono">{s.digest.slice(0, 12)}</span> · 需 {d.needed} 人通过，已{' '}
         {s.approvals.length}
       </p>
@@ -59,7 +61,7 @@ export function ReviewPage({ submissionId }: { submissionId: string }) {
         </p>
       ) : null}
       {d.reviewers.length ? <p className="mb-3 text-meta text-tertiary">审核人：{d.reviewers.join('、')}</p> : null}
-      {s.reason ? <p className="mb-3 rounded-sm border border-hair bg-card px-2.5 py-1.5 text-meta text-primary">理由：{s.reason}</p> : null}
+      {s.reason ? <p className="mb-3 break-words rounded-control border border-hair bg-panel px-3 py-2 text-meta text-primary">理由：{s.reason}</p> : null}
 
       <Report detail={d} />
       <Decision detail={d} />

@@ -1,17 +1,59 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test, expect } from '@playwright/test';
+import { test, expect, type Locator, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { hideSessionOptions, showSessionAgent, showSessionOptions } from './session-composer-controls.ts';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
 
 test.afterAll(() => stopFakeWorker());
 
+async function settled(popup: Locator) {
+  await expect(popup).toHaveCSS('opacity', '1');
+}
+
+async function holdPickerChunk(page: Page) {
+  const url = /\/assets\/session-model-picker-panel-[\w-]+\.js$/;
+  let requestCount = 0;
+  let resume!: (fail: boolean) => void;
+  let done!: () => void;
+  const held = new Promise<boolean>((resolve) => { resume = resolve; });
+  const finished = new Promise<void>((resolve) => { done = resolve; });
+  await page.route(url, async (route) => {
+    requestCount++;
+    try {
+      if (await held) await route.abort('failed');
+      else await route.continue();
+    } finally { done(); }
+  });
+  return {
+    requests: () => requestCount,
+    release: resume,
+    finish: async (fail = false) => {
+      await expect.poll(() => requestCount, { message: 'the picker must request its on-demand chunk', timeout: 5000 }).toBe(1);
+      const response = fail ? undefined : page.waitForResponse(url, { timeout: 5000 });
+      resume(fail);
+      await finished;
+      if (response) await (await response).finished();
+      await page.unroute(url);
+    },
+  };
+}
+
+async function swipeList(page: Page, list: Locator) {
+  const { x, y, width, height } = (await list.boundingBox())!;
+  const cdp = await page.context().newCDPSession(page);
+  const point = (i: number) => [{ x: Math.round(x + width / 2), y: Math.round(y + height * (0.8 - i * 0.05)) }];
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: point(0) });
+  for (let i = 1; i <= 12; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: point(i) });
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await cdp.detach();
+}
+
 for (const width of [1280, 390]) {
   test.describe(`${width}px viewport`, () => {
   if (width === 390) test.use({ isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
-  test(`Agent 和模型：专注页与画布 ${width}px`, async ({ page, baseURL }) => {
+  test(`Agent 和模型：专注页与画布 ${width}px`, async ({ page, baseURL }, testInfo) => {
     test.setTimeout(120_000);
     await page.setViewportSize({ width, height: 844 });
     await loginByApi(page);
@@ -21,6 +63,7 @@ for (const width of [1280, 390]) {
     const dir = mkdtempSync(join(tmpdir(), 'agent-model-'));
     let releaseRead: (() => void) | undefined;
     let release: (() => void) | undefined;
+    let chunk: Awaited<ReturnType<typeof holdPickerChunk>> | undefined;
     try {
       const project = await (await page.request.post('/api/projects', { data: { name: `Agent 模型 ${width} ${Date.now()}`, rootPath: dir, workerId }, headers })).json() as { id: string };
       const task = await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '模型选择' }, headers })).json() as { id: string };
@@ -45,11 +88,11 @@ for (const width of [1280, 390]) {
       let revision = Date.now();
       let includeModel = true;
       const spec = () => [
-        ...(includeModel ? [{ id: 'model', label: '模型', category: 'model', kind: 'select', current, choices: ['local/a', 'local/b', 'hub-demo/c'].map((value) => ({ kind: 'value', value: { value, label: value } })) }] : []),
+        ...(includeModel ? [{ id: 'model', label: '模型', category: 'model', kind: 'select', current, choices: ['local/a', 'local/b', 'hub-demo/c', ...Array.from({ length: 10 }, (_, i) => `local/long-model-name-${i + 1}`)].map((value) => ({ kind: 'value', value: { value, label: value } })) }] : []),
         { id: 'effort', label: '思考强度', category: 'thought_level', kind: 'select', current: effort, choices: (current === 'local/b' ? ['low', 'high', 'max'] : ['low', 'high']).map((value) => ({ kind: 'value', value: { value, label: value } })) },
         { id: 'agent', label: '模式 Agent', category: 'agent', kind: 'select', current: 'build', choices: ['build', 'plan'].map((value) => ({ kind: 'value', value: { value, label: value } })) }
       ];
-      const inject = (s: any) => ({ ...s, updatedAt: new Date(revision).toISOString(), model: saved, options: { ...s.options, model: saved, effort, agent: 'build' }, optionSpec: spec() });
+      const inject = (s: any) => ({ ...s, updatedAt: revision, model: saved, options: { ...s.options, model: saved, effort, agent: 'build' }, optionSpec: spec() });
       await page.route(`**/api/projects/${project.id}/canvas`, async (route) => {
         const result = await route.fetch();
         const body = await result.json();
@@ -101,7 +144,9 @@ for (const width of [1280, 390]) {
         if (mode === 'saved') saved = 'local/a';
         await route.fulfill({ json: { state: mode === 'delayed' || mode === 'mismatch' ? 'confirmed' : mode, session: inject(body) } }).catch(() => {});
       });
-      await page.goto(`/#/p/${project.id}/focus/${session.id}`);
+      const focusUrl = `/#/p/${project.id}/focus/${session.id}`;
+      chunk = await holdPickerChunk(page);
+      await page.goto(focusUrl);
       const draft = page.getByLabel('发送消息');
       await draft.fill('保留草稿');
       const picker = page.getByTestId('session-model-trigger');
@@ -113,16 +158,148 @@ for (const width of [1280, 390]) {
       await expect(page.getByRole('combobox', { name: '思考强度' })).toBeVisible();
       await expect(page.getByRole('combobox', { name: '模式 Agent' })).toBeVisible();
       await hideOptions();
-      await picker.click();
       const dialog = page.getByRole('dialog', { name: '选择 Agent 与模型' });
+      const search = dialog.getByRole('combobox');
+      await test.step('首个鼠标/触控操作打开冷加载面板，意图预取不打开', async () => {
+        expect(chunk!.requests()).toBe(0);
+        const button = await picker.elementHandle();
+        if (!compact) {
+          await picker.hover();
+          await expect.poll(chunk!.requests).toBe(1);
+          await expect(picker).toHaveAttribute('aria-expanded', 'false');
+        }
+        await (compact ? picker.tap() : picker.click());
+        await expect.poll(chunk!.requests).toBe(1);
+        await expect(picker).toHaveAccessibleDescription('正在载入模型选择器…');
+        await expect(picker).toHaveAttribute('aria-busy', 'true');
+        await expect(dialog).toBeHidden();
+        await chunk!.finish();
+        await expect(dialog).toHaveCount(1);
+        await expect(dialog).toBeVisible();
+        await expect(compact ? dialog : search).toBeFocused();
+        expect(await button?.evaluate((el) => el === document.querySelector('[data-testid="session-model-trigger"]'))).toBe(true);
+        await expect(picker).not.toHaveAttribute('aria-busy');
+        expect(writes).toEqual([]);
+      });
+      const row = (id: string) => dialog.getByRole('option').and(dialog.locator(`[data-model-id="${id}"]`));
+      const countWholeRows = () => dialog.getByTestId('session-model-list').evaluate((list) => {
+        const bounds = list.getBoundingClientRect();
+        const viewport = window.visualViewport!;
+        return [...list.querySelectorAll('[role=option]')].filter((item) => {
+          const r = item.getBoundingClientRect();
+          return r.height >= 44 && r.top >= Math.max(bounds.top, viewport.offsetTop) - 0.1
+            && r.bottom <= Math.min(bounds.bottom, viewport.offsetTop + viewport.height) + 0.1;
+        }).length;
+      });
       await expect(dialog.getByTestId('session-model-current')).toContainText('当前会话：');
       await expect(dialog).toContainText('本机 · local');
       await expect(dialog).toContainText('Hub · hub-demo');
-      await expect(dialog.getByRole('button', { name: /hub-demo\/c.*用此模型新开会话/ })).toBeVisible();
-      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await expect(row('hub-demo/c')).toContainText('新建会话');
+      await expect(dialog).toHaveAttribute('data-side', 'top');
+      await expect.poll(countWholeRows).toBeGreaterThanOrEqual(4);
+      await settled(dialog);
+      await page.screenshot({ path: testInfo.outputPath(`focus-open-${width}.png`) });
+      if (compact) {
+        const send = page.getByRole('button', { name: '发送', exact: true });
+        const bounds = (await send.boundingBox())!;
+        await page.touchscreen.tap(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+      } else {
+        await search.press('ArrowDown');
+        await search.press('ArrowDown');
+        await expect(row('local/b')).toHaveAttribute('data-highlighted', '');
+        await expect(row('local/b')).not.toHaveAttribute('data-current');
+        await expect(row('local/a')).toHaveAttribute('data-current', 'true');
+        await search.evaluate((input) => {
+          input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+          for (const key of ['Enter', 'Escape']) input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, isComposing: true }));
+          input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+        });
+        await expect(dialog).toBeVisible();
+        expect(writes).toEqual([]);
+        await search.press('Escape');
+      }
+      await expect(dialog).toBeHidden();
       await expect(picker).toBeFocused();
+      await test.step('冷加载取消、失败和恢复保留草稿且不发请求', async () => {
+        const reset = async () => {
+          chunk = await holdPickerChunk(page);
+          await page.reload();
+          await draft.fill('保留草稿');
+          await expect(picker).toContainText('a');
+          expect(chunk.requests()).toBe(0);
+          return chunk;
+        };
+        const held = await reset();
+        if (compact) {
+          await picker.tap();
+          await expect(picker).toHaveAttribute('aria-busy', 'true');
+          await expect.poll(held.requests).toBe(1);
+          const send = (await page.getByRole('button', { name: '发送', exact: true }).boundingBox())!;
+          await page.touchscreen.tap(send.x + send.width / 2, send.y + send.height / 2);
+        } else {
+          await picker.press('Enter');
+          await expect(picker).toHaveAttribute('aria-busy', 'true');
+          await page.keyboard.press('Escape');
+        }
+        await expect(picker).toHaveAttribute('aria-expanded', 'false');
+        if (!compact) {
+          await expect(picker).toBeFocused();
+          await picker.press('Space');
+          await expect(picker).toHaveAttribute('aria-busy', 'true');
+          await page.keyboard.press('Tab');
+          await expect(page.getByRole('combobox', { name: '思考强度' })).toBeFocused();
+          await expect(picker).toHaveAttribute('aria-expanded', 'false');
+          await picker.press('Enter');
+          await expect(picker).toHaveAttribute('aria-busy', 'true');
+          await page.goto(`/#/p/${project.id}/canvas`);
+          await expect(draft).toBeHidden();
+        }
+        await held.finish();
+        await expect(dialog).toBeHidden();
+        if (!compact) await page.goto(focusUrl);
+        await expect(draft).toHaveValue('保留草稿');
+        await expect(picker).toHaveAttribute('aria-expanded', 'false');
+        expect(writes).toEqual([]);
+
+        if (compact) {
+          // A closed loading mask must not swallow the next genuine tap.
+          await picker.tap({ timeout: 5000 });
+          await expect(dialog).toBeVisible();
+          await page.keyboard.press('Escape');
+          await expect(dialog).toBeHidden();
+        } else {
+          const failed = await reset();
+          await picker.press('Enter');
+          await expect(picker).toHaveAttribute('aria-busy', 'true');
+          await failed.finish(true);
+          await expect(picker).toHaveAccessibleDescription(/模型选择器未载入.*保留草稿/);
+          await expect(picker).toContainText('未载入');
+          await expect(picker).toHaveAttribute('aria-expanded', 'false');
+          await expect(picker).toBeFocused();
+          await expect(draft).toHaveValue('保留草稿');
+          await expect(dialog).toBeHidden();
+          expect(writes).toEqual([]);
+
+          const recovered = await reset();
+          await picker.press('Space');
+          await expect(picker).toHaveAttribute('aria-busy', 'true');
+          await recovered.finish();
+          await expect(dialog).toHaveCount(1);
+          await expect(search).toBeFocused();
+          await page.keyboard.press('Escape');
+          await expect(dialog).toBeHidden();
+          await expect(picker).toBeFocused();
+        }
+      });
+      if (!compact) {
+        await picker.press('Enter');
+        await expect(search).toBeFocused();
+        await search.press('Tab');
+        await expect(dialog).toBeHidden();
+        await expect(page.getByRole('combobox', { name: '思考强度' })).toBeFocused();
+      }
       await picker.click();
-      await dialog.getByRole('button', { name: /local\/a.*当前/ }).click();
+      await row('local/a').click();
       await expect(picker).toBeFocused();
       await picker.click();
       await page.keyboard.press('Escape');
@@ -130,19 +307,22 @@ for (const width of [1280, 390]) {
       expect(writes).toEqual([]);
       await expect(draft).toHaveValue('保留草稿');
       await picker.click();
-      const search = dialog.getByRole('searchbox');
       if (width < 640) await expect(search).not.toBeFocused();
       else await expect(search).toBeFocused();
       await search.fill('local/b');
-      await dialog.getByRole('button', { name: /local\/b/ }).click();
+      await search.press('ArrowDown');
+      await search.press('Enter');
       const notice = page.getByTestId('option-feedback').filter({ hasText: '模型：' });
       await expect(notice).toHaveAttribute('data-state', 'pending');
       await expect(picker).toContainText('a');
       await expect(draft).toHaveValue('保留草稿');
       await picker.click();
       await expect(dialog.getByTestId('session-model-current')).toContainText('local/a');
-      await expect(dialog).toContainText('正在切换：local/b');
-      await expect(dialog.getByRole('button', { name: /local\/b/ })).toBeDisabled();
+      await expect(dialog.getByTestId('session-model-status')).toContainText('等待切换回执：local/b');
+      await expect(row('local/b')).toBeDisabled();
+      await expect.poll(countWholeRows).toBeGreaterThanOrEqual(2);
+      await settled(dialog);
+      await page.screenshot({ path: testInfo.outputPath(`focus-pending-${width}.png`) });
       await page.keyboard.press('Escape');
       holdRead = true;
       release?.();
@@ -158,7 +338,7 @@ for (const width of [1280, 390]) {
       await hideOptions();
       mode = 'saved';
       await picker.click();
-      await dialog.getByRole('button', { name: /local\/a/ }).click();
+      await row('local/a').click();
       await expect(notice).toHaveAttribute('data-state', 'saved');
       await expect(notice).toContainText('供下次启动使用');
       await expect(picker).toContainText('b');
@@ -181,13 +361,13 @@ for (const width of [1280, 390]) {
       await expect(picker).toContainText('b');
       mode = 'rejected';
       await picker.click();
-      await dialog.getByRole('button', { name: /local\/a/ }).click();
+      await row('local/a').click();
       await expect(notice).toHaveAttribute('data-state', 'rejected');
       await expect(picker).toContainText('b');
       mode = 'stale';
       release = undefined;
       await picker.click();
-      await dialog.getByRole('button', { name: /local\/a/ }).click();
+      await row('local/a').click();
       await expect.poll(() => release !== undefined).toBe(true);
       await page.goto(`/#/p/${project.id}/canvas`);
       await page.goto(`/#/p/${project.id}/focus/${session.id}`);
@@ -200,16 +380,16 @@ for (const width of [1280, 390]) {
       await hideOptions();
       mode = 'mismatch';
       await picker.click();
-      await dialog.getByRole('button', { name: /local\/a/ }).click();
+      await row('local/a').click();
       await expect(notice).toHaveAttribute('data-state', 'unconfirmed');
       await picker.click();
       await expect(dialog.getByTestId('session-model-current')).toContainText('local/b');
-      await expect(dialog).toContainText('未确认的切换：local/a');
-      await expect(dialog.getByRole('button', { name: /local\/a/ })).toBeDisabled();
+      await expect(dialog.getByTestId('session-model-status')).toContainText('切换未确认：local/a');
+      await expect(row('local/a')).toBeDisabled();
       await showSessionAgent(page, 'another-acp');
-      const other = dialog.getByRole('button', { name: /other\/model/ });
+      const other = row('other/model');
       await expect(other).toBeDisabled();
-      await expect(other).toContainText('当前模型切换结果未确认');
+      await expect(dialog.getByTestId('session-model-status')).toContainText('当前模型切换结果未确认');
       expect(writes.some((path) => path.endsWith('/agent-handoff'))).toBe(false);
       await page.keyboard.press('Escape');
       const beforeReads = reads;
@@ -223,14 +403,89 @@ for (const width of [1280, 390]) {
       await expect(page.getByTestId('option-feedback').first()).toHaveAttribute('data-state', 'unconfirmed');
       const cardPicker = page.getByTestId('session-model-trigger').first();
       await expect(cardPicker).toContainText('b');
-      await cardPicker.click();
-      await expect(dialog.getByRole('button', { name: /local\/a/ })).toBeEnabled();
-      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+      await (compact ? cardPicker.tap() : cardPicker.click());
+      await expect(row('local/a')).toBeEnabled();
+      if (compact) await expect(dialog).toHaveAttribute('data-side', 'bottom');
+      await settled(dialog);
+      await page.screenshot({ path: testInfo.outputPath(`canvas-open-${width}.png`) });
+      const list = dialog.getByTestId('session-model-list');
+      const flowViewport = page.locator('.react-flow__viewport');
+      const transform = await flowViewport.evaluate((el) => (el as HTMLElement).style.transform);
+      if (compact) await swipeList(page, list);
+      else {
+        await list.hover();
+        await page.mouse.wheel(0, 175);
+      }
+      await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBeGreaterThan(20);
+      expect(await flowViewport.evaluate((el) => (el as HTMLElement).style.transform)).toBe(transform);
+
+      if (!compact) {
+        // Apply a small canvas transform to exercise the live anchor without dismissing via a pointer outside.
+        const before = (await dialog.boundingBox())!;
+        await flowViewport.evaluate((el) => { (el as HTMLElement).style.translate = '0 50px'; });
+        await expect.poll(async () => Math.abs((await dialog.boundingBox())!.y - before.y)).toBeGreaterThan(25);
+        // A clipped anchor closes the panel without scrolling focus back into the clipped card.
+        await flowViewport.evaluate((el) => { (el as HTMLElement).style.translate = '0 -1500px'; });
+        await expect(dialog).toBeHidden();
+        await expect(page.getByTestId('view-switch').locator('[aria-pressed="true"]:visible')).toBeFocused();
+        await flowViewport.evaluate((el) => { (el as HTMLElement).style.translate = ''; });
+      } else {
+        await page.keyboard.press('Escape');
+        await expect(cardPicker).toBeFocused();
+      }
+
+      const matrixWidths = compact ? [320, 390, 768] : [1280];
+      for (const testWidth of matrixWidths) {
+        await page.setViewportSize({ width: testWidth, height: testWidth === 320 ? 700 : 844 });
+        for (const context of ['focus', 'canvas'] as const) {
+          await page.goto(`/#/p/${project.id}/${context}${context === 'focus' ? `/${session.id}` : ''}`);
+          const anchor = page.getByTestId('session-model-trigger').first();
+          for (const theme of ['light', 'dark'] as const) {
+            await page.emulateMedia({ colorScheme: theme });
+            await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+            await (compact ? anchor.tap() : anchor.click());
+            await settled(dialog);
+            const bounds = (await dialog.boundingBox())!;
+            expect(bounds.x).toBeGreaterThanOrEqual(7);
+            expect(bounds.x + bounds.width).toBeLessThanOrEqual(testWidth - 7);
+            expect(bounds.y).toBeGreaterThanOrEqual(0);
+            expect(bounds.y + bounds.height).toBeLessThanOrEqual(testWidth === 320 ? 700 : 844);
+            if (compact) {
+              const agentButton = (await dialog.getByRole('group', { name: '浏览 Agent' }).getByRole('button').first().boundingBox())!;
+              expect(agentButton.width).toBeGreaterThanOrEqual(44);
+              expect(agentButton.height).toBeGreaterThanOrEqual(44);
+              expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+            }
+            await page.screenshot({ path: testInfo.outputPath(`${testWidth}-${theme}-${context}-open.png`) });
+            await search.fill('long-model-name-10');
+            await expect(row('local/long-model-name-10')).toBeVisible();
+            await expect(dialog.getByRole('option')).toHaveCount(1);
+            await page.screenshot({ path: testInfo.outputPath(`${testWidth}-${theme}-${context}-search.png`) });
+            await page.keyboard.press('Escape');
+            await expect(dialog).toBeHidden();
+          }
+        }
+      }
       includeModel = false;
       await page.reload();
       await expect(page.getByTestId('session-model-trigger').first()).toContainText('当前模型未确认');
       // An unknown current model cannot be switched in place, but other advertised Agents may still be offered.
+      if (compact) {
+        await page.setViewportSize({ width, height: 844 });
+        await page.route('**/api/workers', (route) => route.fulfill({ status: 503, json: { error: { code: 'fixture' } } }));
+        await page.goto(`/#/p/${project.id}/focus/${session.id}`);
+        await page.reload();
+        await draft.fill('目录失败时保留草稿');
+        await picker.tap();
+        await expect(dialog.getByTestId('session-model-status')).toContainText('无法读取机器的 Agent 和模型');
+        await expect(dialog.getByRole('option')).toHaveCount(0);
+        await expect(dialog.getByText('没有可选模型')).toBeVisible();
+        await settled(dialog);
+        await page.screenshot({ path: testInfo.outputPath('390-dark-focus-catalog-failure.png') });
+        await expect(draft).toHaveValue('目录失败时保留草稿');
+      }
     } finally {
+      chunk?.release(false);
       releaseRead?.();
       release?.();
       await page.unrouteAll({ behavior: 'wait' });
@@ -280,8 +535,9 @@ for (const width of [1280, 390]) {
         await page.getByTestId('session-model-trigger').click();
         const dialog = page.getByRole('dialog', { name: '选择 Agent 与模型' });
         await expect(dialog.getByTestId('session-model-current')).toContainText('hub-demo/e2e');
-        await expect(dialog.getByTestId('new-session-with-model')).toContainText('用此模型新开会话');
-        await dialog.getByTestId('new-session-with-model').click();
+        const target = dialog.getByTestId('new-session-with-model').and(dialog.locator('[data-model-id="fake/m2"]'));
+        await expect(target).toContainText('新建会话');
+        await target.click();
         await expect(page.getByTestId('new-model-session-confirm')).toContainText('fake/m2');
       };
       await openConfirmation();

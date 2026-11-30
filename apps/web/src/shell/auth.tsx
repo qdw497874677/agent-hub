@@ -5,6 +5,7 @@ import { AuditView } from './admin/audit.tsx';
 import { TeamGrants, TeamRoles, roleName } from './team-roles.tsx';
 import { AgentDefaultsSection } from './agent-defaults.tsx';
 import { GitHostTokenPanel } from '../surfaces/workbench/git-dialog.tsx';
+import { managementAction, managementDanger, managementField, managementPrimary } from '../ui/management.tsx';
 
 /**
  * 登录闸门：没登录只渲染登录/注册页；登录后把当前账号放进 context。
@@ -65,9 +66,9 @@ function Splash({ text }: { text: string }) {
   return <div className="flex h-full items-center justify-center text-meta text-tertiary">{text}</div>;
 }
 
-const INPUT =
-  'w-full rounded-sm border border-hair bg-card px-3 py-2.5 text-body text-primary outline-none placeholder:text-tertiary focus:border-ring';
-const PRIMARY = 'w-full rounded-sm bg-action px-3 py-2.5 text-sub text-action-fg hover:bg-action/90 disabled:opacity-40';
+const INPUT = `${managementField} w-full min-w-0 [@media(any-pointer:coarse)]:!min-h-[44px]`;
+const PRIMARY = `${managementPrimary} w-full [@media(any-pointer:coarse)]:!min-h-[44px]`;
+const TEXT_ACTION = 'min-h-[44px] text-meta text-tertiary outline-none hover:text-primary focus-visible:ring-2 focus-visible:ring-ring md:pointer-fine:min-h-[30px] [@media(any-pointer:coarse)]:!min-h-[44px]';
 
 type Mode = 'login' | 'register' | 'forgot';
 
@@ -127,7 +128,7 @@ function LoginPage({ state }: { state: AuthState }) {
               key={tab.id}
               role="tab"
               aria-selected={mode === tab.id || (mode === 'forgot' && tab.id === 'login')}
-              className={`-mb-px border-b-2 px-3 py-2 text-sub ${
+              className={`-mb-px min-h-[44px] border-b-2 px-3 py-2 text-sub outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${
                 mode === tab.id || (mode === 'forgot' && tab.id === 'login') ? 'border-fg text-primary' : 'border-transparent text-tertiary hover:text-secondary'
               }`}
               onClick={() => switchTo(tab.id)}
@@ -194,7 +195,7 @@ function LoginPage({ state }: { state: AuthState }) {
                   <div className="flex items-baseline justify-between">
                     <label className="text-meta text-secondary" htmlFor="auth-password">密码{mode === 'register' ? '（至少 10 位）' : ''}</label>
                     {mode === 'login' && (
-                      <button type="button" className="text-meta text-tertiary hover:text-primary" onClick={() => switchTo('forgot')}>
+                      <button type="button" className="min-h-[44px] text-meta text-tertiary outline-none hover:text-primary focus-visible:ring-2 focus-visible:ring-ring md:pointer-fine:min-h-[30px] [@media(any-pointer:coarse)]:!min-h-[44px]" onClick={() => switchTo('forgot')}>
                         忘记密码？
                       </button>
                     )}
@@ -220,7 +221,7 @@ function LoginPage({ state }: { state: AuthState }) {
             {submit.isPending ? '请稍候…' : mode === 'register' ? '注册' : mode === 'forgot' ? '发送重置邮件' : '登录'}
           </button>
           {mode === 'forgot' && (
-            <button type="button" className="text-meta text-tertiary hover:text-primary" onClick={() => switchTo('login')}>
+            <button type="button" className={TEXT_ACTION} onClick={() => switchTo('login')}>
               想起来了，回到登录
             </button>
           )}
@@ -246,7 +247,7 @@ function Card({ icon, title, children }: { icon: string; title: string; children
   );
 }
 
-const SECONDARY = 'w-full rounded-sm border border-hair px-3 py-2.5 text-sub text-secondary hover:border-strong hover:text-primary disabled:opacity-40';
+const SECONDARY = `${managementAction} w-full [@media(any-pointer:coarse)]:!min-h-[44px]`;
 
 function mailboxHint(email: string): string {
   const domain = email.split('@')[1] ?? '';
@@ -293,7 +294,7 @@ function VerifyEmailPage({ user, mailDelivery }: { user: AccountDto; mailDeliver
       <button className={SECONDARY} onClick={() => resend.mutate()} disabled={resend.isPending || cooldown > 0}>
         {cooldown > 0 ? `重新发送（${cooldown} 秒）` : resend.isPending ? '发送中…' : '重新发送验证邮件'}
       </button>
-      <button className="text-meta text-tertiary hover:text-rust" onClick={() => leave.mutate()}>
+      <button className={`${TEXT_ACTION} hover:text-rust`} onClick={() => leave.mutate()}>
         换个账号登录
       </button>
     </Card>
@@ -374,7 +375,7 @@ function ResetPasswordPage({ token, onDone }: { token: string; onDone: () => voi
         <button type="submit" className={`mt-2 ${PRIMARY}`} disabled={!password || again !== password || reset.isPending}>
           {reset.isPending ? '请稍候…' : '保存并登录'}
         </button>
-        <button type="button" className="text-meta text-tertiary hover:text-primary" onClick={onDone}>
+        <button type="button" className={TEXT_ACTION} onClick={onDone}>
           取消
         </button>
       </form>
@@ -412,7 +413,7 @@ export function DeviceSettings() {
       {list.isPending ? (
         <p className="mt-4 text-meta text-tertiary">加载中…</p>
       ) : (
-        <ul className="mt-3 flex max-h-[50dvh] flex-col gap-2 overflow-y-auto">
+        <ul className="mt-3 flex flex-col gap-2">
           {devices.map((device) => (
             <li key={device.id} className="flex items-center gap-3 rounded-sm border border-hair bg-card px-3 py-2">
               <div className="min-w-0 flex-1">
@@ -425,7 +426,7 @@ export function DeviceSettings() {
                 </p>
               </div>
               <button
-                className="shrink-0 rounded-sm border border-hair px-2 py-1 text-meta text-secondary hover:border-rust hover:text-rust disabled:opacity-40"
+                className={`${managementDanger} shrink-0 [@media(any-pointer:coarse)]:!min-h-[44px]`}
                 disabled={revoke.isPending}
                 onClick={() => revoke.mutate(device.id)}
               >
@@ -437,7 +438,7 @@ export function DeviceSettings() {
       )}
       {(revoke.error || others.error) && <p role="alert" className="mt-2 text-meta text-rust">{message(revoke.error ?? others.error)}</p>}
       <button
-        className="mt-4 w-full rounded-sm border border-hair px-3 py-2.5 text-sub text-secondary hover:border-rust hover:text-rust disabled:opacity-40"
+        className={`${managementDanger} mt-4 w-full [@media(any-pointer:coarse)]:!min-h-[44px]`}
         disabled={others.isPending || devices.length <= 1}
         onClick={() => others.mutate()}
       >
@@ -460,7 +461,7 @@ export function useLogout() {
 
 const BUILTIN_LABEL: Record<string, string> = { owner: '主人', admin: '管理员', member: '成员', viewer: '只读' };
 export const roleLabel = (role: string, custom?: ReadonlyMap<string, string>) => BUILTIN_LABEL[role] ?? custom?.get(role) ?? '自定义角色';
-const SMALL_DANGER = 'shrink-0 rounded-sm border border-hair px-2 py-1 text-meta text-secondary hover:border-rust hover:text-rust disabled:opacity-40';
+const SMALL_DANGER = `${managementDanger} shrink-0 [@media(any-pointer:coarse)]:!min-h-[44px]`;
 
 /** 我的团队：人人能看成员；团队 owner（和 hub 管理员）能邀请、撤销邀请、改角色、删人。 */
 export function TeamSettings({ modelsOnly = false, hideDefaults = false }: { modelsOnly?: boolean; hideDefaults?: boolean }) {
@@ -509,9 +510,9 @@ export function TeamSettings({ modelsOnly = false, hideDefaults = false }: { mod
           {/* 人人能看（成员的输入框只读）；保存按 canManage 收在区块里 */}
           {!hideDefaults && <AgentDefaultsSection canManage={data!.canManage} />}
           {!modelsOnly && <>
-          <ul className="mt-3 flex max-h-[40dvh] flex-col gap-2 overflow-y-auto">
+          <ul className="mt-3 flex flex-col gap-2">
             {data!.members.map((member) => (
-              <li key={member.id} data-testid="team-member" className="flex items-center gap-2 rounded-sm border border-hair bg-card px-3 py-2">
+              <li key={member.id} data-testid="team-member" className="flex flex-wrap items-center gap-2 rounded-control border border-hair bg-panel px-3 py-2">
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-meta text-primary">
                     {member.displayName}
@@ -527,7 +528,7 @@ export function TeamSettings({ modelsOnly = false, hideDefaults = false }: { mod
                     <select
                       aria-label={`${member.email} 的角色`}
                       data-testid="member-role"
-                      className="max-w-[7.5rem] shrink-0 rounded-sm border border-hair bg-card px-1.5 py-1 text-meta text-primary disabled:opacity-40"
+                      className={`${managementField} max-w-[7.5rem] shrink-0 [@media(any-pointer:coarse)]:!min-h-[44px]`}
                       disabled={act.isPending || (!actorIsOwner && (member.role === 'owner' || member.role === 'admin'))}
                       value={member.role}
                       onChange={(e) => act.mutate({ kind: 'role', id: member.id, role: e.target.value as RoleKey })}
@@ -573,14 +574,14 @@ export function TeamSettings({ modelsOnly = false, hideDefaults = false }: { mod
                 </>
               )}
               <form
-                className="mt-4 flex flex-col gap-2"
+                className="mt-4 flex flex-col gap-2 rounded-control border border-hair bg-panel p-3 md:p-4"
                 onSubmit={(event) => {
                   event.preventDefault();
                   if (email.trim() && !invite.isPending) invite.mutate();
                 }}
               >
                 <label className="text-meta text-secondary" htmlFor="invite-email">邀请成员</label>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <input
                     id="invite-email"
                     type="email"
@@ -590,14 +591,14 @@ export function TeamSettings({ modelsOnly = false, hideDefaults = false }: { mod
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                   />
-                  <select aria-label="角色" className="rounded-sm border border-hair bg-card px-2 text-meta text-primary" value={role} onChange={(e) => setRole(e.target.value as RoleKey)}>
+                  <select aria-label="角色" className={`${managementField} [@media(any-pointer:coarse)]:!min-h-[44px]`} value={role} onChange={(e) => setRole(e.target.value as RoleKey)}>
                     {(assignable.length ? assignable.map((r) => ({ key: r.key, label: roleName(r) })) : [{ key: 'member' as RoleKey, label: '成员' }]).map((r) => (
                       <option key={r.key} value={r.key}>{r.label}</option>
                     ))}
                   </select>
                 </div>
                 {full && data!.isTeamOwner && (
-                  <label className="flex items-center gap-2 text-meta text-secondary">
+                  <label className="flex min-h-[44px] items-center gap-2 text-meta text-secondary md:pointer-fine:min-h-[30px] [@media(any-pointer:coarse)]:!min-h-[44px]">
                     <input type="checkbox" checked={overLimit} onChange={(e) => setOverLimit(e.target.checked)} />
                     名额已满，仍然邀请（超出 HUB_MAX_USERS）
                   </label>
@@ -612,14 +613,14 @@ export function TeamSettings({ modelsOnly = false, hideDefaults = false }: { mod
           )}
           {act.error && <p role="alert" className="mt-2 text-meta text-rust">{message(act.error)}</p>}
           <details className="mt-4" data-testid="team-roles">
-            <summary className="cursor-pointer text-meta text-secondary">角色与权限</summary>
+            <summary className="min-h-[44px] cursor-pointer py-3 text-meta text-secondary outline-none focus-visible:ring-2 focus-visible:ring-ring md:pointer-fine:min-h-[30px] md:pointer-fine:py-1 [@media(any-pointer:coarse)]:!min-h-[44px]">角色与权限</summary>
             <div className="mt-2">
               <TeamRoles canEdit={data!.isTeamOwner || me?.role === 'owner'} />
             </div>
           </details>
           {data!.canManage && (
             <details className="mt-4">
-              <summary className="cursor-pointer text-meta text-secondary">单独授权</summary>
+              <summary className="min-h-[44px] cursor-pointer py-3 text-meta text-secondary outline-none focus-visible:ring-2 focus-visible:ring-ring md:pointer-fine:min-h-[30px] md:pointer-fine:py-1 [@media(any-pointer:coarse)]:!min-h-[44px]">单独授权</summary>
               <div className="mt-2">
                 <TeamGrants names={new Map(data!.members.map((m) => [m.id, m.displayName]))} />
               </div>
@@ -628,8 +629,8 @@ export function TeamSettings({ modelsOnly = false, hideDefaults = false }: { mod
           {data!.canManage && <GitHostTokenPanel />}
           {data!.canManage && !me?.clusterAdmin && (
             <details className="mt-4">
-              <summary className="cursor-pointer text-meta text-secondary">团队安全审计</summary>
-              <div className="mt-2 max-h-[40dvh] overflow-y-auto">
+              <summary className="min-h-[44px] cursor-pointer py-3 text-meta text-secondary outline-none focus-visible:ring-2 focus-visible:ring-ring md:pointer-fine:min-h-[30px] md:pointer-fine:py-1 [@media(any-pointer:coarse)]:!min-h-[44px]">团队安全审计</summary>
+              <div className="mt-2">
                 <AuditView source="team" />
               </div>
             </details>
@@ -667,7 +668,7 @@ export function ProfileSettings() {
     <>
       <p className="text-sub text-primary">个人设置</p>
       <form
-        className="mt-3 flex flex-col gap-2"
+        className="mt-3 flex flex-col gap-2 rounded-control border border-hair bg-panel p-3 md:p-4"
         onSubmit={(event) => {
           event.preventDefault();
           if (name.trim() && !profile.isPending) profile.mutate();
@@ -682,7 +683,7 @@ export function ProfileSettings() {
         </button>
       </form>
       <form
-        className="mt-5 flex flex-col gap-2"
+        className="mt-5 flex flex-col gap-2 rounded-control border border-hair bg-panel p-3 md:p-4"
         onSubmit={(event) => {
           event.preventDefault();
           if (oldPassword && newPassword && !mismatch && !password.isPending) password.mutate();

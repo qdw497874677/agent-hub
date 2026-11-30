@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent a
 import type { CanvasDto, ProjectDto, SessionDto } from '../../shell/api.ts';
 import { useAccount } from '../../shell/account-context.ts';
 import { Icon } from '../../atoms/icons.tsx';
+import { ghostControl } from '../../ui/button.tsx';
+import { fieldSurface, sectionLabel } from '../../ui/management.tsx';
 import { openSettings } from '../../shell/settings-navigation.tsx';
 import type { View } from '../../shell/route.ts';
 import { useRoute } from '../../shell/use-route.ts';
@@ -55,9 +57,9 @@ function save(key: string, value: string): void {
 
 /** 行级按钮的统一外观：28px（触屏 44px）高、圆角、悬停抬一档底色。 */
 const ROW =
-  'flex min-h-[44px] w-full items-center gap-2 rounded-md px-2 text-left text-sub text-secondary hover:bg-hover hover:text-primary lg:min-h-7';
+  `${ghostControl} flex min-h-[44px] w-full items-center gap-2 px-2 text-left text-sub lg:pointer-fine:min-h-[30px]`;
 const GHOST_ICON =
-  'flex size-[44px] shrink-0 items-center justify-center rounded-md text-tertiary hover:bg-hover hover:text-primary lg:size-7';
+  `${ghostControl} flex size-[44px] shrink-0 items-center justify-center lg:pointer-fine:size-[30px]`;
 
 interface Props {
   readonly project: ProjectDto;
@@ -257,9 +259,9 @@ export function ProjectSidebar({
   const tasklessSection = (key: string, testId: string, title: string, rows: readonly SessionDto[]) =>
     rows.length === 0 ? null : (
       <section key={key} className="mb-1" data-testid={testId} aria-label={title}>
-        <p className="flex min-h-10 items-center gap-1.5 rounded-md px-1.5 text-left text-sub text-tertiary lg:min-h-7">
+        <p className="flex min-h-[30px] items-center gap-1.5 px-2 text-left text-meta font-medium text-fg-muted">
           <span className="min-w-0 flex-1 truncate">{title}</span>
-          <span className="shrink-0 text-meta">{rows.length}</span>
+          <span className="shrink-0 tabular-nums text-fg-faint">{rows.length}</span>
         </p>
         {rows.map((session) => (
           <SessionRow key={session.id} {...rowProps(session)} />
@@ -356,10 +358,10 @@ export function ProjectSidebar({
   if (collapsed && !drawer) return null;
 
   const projectActions = (
-    <div className="space-y-1 px-3 pb-3">
+    <div className="space-y-0.5 px-2 pb-2">
       <button className={ROW} onClick={onHome}><Icon name="home" className="text-tertiary" />总览</button>
       <div ref={newMenuRef} className="relative">
-        <button type="button" className="flex min-h-[44px] w-full items-center gap-2 rounded-md border border-strong bg-selected px-2 text-left text-sub font-medium text-primary lg:min-h-9" aria-expanded={newOpen} aria-haspopup="menu" onClick={() => setNewOpen((open) => !open)}><Icon name="plus" /><span className="flex-1">新建</span><Icon name="chevron-down" size={14} /></button>
+        <button type="button" className={`${ghostControl} flex min-h-[44px] w-full items-center gap-2 border border-strong bg-selected px-2 text-left text-sub font-medium text-fg lg:pointer-fine:min-h-[34px]`} aria-expanded={newOpen} aria-haspopup="menu" onClick={() => setNewOpen((open) => !open)}><Icon name="plus" /><span className="flex-1">新建</span><Icon name="chevron-down" size={14} /></button>
         {newOpen ? <div role="menu" className="absolute left-0 right-0 top-full z-30 mt-1 rounded-md border border-hair bg-panel p-1 shadow-lg">
           <button role="menuitem" className={ROW} onClick={() => { setNewOpen(false); onNewTask(); }}>新建任务</button>
           <button role="menuitem" className={ROW} data-testid="sidebar-new-coordinator" onClick={() => { setNewOpen(false); onNewCoordinator(); }}>新开主会话</button>
@@ -369,9 +371,9 @@ export function ProjectSidebar({
         <Icon name="search" className="text-tertiary" /><span className="flex-1">搜索</span>
         {coarsePointer() ? null : <kbd aria-hidden className="font-sans text-meta text-tertiary">{MOD}K</kbd>}
       </button>
-      {onView ? <div className="flex gap-1 pt-1" aria-label="项目视图">
-        <button type="button" aria-pressed={view === 'canvas'} className={`min-h-[44px] flex-1 rounded-md text-sub lg:min-h-8 ${view === 'canvas' ? 'bg-selected text-primary' : 'text-tertiary hover:bg-hover'}`} onClick={() => onView('canvas')}>画布</button>
-        <button type="button" aria-pressed={view === 'list'} className={`min-h-[44px] flex-1 rounded-md text-sub lg:min-h-8 ${view === 'list' ? 'bg-selected text-primary' : 'text-tertiary hover:bg-hover'}`} onClick={() => onView('list')}>列表</button>
+      {onView ? <div className="flex gap-1 rounded-control border border-hair p-0.5" aria-label="项目视图">
+        <button type="button" aria-pressed={view === 'canvas'} className={`${ghostControl} min-h-[44px] flex-1 text-sub aria-pressed:bg-selected aria-pressed:font-semibold aria-pressed:text-fg lg:pointer-fine:min-h-[30px]`} onClick={() => onView('canvas')}>画布</button>
+        <button type="button" aria-pressed={view === 'list'} className={`${ghostControl} min-h-[44px] flex-1 text-sub aria-pressed:bg-selected aria-pressed:font-semibold aria-pressed:text-fg lg:pointer-fine:min-h-[30px]`} onClick={() => onView('list')}>列表</button>
       </div> : null}
     </div>
   );
@@ -379,15 +381,16 @@ export function ProjectSidebar({
   return (
     <aside className={`flex min-h-0 shrink-0 flex-col border-r border-hair bg-panel ${drawer ? 'h-[calc(75dvh_-_28px)] w-full' : 'h-full w-64'}`} aria-label="项目导航" data-testid="project-sidebar">
       {/* 项目切换：原生下拉保留（键盘 / 读屏 / 手机滚轮都现成），只是画成一行带首字母和箭头的按钮。 */}
-      <div className="flex items-center gap-1 px-2 pb-1 pt-2">
-        <label className="relative flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 hover:bg-hover">
+      <div className="flex items-center gap-0.5 px-2 pb-2 pt-2">
+        <label className="relative flex min-w-0 flex-1 items-center gap-2 rounded-control border border-hair px-1.5 hover:bg-hover focus-within:border-ring">
           <span aria-hidden className="flex size-6 shrink-0 items-center justify-center rounded-md bg-selected text-meta text-primary">
             {project.name.slice(0, 1).toUpperCase()}
           </span>
           <select
-            className="min-h-[44px] min-w-0 flex-1 cursor-pointer appearance-none truncate bg-transparent pr-5 text-body font-medium text-primary outline-none lg:min-h-0"
+            className="min-h-[44px] min-w-0 flex-1 cursor-pointer appearance-none truncate bg-transparent pr-5 text-[16px] font-medium text-fg outline-none lg:pointer-fine:min-h-[34px] lg:pointer-fine:text-body"
             value={project.id}
             aria-label="切换项目"
+            title={project.name}
             onChange={(event) => {
               const picked = projects.find((candidate) => candidate.id === event.target.value);
               if (picked) onSwitchProject(picked);
@@ -419,29 +422,29 @@ export function ProjectSidebar({
       {projectActions}
 
       <nav ref={listRef} onKeyDown={onListKey} className={drawer ? 'shrink-0 border-t border-hair px-2 py-0.5' : 'min-h-0 flex-1 overflow-y-auto border-t border-hair px-2 py-2'} aria-label="任务与会话">
-        <p className="px-2 pb-1 text-meta text-tertiary">工作空间</p>
+        <h2 className={`${sectionLabel} px-2 py-1`}>工作空间</h2>
         {workspaceViews.isLoading ? <p role="status" className="px-2 py-2 text-meta text-tertiary">正在读取工作目录…</p> : null}
         {workspaceViews.isError ? <p role="alert" className="px-2 py-2 text-meta text-rust">工作目录读取失败 <button type="button" className="underline" onClick={() => void workspaceViews.refetch()}>重试</button></p> : null}
         {workspaceGroups.map((workspace) => {
           const expanded = !foldedWorkspaces.has(workspace.key);
           const worker = resolveWorker(workers.list, workspace.workerId);
           return (
-            <section key={workspace.key} data-testid="sidebar-workspace-group" data-workspace-key={workspace.key} className="mb-1 lg:mb-2">
-              <button type="button" data-nav-row data-testid="sidebar-workspace-toggle" aria-expanded={expanded} onClick={() => toggleWorkspace(workspace.key)} className="flex min-h-[44px] w-full items-start gap-1.5 rounded-md px-1.5 py-1.5 text-left hover:bg-hover lg:min-h-7">
+            <section key={workspace.key} data-testid="sidebar-workspace-group" data-workspace-key={workspace.key} className="mb-1 border-b border-hair pb-1 last:border-b-0 lg:mb-2">
+              <button type="button" data-nav-row data-testid="sidebar-workspace-toggle" aria-expanded={expanded} onClick={() => toggleWorkspace(workspace.key)} className="flex min-h-[44px] w-full items-start gap-1.5 rounded-control px-1.5 py-1.5 text-left outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring lg:pointer-fine:min-h-[34px]">
                 <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size={13} className="mt-1 shrink-0 text-tertiary" />
                 <span className="min-w-0 flex-1">
-                  <span className="block break-words text-sub text-primary">{workspace.title}</span>
+                  <span className="block text-sub font-medium text-fg [overflow-wrap:anywhere]">{workspace.title}</span>
                   <span className="flex min-w-0 gap-1 text-meta text-tertiary" title={[workspaceWorkerLabel(workspace.workerId, worker?.label), workspace.detail].filter(Boolean).join(' · ')}>
                     <span className={workspace.detail ? 'shrink-0 lg:max-w-[40%] lg:truncate' : 'shrink-0'}>{workspaceWorkerLabel(workspace.workerId, worker?.label)}{worker && worker.state !== 'online' ? ' · 离线' : ''}</span>
                     {workspace.detail ? <span dir="rtl" className="min-w-0 truncate text-left">{workspace.detail}</span> : null}
                   </span>
                 </span>
-                <span className="shrink-0 text-meta text-tertiary">{workspace.sessions.length}</span>
+                <span className="shrink-0 rounded-control bg-selected px-1.5 text-meta tabular-nums text-fg-muted">{workspace.sessions.length}</span>
               </button>
-              {workspace.detail ? <button type="button" className="ml-5 min-h-[44px] rounded-md px-1 text-meta text-tertiary hover:text-primary lg:min-h-6" aria-expanded={expandedPaths.has(workspace.key)} onClick={() => setExpandedPaths((current) => { const next = new Set(current); if (next.has(workspace.key)) next.delete(workspace.key); else next.add(workspace.key); return next; })}>{expandedPaths.has(workspace.key) ? '收起路径' : '查看完整路径'}</button> : null}
+              {workspace.detail ? <button type="button" className={`${ghostControl} ml-5 min-h-[44px] px-1 text-meta lg:pointer-fine:min-h-[27px]`} aria-expanded={expandedPaths.has(workspace.key)} onClick={() => setExpandedPaths((current) => { const next = new Set(current); if (next.has(workspace.key)) next.delete(workspace.key); else next.add(workspace.key); return next; })}>{expandedPaths.has(workspace.key) ? '收起路径' : '查看完整路径'}</button> : null}
               {expandedPaths.has(workspace.key) && workspace.detail ? <p className="ml-5 px-1 pb-1 text-meta text-tertiary [overflow-wrap:anywhere]">{workspace.detail}</p> : null}
               {expanded ? <div className="ml-2 border-l border-hair pl-1">
-                {workspace.openWorkspaceId ? <button type="button" data-testid="workdir-entry" data-workspace-id={workspace.openWorkspaceId} className="min-h-[44px] w-full rounded-md px-2 text-left text-meta text-secondary hover:bg-hover lg:min-h-7" onClick={() => onOpenWorkdir(workspace.openWorkspaceId!)}>打开目录 ↗</button> : null}
+                {workspace.openWorkspaceId ? <button type="button" data-testid="workdir-entry" data-workspace-id={workspace.openWorkspaceId} className={`${ghostControl} min-h-[44px] w-full px-2 text-left text-meta lg:pointer-fine:min-h-[28px]`} onClick={() => onOpenWorkdir(workspace.openWorkspaceId!)}>打开目录 ↗</button> : null}
                 {workspace.groups.map((group) => {
                   const rows = group.sessions.map(({ session }) => session);
                   if (group.taskless) return tasklessSection(group.taskId, group.kind === 'coordinator' ? 'sidebar-coordinators' : 'sidebar-unassigned', group.title, rows);
@@ -450,7 +453,7 @@ export function ProjectSidebar({
                   return (
                     <section key={task.id} className="mb-1">
                       <div className="flex min-w-0 items-center">
-                        <h3 className="min-w-0 flex-1 truncate px-1.5 text-sub text-tertiary" title={task.title}>{task.title}</h3>
+                        <h3 className="min-w-0 flex-1 px-1.5 text-meta font-medium text-fg-muted [overflow-wrap:anywhere] lg:pointer-fine:truncate" title={task.title}>{task.title}</h3>
                         <button
                           type="button"
                           className={`${GHOST_ICON} focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px]`}
@@ -475,7 +478,7 @@ export function ProjectSidebar({
         {emptyTasks.length > 0 ? <section className="mt-1 lg:mt-2" aria-label="未开始的任务" data-testid="sidebar-empty-tasks">
           <p className="px-2 py-1 text-meta text-tertiary">未开始</p>
           {emptyTasks.map((task) => <div key={task.id} className="flex min-w-0 items-center">
-            <span className="min-w-0 flex-1 truncate px-2 text-sub text-tertiary" title={task.title}>{task.title}</span>
+            <span className="min-w-0 flex-1 px-2 text-meta text-fg-muted [overflow-wrap:anywhere] lg:pointer-fine:truncate" title={task.title}>{task.title}</span>
             <button type="button" className={GHOST_ICON} data-sidebar-derive data-testid="sidebar-task-derive" aria-label={`为${task.title}开始会话`} title="开始会话" onClick={() => onDerive(task.id)}><Icon name="plus" size={14} /></button>
           </div>)}
         </section> : null}
@@ -485,7 +488,7 @@ export function ProjectSidebar({
             data-nav-row
             aria-expanded={settled.length > 0 ? showSettled : undefined}
             disabled={settled.length === 0}
-            className="flex min-h-[44px] w-full items-center gap-1.5 rounded-md px-1.5 text-left text-meta text-tertiary hover:bg-hover hover:text-secondary disabled:opacity-60 disabled:hover:bg-transparent lg:min-h-7"
+            className={`${ghostControl} flex min-h-[44px] w-full items-center gap-1.5 px-1.5 text-left text-meta disabled:opacity-60 disabled:hover:bg-transparent lg:pointer-fine:min-h-[30px]`}
             onClick={() => setShowSettled((open) => !open)}
           >
             <Icon name={showSettled ? 'chevron-down' : 'chevron-right'} size={13} className={settled.length > 0 ? '' : 'opacity-0'} />
@@ -585,7 +588,7 @@ function SessionRow({
       onRenamed(value);
     };
     return (
-      <div data-testid="sidebar-session-row" data-session-id={session.id} className="flex min-h-[44px] items-center gap-2 rounded-md bg-selected py-1 pl-6 pr-1 lg:min-h-7">
+      <div data-testid="sidebar-session-row" data-session-id={session.id} className="flex min-h-[44px] items-center gap-2 rounded-control bg-selected py-1 pl-4 pr-1 lg:pointer-fine:min-h-[30px]">
         {dot}
         <input
           autoFocus
@@ -594,7 +597,7 @@ function SessionRow({
           placeholder={title}
           aria-label="会话名"
           data-testid="sidebar-rename-input"
-          className="h-8 min-w-0 flex-1 rounded-sm border border-hair bg-card px-1.5 text-sub text-primary outline-none focus:border-ring lg:h-6"
+          className={`${fieldSurface} h-[44px] min-w-0 flex-1 px-1.5 text-[16px] lg:pointer-fine:h-[28px] lg:pointer-fine:text-sub`}
           onFocus={(event) => event.currentTarget.select()}
           onChange={(event) => setDraft(event.target.value)}
           onBlur={() => finish(draft)}
@@ -622,9 +625,9 @@ function SessionRow({
           data-phase={phase}
           data-settled={muted ? 'true' : undefined}
           aria-busy={busy || undefined}
-          className={`flex min-h-[44px] w-full items-center gap-2 rounded-md py-1 pl-6 pr-[52px] text-left text-sub lg:pointer-fine:pr-2 lg:min-h-7 ${
+          className={`flex min-h-[44px] w-full items-center gap-2 rounded-control border-l border-transparent py-1 pl-[15px] pr-[48px] text-left text-sub outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring lg:pointer-fine:min-h-[30px] lg:pointer-fine:pr-2 ${
             active
-              ? 'bg-selected text-primary'
+              ? 'border-l-ring bg-selected font-semibold text-fg'
               : muted
                 ? 'text-tertiary hover:bg-hover hover:text-secondary'
                 : 'text-secondary hover:bg-hover hover:text-primary'
@@ -648,10 +651,10 @@ function SessionRow({
           }}
         >
           {dot}
-          <span className="min-w-0 flex-1 truncate">{title}</span>
+          <span className="min-w-0 flex-1 [overflow-wrap:anywhere] lg:pointer-fine:truncate">{title}</span>
           {forkHint ? <span className="shrink-0 text-meta text-tertiary" aria-label={forkHint} title={forkHint}>分叉</span> : null}
           <span
-            className={`shrink-0 text-meta text-tertiary ${
+            className={`shrink-0 text-meta font-normal tabular-nums text-tertiary ${
               menuOpen ? 'lg:pointer-fine:invisible' : 'lg:pointer-fine:group-focus-within:invisible lg:pointer-fine:group-hover:invisible'
             }`}
           >

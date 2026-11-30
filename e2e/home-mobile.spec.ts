@@ -449,6 +449,30 @@ test('手机首页：一个滚动源、收件箱打开不抢滚动、末条可�
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('project-sheet')).toHaveCount(0);
     await expect(allProjects, '关掉抽屉把焦点还给触发它的按钮').toBeFocused();
+
+    // 用同一条真实会话核对宽屏上的输入方式差异，不依赖其它测试留下的会话。
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(shortRow).toBeVisible();
+    const touchHeight = (await shortRow.boundingBox())!.height;
+    expect(touchHeight, '宽屏触控会话行仍至少 44px').toBeGreaterThanOrEqual(44);
+    expect(touchHeight, '宽屏触控会话回到单行').toBeLessThan(49);
+    const mouse = await page.context().browser()!.newContext({
+      baseURL,
+      hasTouch: false,
+      storageState: await page.context().storageState(),
+      viewport: { width: 1440, height: 900 }
+    });
+    try {
+      const desktop = await mouse.newPage();
+      await desktop.goto('/#/home');
+      const row = desktop.getByTestId('home-session-row').filter({ hasText: seed.lastSessionTitle });
+      await expect(row).toBeVisible();
+      expect(await desktop.evaluate(() => matchMedia('(pointer: fine)').matches)).toBe(true);
+      expect((await row.boundingBox())!.height, '桌面指针会话行保持紧凑').toBeLessThan(40);
+      expect((await row.getByTestId('home-session-time').boundingBox())!.height, '桌面时间不折行').toBeLessThan(24);
+    } finally {
+      await mouse.close();
+    }
   } finally {
     await seed.cleanup();
   }
@@ -507,13 +531,6 @@ test('桌面断点：md 起恢复「侧栏 + 内容区」双栏，桌面仍是 m
   shot = await structure(page);
   expect(shot.main!.overflowY).toBe('auto');
   expect(shot.aside!.overflowY).toBe('auto');
-
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto('/#/home');
-  const rowsWide = await page.getByTestId('home-session-row').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
-  const times = await page.getByTestId('home-session-time').evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
-  expect(rowsWide.every((h) => h < 40), '桌面会话行回到单行').toBe(true);
-  expect(times.every((h) => h < 24), '桌面时间不折行').toBe(true);
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto('/#/home');

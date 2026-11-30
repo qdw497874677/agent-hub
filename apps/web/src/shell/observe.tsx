@@ -4,6 +4,7 @@ import { api, observeApi, type ObserveBranchDto, type ObserveNodeDto } from './a
 import { RequestFailed } from './api/http.ts';
 import { formatRoute } from './route.ts';
 import { AppShell, PageBody, PageHeader } from './page-shell.tsx';
+import { managementAction, managementField } from '../ui/management.tsx';
 
 /**
  * 可观测（ADR 0033）。只渲染接口契约：实线是父子，虚线是链接。
@@ -174,18 +175,18 @@ function ObserveList() {
     <div data-testid="observe-page" className="min-w-0">
       <div className="mb-3 flex flex-wrap items-center gap-2 text-meta">
         <label className="text-tertiary">来源
-          <select className="ml-1 bg-transparent text-primary" data-testid="observe-source" value={source} onChange={(e) => setSource(e.target.value)}>
+          <select className={`${managementField} ml-1`} data-testid="observe-source" value={source} onChange={(e) => setSource(e.target.value)}>
             {SOURCE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select>
         </label>
         <label className="text-tertiary">时间
-          <select className="ml-1 bg-transparent text-primary" data-testid="observe-window" value={hours} onChange={(e) => setHours(Number(e.target.value))}>
+          <select className={`${managementField} ml-1`} data-testid="observe-window" value={hours} onChange={(e) => setHours(Number(e.target.value))}>
             <option value={24}>近 24 小时</option>
             <option value={24 * 7}>近 7 天</option>
           </select>
         </label>
-        <label className="text-tertiary">项目
-          <select className="ml-1 bg-transparent text-primary" data-testid="observe-project" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
+        <label className="flex max-w-full items-center text-tertiary">项目
+          <select className={`${managementField} ml-1 min-w-0`} data-testid="observe-project" value={projectId} onChange={(e) => setProjectId(e.target.value)}>
             <option value="">全部</option>
             {(projects.data ?? []).map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
           </select>
@@ -209,7 +210,7 @@ function ObserveList() {
         <p data-testid="observe-empty" className="text-meta text-tertiary">{data.truncated ? '已扫描的范围内没有匹配记录。' : emptyText(source)}{!data.truncated && source === 'connector' ? <a className="text-link" href="#/bots">查看 Bot</a> : null}</p>
       ) : null}
       {data?.enabled && data.viewer !== 'anonymous' && items.length > 0 ? (
-        <div className="overflow-hidden rounded-md border border-hair bg-card">
+        <div className="overflow-hidden rounded-control border border-hair bg-panel">
           <table className="w-full table-fixed border-collapse" data-testid="observe-list" aria-busy={list.isFetching}>
             <thead>
               <tr className="border-b border-hair text-left text-meta text-tertiary">
@@ -218,7 +219,7 @@ function ObserveList() {
                 <th className="px-2 py-2 font-normal sm:px-3">标题</th>
                 <th className="w-[72px] px-2 py-2 font-normal sm:w-[104px] sm:px-3">状态</th>
                 <th className="hidden px-3 py-2 font-normal sm:table-cell sm:w-[128px]">缺口</th>
-                <th className="w-[56px] px-2 py-2 font-normal sm:w-[76px] sm:px-3"><span className="sr-only">详情</span></th>
+                <th className="w-[64px] px-2 py-2 font-normal sm:w-[76px] sm:px-3"><span className="sr-only">详情</span></th>
               </tr>
             </thead>
             <tbody>
@@ -240,7 +241,7 @@ function ObserveList() {
                     <span className={item.gap ? 'text-warning' : 'text-secondary'}>{item.gap ?? '—'}</span>
                   </td>
                   <td className="px-2 py-2 text-right sm:px-3">
-                    <a className="text-meta text-link" href={formatRoute({ page: 'observe', source: item.source, id: item.id.slice(item.source.length + 1) })}>打开树</a>
+                    <a className={`${managementAction} !px-1 text-link`} href={formatRoute({ page: 'observe', source: item.source, id: item.id.slice(item.source.length + 1) })}>打开树</a>
                   </td>
                 </tr>
               ))}
@@ -288,7 +289,7 @@ function ObserveDetail({ source, id }: { source: string; id: string }) {
       {data && !data.enabled ? <p data-testid="observe-disabled" className="mt-3 text-meta text-tertiary">运行记录未启用。</p> : null}
       {tree && trace ? (
         <div className="mt-3 grid gap-3 lg:grid-cols-[minmax(0,1fr)_320px]">
-          <div className="min-w-0 rounded-md border border-hair bg-card p-2" data-testid="observe-tree">
+          <div className="min-w-0 rounded-control border border-hair bg-panel p-2" data-testid="observe-tree">
             <p className="px-2 py-1 text-meta text-tertiary">实线是父子。虚线是链接，不是子调用。</p>
             {tree.roots.map((branch) => (
               <Branch key={branch.node.id} branch={branch} depth={0} selected={picked} closed={closed} onSelect={setSelected} onToggle={(nodeId) => setClosed((prev) => {
@@ -349,7 +350,7 @@ function NodeButton({ node, depth, selected, edge, caret, onSelect, onToggle }: 
       data-kind={node.kind}
       data-edge={edge}
       data-selected={selected ? '1' : '0'}
-      className={`flex w-full items-center gap-2 rounded-sm px-2 py-1 text-left ${selected ? 'bg-card-raised' : 'hover:bg-panel'}`}
+      className={`flex min-h-[44px] w-full items-center gap-2 rounded-control px-2 py-1 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:pointer-fine:min-h-[30px] ${selected ? 'bg-selected' : 'hover:bg-hover'}`}
       style={{ paddingLeft: 8 + depth * 16 }}
       onClick={() => { onToggle?.(); onSelect(node.id); }}
     >
@@ -362,14 +363,14 @@ function NodeButton({ node, depth, selected, edge, caret, onSelect, onToggle }: 
 }
 
 function NodeDetail({ node, externalUrl, source }: { node: ObserveNodeDto | null; externalUrl: string | null; source: string }) {
-  if (!node) return <aside className="min-w-0 rounded-md border border-hair bg-card p-3 text-meta text-tertiary" data-testid="observe-detail-empty">选一个节点</aside>;
+  if (!node) return <aside className="min-w-0 rounded-control border border-hair bg-panel p-3 text-meta text-tertiary" data-testid="observe-detail-empty">选一个节点</aside>;
   const href = sessionHref(node);
   const projectId = attr(node, '定义项目');
   const state = stateText(node.state, node.stateLabel);
   const evidence = node.kind === 'delegation-acceptance' || node.kind === 'delegation-publish-attempt';
   return (
-    <aside className="min-w-0 rounded-md border border-hair bg-card p-3" data-testid="observe-node-detail">
-      <h2 className="text-head text-primary">{node.name}</h2>
+    <aside className="min-w-0 rounded-control border border-hair bg-panel p-3" data-testid="observe-node-detail">
+      <h2 className="break-words text-head text-primary">{node.name}</h2>
       <p className="text-meta text-tertiary">{kindLabel(node.kind, source)}{state ? ` · ${state}` : ''}</p>
       <dl className="mt-2 space-y-2">
         {!evidence ? <><div><dt className="text-meta text-tertiary">开始 / 结束</dt><dd className="text-body">{time(node.startedAt)} → {time(node.endedAt)}</dd></div>

@@ -106,6 +106,7 @@ export function CardComposer({
       {/* 可调项不放在这里：卡片头部已经有一份，重复一份只会让人兑不明哪个是真的 */}
       <div className="mt-1 flex items-end gap-1.5 rounded-md border border-hair bg-canvas/40 px-2 py-1.5 focus-within:border-strong">
         <textarea
+          data-model-picker-focus-fallback
           aria-label={`对 ${session.id.slice(0, 4)} 说一句`}
           aria-keyshortcuts={
             onSendAndNew === undefined

@@ -384,6 +384,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
 
   return (
     <div
+      data-model-picker-focus-scope
       // 双击整张卡在画布里展开成窗口（进会话页用「打开」）。不能只靠 React Flow 的 onNodeDoubleClick：
       // 卡片中段被输入框盖住了，而它会把表单控件上的双击事件当成「用户在编辑」而忽略。
       onDoubleClick={(event) => {

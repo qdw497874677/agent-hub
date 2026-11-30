@@ -4,7 +4,7 @@ import { SaveStatus } from '../../atoms/save-status.tsx';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { CanvasDto, ProjectDto, WorkspaceDto, WorkspaceViewDto } from '../../shell/api.ts';
 import { api } from '../../shell/api.ts';
-import { SECONDARY_BUTTON } from '../../shell/dialog-shell.tsx';
+import { managementAction, managementDanger, managementField, managementPrimary } from '../../ui/management.tsx';
 import { useWorkers } from '../../shell/workers.tsx';
 import { useAccount } from '../../shell/auth.tsx';
 import { canAdminister } from '../../shell/account-context.ts';
@@ -24,6 +24,8 @@ import { projectWorktree } from './worktree-config.ts';
 import { workspaceSummary, workspaceSummaryTone } from './workspace-summary.ts';
 import { projectKeys, workspaceKeys } from '../../shell/query-keys.ts';
 import type { ProjectSettingsSection } from '../../shell/settings-route.ts';
+
+const SECONDARY_BUTTON = `${managementAction} [@media(any-pointer:coarse)]:!min-h-[44px]`;
 
 type Pending = { workspace: WorkspaceDto; mode: 'unlink' | 'unregister' | 'delete' | 'force' };
 
@@ -55,7 +57,7 @@ export function ProjectSettings({ project, section, teamDefaultsHref, onTeamDefa
   const summaryTone = workspaceSummaryTone({ repos: (project.repos ?? []).length });
   return (
     <>
-      <h2 className="mb-3 text-body text-primary">项目设置 · {project.name}</h2>
+      <h2 className="mb-3 break-words text-body font-semibold text-primary">项目设置 · {project.name}</h2>
       <div className="min-h-[280px]">
         <div className={panel('general')}>
           <DescriptionEditor project={project} />
@@ -136,7 +138,7 @@ function WorkspaceRow({ view, onAct }: { view: WorkspaceViewDto; onAct: (mode: P
   ];
   const state = workspace.state === 'kept' ? `已保留：${workspace.keptReason ?? '有没保存的改动'}` : workspace.state === 'ready' ? '就绪' : workspace.state === 'failed' ? '准备失败' : '准备中';
   return (
-    <li className="flex items-start gap-2 rounded-sm border border-hair px-2 py-1.5">
+    <li className="flex flex-wrap items-start gap-2 rounded-control border border-hair bg-panel px-3 py-2">
       <div className="min-w-0 flex-1">
         <div className="truncate text-sub text-primary">
           {workspace.label ?? workspace.path.split('/').pop()}
@@ -151,19 +153,19 @@ function WorkspaceRow({ view, onAct }: { view: WorkspaceViewDto; onAct: (mode: P
       </div>
       {actions.length > 0 && !busy ? (
         <>
-          <div className="hidden shrink-0 gap-1 md:flex">
+          <div className="hidden max-w-full flex-wrap gap-1 md:flex">
             {actions.map((action) => (
-              <button key={action.mode} className="rounded-sm px-1.5 py-0.5 text-meta text-tertiary hover:text-rust" onClick={() => onAct(action.mode)}>
+              <button key={action.mode} className={`${managementDanger} [@media(any-pointer:coarse)]:!min-h-[44px]`} onClick={() => onAct(action.mode)}>
                 {action.label}
               </button>
             ))}
           </div>
           <div className="relative shrink-0 md:hidden">
-            <button className="rounded-sm px-2 py-1 text-meta text-tertiary" aria-label="更多操作" onClick={() => setMenu(!menu)}>⋯</button>
+            <button className={SECONDARY_BUTTON} aria-label="更多操作" onClick={() => setMenu(!menu)}>⋯</button>
             {menu ? (
               <div className="absolute right-0 z-10 mt-1 w-32 rounded-lg border border-strong bg-overlay py-1 shadow-overlay">
                 {actions.map((action) => (
-                  <button key={action.mode} className="block w-full px-3 py-2 text-left text-sub text-secondary" onClick={() => { setMenu(false); onAct(action.mode); }}>
+                  <button key={action.mode} className="block min-h-[44px] w-full px-3 py-2 text-left text-sub text-secondary outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => { setMenu(false); onAct(action.mode); }}>
                     {action.label}
                   </button>
                 ))}
@@ -203,7 +205,7 @@ function ConfirmRemove({ pending, projectId, onDone }: { pending: Pending; proje
       {remove.error ? <p className="mb-2 text-meta text-rust">{remove.error.message}</p> : null}
       <div className="flex flex-wrap justify-end gap-2">
         <button className={SECONDARY_BUTTON} onClick={onDone}>取消</button>
-        <button className="rounded-sm bg-rust px-3 py-1.5 text-sub text-canvas disabled:opacity-40" disabled={remove.isPending} onClick={() => remove.mutate()}>
+        <button className="min-h-[44px] rounded-control bg-rust px-3 py-1.5 text-sub text-canvas outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 md:pointer-fine:min-h-[34px] [@media(any-pointer:coarse)]:!min-h-[44px]" disabled={remove.isPending} onClick={() => remove.mutate()}>
           {remove.isPending ? '处理中…' : `确认${title}`}
         </button>
       </div>
@@ -288,18 +290,18 @@ function DescriptionEditor({ project }: { project: ProjectDto }) {
   });
   const changed = text.trim() !== (project.description ?? '');
   return (
-    <section className="mb-4">
+    <section className="mb-4 rounded-control border border-hair bg-panel p-3 md:p-4">
       <label className="mb-1 block text-sub text-primary" htmlFor="project-description" title="支持 markdown，agent 开工时会读到">项目说明</label>
       <textarea
         id="project-description"
-        className="block min-h-[120px] w-full resize-y rounded-sm border border-hair bg-card px-2 py-1.5 text-sub text-primary outline-none focus:border-ring"
+        className={`${managementField} block min-h-[120px] w-full resize-y`}
         value={text}
         onChange={(event) => setText(event.target.value)}
       />
       {save.error ? <p className="mt-1 text-meta text-rust">{save.error.message}</p> : null}
       <div className="mt-2 flex items-center justify-end gap-2">
         <SaveStatus dirty={changed} saved={save.isSuccess} />
-        <button className="rounded-control bg-action px-3 py-1.5 text-sub text-action-fg disabled:opacity-40" disabled={!changed || save.isPending} onClick={() => save.mutate()}>
+        <button className={`${managementPrimary} [@media(any-pointer:coarse)]:!min-h-[44px]`} disabled={!changed || save.isPending} onClick={() => save.mutate()}>
           {save.isPending ? '保存中…' : '保存'}
         </button>
       </div>

@@ -66,6 +66,19 @@ for (const vp of [{ name: 'mobile', width: 390, height: 844 }, { name: 'desktop'
     if (vp.width >= 768) await expect(page.getByTestId('group-unread')).toBeVisible();
     await page.getByTestId('group-item').filter({ hasText: `入口 ${vp.name}` }).click();
     await expect(page.getByTestId('chat-title')).toHaveText(`入口 ${vp.name}`);
+    if (vp.width >= 768) {
+      await expect(page.getByTestId('group-item').filter({ hasText: `入口 ${vp.name}` })).toHaveAttribute('aria-current', 'page');
+    } else {
+      const back = page.getByRole('link', { name: '返回群列表' });
+      const send = page.getByTestId('group-send');
+      for (const control of [back, send]) {
+        const bounds = await control.boundingBox();
+        expect(bounds).not.toBeNull();
+        expect(bounds!.width).toBeGreaterThanOrEqual(44);
+        expect(bounds!.height).toBeGreaterThanOrEqual(44);
+      }
+    }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(vp.width);
     await expect(page.getByTestId('messages-unread')).toHaveCount(0, { timeout: 10_000 });
     await page.screenshot({ path: `${SHOTS}/${vp.name}-read.png` });
 

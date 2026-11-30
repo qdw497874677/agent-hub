@@ -4,6 +4,7 @@ import { tokensApi, RequestFailed, type AccountDto, type ApiScopeDto, type ApiTo
 import { McpGuidePanel } from './mcp-guide.tsx';
 import { maskToken } from '../atoms/mcp-guide.ts';
 import { CopyButton, ManualCopy, useCopy } from '../atoms/copy.tsx';
+import { managementAction, managementDanger, managementField, managementPrimary } from '../ui/management.tsx';
 
 /**
  * 每个 scope 一句人话 + 它实际带上的权限（detail 直接显示，不藏在悬停里）。
@@ -38,7 +39,7 @@ export const EXPIRY = [
 ];
 const when = (ms: number) => new Date(ms).toLocaleString('zh-CN', { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const errorText = (error: unknown) => (error instanceof RequestFailed ? error.detail.message : error ? "网络出错了，再试一次" : null);
-const BTN = 'rounded-sm border border-hair px-3 py-2 text-sub text-secondary hover:border-strong hover:text-primary disabled:opacity-40';
+const BTN = `${managementAction} [@media(any-pointer:coarse)]:!min-h-[44px]`;
 
 /** 访问令牌：给脚本、CI、外部 agent 调开放 API / MCP 用。新建、列表、吊销；明文只显示一次。 */
 export function TokenSettings({ me }: { me: AccountDto }) {
@@ -90,7 +91,7 @@ export function TokenSettings({ me }: { me: AccountDto }) {
           <code data-testid="token-value" data-shown={shown} className="mt-2 block break-all rounded-sm bg-card px-2 py-1.5 font-mono text-[12px] text-primary select-all">
             {shown ? fresh : maskToken(fresh)}
           </code>
-          <div className="mt-2 flex gap-2">
+          <div className="mt-2 flex flex-wrap gap-2">
             <CopyButton action={copies} testId="token-copy" className={BTN} />
             <button data-testid="token-reveal" className={BTN} onClick={() => setShown((v) => !v)}>
               {shown ? '隐藏' : '显示'}
@@ -118,7 +119,7 @@ export function TokenSettings({ me }: { me: AccountDto }) {
         </div>
       ) : (
         <form
-          className="mt-4 flex flex-col gap-3 rounded-sm border border-hair bg-card p-3"
+          className="mt-4 flex min-w-0 flex-col gap-3 rounded-control border border-hair bg-panel p-3 md:p-4"
           onSubmit={(event) => {
             event.preventDefault();
             if (name.trim() && scopes.length) create.mutate();
@@ -127,7 +128,7 @@ export function TokenSettings({ me }: { me: AccountDto }) {
           <input
             aria-label="令牌名称"
             data-testid="token-name"
-            className="w-full rounded-sm border border-hair bg-panel px-3 py-2 text-sub text-primary placeholder:text-tertiary focus:border-ring focus:outline-none"
+            className={`${managementField} w-full [@media(any-pointer:coarse)]:!min-h-[44px]`}
             placeholder="名称，例如 ci-bot"
             maxLength={60}
             value={name}
@@ -141,7 +142,7 @@ export function TokenSettings({ me }: { me: AccountDto }) {
                   key={value}
                   role="radio"
                   aria-checked={kind === value}
-                  className={`flex-1 rounded-sm border px-2 py-1.5 ${kind === value ? 'border-fg/40 bg-selected text-primary' : 'border-hair text-secondary'}`}
+                  className={`min-h-[44px] min-w-0 flex-1 rounded-control border px-2 py-1.5 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:pointer-fine:min-h-[32px] [@media(any-pointer:coarse)]:!min-h-[44px] ${kind === value ? 'border-fg/40 bg-selected text-primary' : 'border-hair text-secondary'}`}
                   onClick={() => setKind(value)}
                 >
                   {value === 'personal' ? '个人令牌' : '团队服务账号'}
@@ -155,7 +156,7 @@ export function TokenSettings({ me }: { me: AccountDto }) {
             {SCOPES.map((scope) => {
               const manageLocked = (scope.id === 'providers:manage' || scope.id === 'tokens:manage') && !canGrantManage;
               return (
-              <label key={scope.id} data-scope={scope.id} className={`flex items-start gap-2 rounded-sm px-1 py-1 ${manageLocked ? 'opacity-50' : 'cursor-pointer hover:bg-panel'}`}>
+              <label key={scope.id} data-scope={scope.id} className={`flex min-h-[44px] items-start gap-2 rounded-control px-2 py-2 md:pointer-fine:min-h-0 md:pointer-fine:py-1 [@media(any-pointer:coarse)]:!min-h-[44px] ${manageLocked ? 'opacity-50' : 'cursor-pointer hover:bg-hover'}`}>
                 <input type="checkbox" className="mt-1 accent-[var(--color-fg)]" checked={scopes.includes(scope.id)} disabled={manageLocked} onChange={() => toggle(scope.id)} />
                 <span className="min-w-0">
                   <span className="flex items-center gap-1.5">
@@ -174,7 +175,7 @@ export function TokenSettings({ me }: { me: AccountDto }) {
             有效期
             <select
               aria-label="有效期"
-              className="flex-1 rounded-sm border border-hair bg-panel px-2 py-1.5 text-primary"
+              className={`${managementField} min-w-0 flex-1 [@media(any-pointer:coarse)]:!min-h-[44px]`}
               value={days}
               onChange={(event) => setDays(Number(event.target.value))}
             >
@@ -194,7 +195,7 @@ export function TokenSettings({ me }: { me: AccountDto }) {
           <button
             type="submit"
             data-testid="token-create"
-            className="rounded-sm bg-action px-3 py-2.5 text-sub text-action-fg hover:bg-action/90 disabled:opacity-40"
+            className={`${managementPrimary} [@media(any-pointer:coarse)]:!min-h-[44px]`}
             disabled={create.isPending || !name.trim() || scopes.length === 0}
           >
             {create.isPending ? '生成中…' : '生成令牌'}
@@ -208,7 +209,7 @@ export function TokenSettings({ me }: { me: AccountDto }) {
       ) : active.length === 0 ? (
         <p className="mt-2 text-meta text-tertiary">还没有令牌。</p>
       ) : (
-        <ul className="mt-2 flex max-h-[40dvh] flex-col gap-2 overflow-y-auto">
+        <ul className="mt-2 flex flex-col gap-2">
           {active.map((token) => (
             <li key={token.id} data-testid="token-row" data-token-name={token.name} className="flex items-center gap-3 rounded-sm border border-hair bg-card px-3 py-2">
               <div className="min-w-0 flex-1">
@@ -225,7 +226,7 @@ export function TokenSettings({ me }: { me: AccountDto }) {
               </div>
               <button
                 data-testid="token-revoke"
-                className="shrink-0 rounded-sm border border-hair px-2 py-1 text-meta text-secondary hover:border-rust hover:text-rust disabled:opacity-40"
+                className={`${managementDanger} shrink-0 [@media(any-pointer:coarse)]:!min-h-[44px]`}
                 disabled={revoke.isPending}
                 onClick={() => {
                   if (window.confirm(`吊销「${token.name}」？用它的脚本会立刻失效。`)) revoke.mutate(token.id);

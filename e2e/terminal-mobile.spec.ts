@@ -106,8 +106,13 @@ test.describe('触摸设备', () => {
     expect(box.y + box.height, '按键条不越出下边缘').toBeLessThanOrEqual(844 + 1);
 
     for (const id of ['esc', 'tab', 'up', 'down', 'left', 'right', 'ctrl-c']) {
-      await expect(page.getByTestId(`terminal-key-${id}`)).toBeVisible();
+      const key = page.getByTestId(`terminal-key-${id}`);
+      await expect(key).toBeVisible();
+      const keyBox = (await key.boundingBox())!;
+      expect(keyBox.width).toBeGreaterThanOrEqual(44);
+      expect(keyBox.height).toBeGreaterThanOrEqual(44);
     }
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
 
     // 真发一次：点 Esc 与 Ctrl+C 不应把终端打进断线/失败状态
     await page.getByTestId('terminal-key-esc').click();

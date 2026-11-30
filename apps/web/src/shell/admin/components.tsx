@@ -1,7 +1,10 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api, type CatalogComponentDto } from '../api.ts';
-import { at, errorText, Empty, INPUT, Panel, Section, SMALL, DANGER, useAdminAction } from './shared.tsx';
+import { at, errorText, useAdminAction } from './shared.tsx';
+import { ManagementSection as Section, ManagementPanel as Panel, ManagementStatus as Empty, managementField, managementAction as SMALL, managementDanger as DANGER, managementRow } from '../../ui/management.tsx';
+
+const INPUT = `${managementField} w-full min-w-0`;
 
 /** 安装脚本里值得多看一眼的片段：联网下载、提权、管道执行、删文件。只是提示，不替审核人判断。 */
 const RISKY = /(curl|wget|sudo|\|\s*(?:ba)?sh\b|eval|chmod|chown|rm\s+-rf|node\s+-e|https?:\/\/\S+)/g;
@@ -44,7 +47,7 @@ function Item({ item, all }: { item: CatalogComponentDto; all: readonly CatalogC
   const scripts = scriptDiff(item, previous);
   const removed = previous ? Object.keys(previous.scripts).filter((name) => !(name in item.scripts)) : [];
   return (
-    <li className="min-w-0 border-b border-hair px-3 py-3 last:border-b-0" data-testid="component-item">
+    <li className={managementRow} data-testid="component-item">
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
         <span className="font-mono text-body text-primary break-all">{item.id}</span>
         <span className="text-meta text-secondary">v{item.version}</span>
@@ -142,7 +145,7 @@ function SubmitForm() {
   );
   return (
     <form
-      className="grid grid-cols-1 gap-2 px-3 py-3 sm:grid-cols-2"
+      className="grid min-w-0 grid-cols-1 gap-2 px-3 py-3 sm:grid-cols-2 md:px-4"
       onSubmit={(event) => {
         event.preventDefault();
         submit.mutate(undefined, { onSuccess: () => (setId(''), setPackageName(''), setVersion(''), setCaps(''), setGitUrl(''), setCommit('')) });
@@ -182,7 +185,7 @@ export function Components() {
       </Section>
       <Section title="组件目录">
         <Panel>
-          {list.isLoading ? <Empty text="载入中…" /> : items.length === 0 ? <Empty text="目录是空的" /> : (
+          {list.isLoading ? <Empty text="载入中…" state="loading" /> : list.isError && !list.data ? <Empty text="组件目录读取失败" state="error" /> : items.length === 0 ? <Empty text="目录是空的" /> : (
             <ul data-testid="component-list">
               {items.map((item) => (
                 <Item key={`${item.id}@${item.version}`} item={item} all={items} />

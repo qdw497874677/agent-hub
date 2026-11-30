@@ -38,7 +38,7 @@ function AgentProjects({ projectId, name }: { projectId: string; name: string })
           const on = isDefault || linked.has(p.id);
           return (
             <button key={p.id} type="button" disabled={isDefault || save.isPending} data-testid="agent-project" data-on={on ? '1' : '0'}
-              className={`rounded-full border px-2 py-0.5 text-meta ${on ? 'border-fg/40 bg-selected text-primary' : 'border-hair text-tertiary'}`} onClick={() => toggle(p.id)}>
+              className={`rounded-full border px-2 py-0.5 text-meta hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] ${on ? 'border-strong bg-selected text-primary' : 'border-hair text-tertiary'}`} onClick={() => toggle(p.id)}>
               {on ? '✓ ' : ''}{p.name}{isDefault ? ' · 默认' : ''}
             </button>
           );
@@ -56,10 +56,10 @@ function Triggers({ projectId, name }: { projectId: string; name: string }) {
   const items = list.data?.bindings ?? [];
   return (
     <div data-testid="bot-connectors-triggers">
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <p className="text-meta text-secondary">触发</p>
         {!adding ? (
-          <span className="ml-auto flex gap-1">
+          <span className="ml-auto flex flex-wrap gap-1">
             <button className={SMALL} data-testid="trigger-new" onClick={() => setAdding('timer')}>添加定时</button>
             <button className={SMALL} data-testid="trigger-new-github" onClick={() => setAdding('github')}>绑定 GitHub</button>
           </span>
@@ -89,7 +89,7 @@ function TimerForm({ projectId, name, onDone }: { projectId: string; name: strin
     onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bindings', projectId, name] }); onDone(); }
   });
   return (
-    <form className="mt-1 flex flex-col gap-2 rounded-md border border-hair p-2" data-testid="timer-form" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
+    <form className="mt-1 flex flex-col gap-2 rounded-md border border-hair bg-card p-2" data-testid="timer-form" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
       <div className="flex flex-col gap-2 sm:flex-row">
         <input className={INPUT} aria-label="名称" data-testid="timer-name" value={title} maxLength={60} onChange={(e) => setTitle(e.target.value)} />
         <label className="flex items-center gap-1 text-meta text-secondary whitespace-nowrap">每
@@ -125,7 +125,7 @@ function GithubForm({ projectId, name, onDone }: { projectId: string; name: stri
     onSuccess: () => { void qc.invalidateQueries({ queryKey: ['bindings', projectId, name] }); onDone(); }
   });
   return (
-    <form className="mt-1 flex flex-col gap-2 rounded-md border border-hair p-2" data-testid="github-form" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
+    <form className="mt-1 flex flex-col gap-2 rounded-md border border-hair bg-card p-2" data-testid="github-form" onSubmit={(e) => { e.preventDefault(); create.mutate(); }}>
       <div className="flex flex-col gap-2 sm:flex-row">
         <input className={INPUT} aria-label="仓库" data-testid="github-repo" placeholder="owner/name" value={repo} maxLength={140} onChange={(e) => setRepo(e.target.value)} />
         <input className={`${INPUT} sm:w-32`} aria-label="标签" data-testid="github-label" value={label} maxLength={50} onChange={(e) => setLabel(e.target.value)} />
@@ -155,14 +155,14 @@ function TriggerRow({ b, listKey }: { b: BindingDto; listKey: unknown[] }) {
   const remove = useMutation({ mutationFn: () => connectorApi.remove(b.id), onSuccess: refresh });
   const runs = useQuery({ queryKey: ['runs', b.id], queryFn: () => connectorApi.runs(b.id), enabled: open, refetchInterval: open ? 15_000 : false });
   return (
-    <li className="rounded-md border border-hair p-2" data-testid="trigger-item" data-id={b.id}>
+    <li className="rounded-md border border-hair bg-card p-2" data-testid="trigger-item" data-id={b.id}>
       <div className="flex flex-wrap items-center gap-2">
         <span className="text-body text-primary">{b.connector === 'github' ? '🐙' : '⏰'} {b.name}</span>
         <span className="text-meta text-tertiary">{b.summary} · {b.target === 'main' ? '主会话' : '新会话'}</span>
         <span className={`text-meta ${b.pausedReason ? 'text-rust' : b.enabled ? 'text-sage' : 'text-tertiary'}`} data-testid="trigger-state">
           {b.pausedReason ? '已暂停' : b.enabled ? `下次 ${time(b.nextRunAt)}` : '已停用'}
         </span>
-        <div className="ml-auto flex gap-1">
+        <div className="ml-auto flex flex-wrap gap-1">
           <a className={SMALL} data-testid="trigger-observe" href={formatRoute(b.lastRun ? { page: 'observe', source: 'connector', id: b.lastRun.id } : { page: 'observe', source: null, id: null })}>运行记录</a>
           <button className={SMALL} data-testid="trigger-runs" onClick={() => setOpen(!open)}>{open ? '收起' : '记录'}</button>
           <button className={SMALL} data-testid="trigger-toggle" disabled={toggle.isPending} onClick={() => toggle.mutate()}>{b.enabled ? '暂停' : '恢复'}</button>

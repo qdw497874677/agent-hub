@@ -326,7 +326,7 @@ export function Composer({
       : '添加图片或文件（也可以粘贴、拖进来）';
 
   return (
-    <div className="relative">
+    <div className="relative" data-model-picker-focus-scope>
       {error ? <p className="mb-1 text-meta text-rust">{error}</p> : null}
       {entry.recovery.length > 0 ? <p className="mb-1 text-meta text-rust">发送失败的草稿已保留。请先清空当前草稿，<button type="button" className="underline" onClick={() => store.recover(session.id)}>恢复旧草稿</button>（{entry.recovery.length}）</p> : null}
       <OfflineNotice text={allowOfflineSend ? null : offline} />
@@ -359,7 +359,8 @@ export function Composer({
         </ul>
       ) : null}
       <div
-        className={`rounded-overlay border bg-surface-2 py-2 focus-within:border-fg/30 motion-safe:transition-[border-color] motion-safe:duration-[var(--dur-fast)] ${large ? 'px-3 shadow-composer' : 'px-2.5'} ${
+        data-testid="composer-surface"
+        className={`rounded-overlay border bg-surface-2 py-2 focus-within:border-fg/30 motion-safe:transition-[border-color] motion-safe:duration-[var(--dur-fast)] ${large ? 'px-3 pt-3 shadow-composer' : 'px-2.5'} ${
           dragging ? 'border-ring' : 'border-strong'
         }`}
         onDragOver={(event) => {
@@ -389,7 +390,7 @@ export function Composer({
                 <button
                   type="button"
                   aria-label={`移除 ${item.kind === 'mention' ? item.path : item.name}`}
-                  className="grid size-7 shrink-0 place-items-center rounded-sm text-tertiary hover:bg-card hover:text-primary md:size-5"
+                  className="grid size-[44px] shrink-0 place-items-center rounded-sm text-tertiary hover:bg-card hover:text-primary md:pointer-fine:size-5 [@media(any-pointer:coarse)]:!size-[44px]"
                   onClick={() => store.setItems(session.id, (current) => current.filter((other) => other.id !== item.id))}
                 >
                   ×
@@ -399,6 +400,7 @@ export function Composer({
           </ul>
         ) : null}
         <textarea
+          data-model-picker-focus-fallback
           aria-label="发送消息"
           aria-autocomplete="list"
           aria-keyshortcuts={
@@ -455,7 +457,7 @@ export function Composer({
           }}
         />
         {notice ? <p className="mt-1 text-meta text-rust">{notice}</p> : null}
-        <div data-testid="composer-controls" className="mt-1 flex items-center justify-between gap-2">
+        <div data-testid="composer-controls" className="mt-2 flex items-center justify-between gap-2 border-t border-hair pt-1">
           <div className="flex min-w-0 flex-1 items-center gap-1">
             <button
               type="button"
@@ -473,7 +475,7 @@ export function Composer({
                 aria-label="拍照"
                 title={attachTitle}
                 disabled={denied}
-                className="hidden size-10 shrink-0 place-items-center rounded-sm text-sub text-tertiary hover:bg-card-raised hover:text-primary disabled:opacity-30 sm:grid md:size-7"
+                className="hidden size-[44px] shrink-0 place-items-center rounded-sm text-sub text-tertiary hover:bg-card-raised hover:text-primary disabled:opacity-30 sm:grid md:pointer-fine:size-7 [@media(any-pointer:coarse)]:!size-[44px]"
                 onClick={() => camera.current?.click()}
               >
                 ◉

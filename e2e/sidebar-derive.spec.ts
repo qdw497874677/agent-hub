@@ -99,8 +99,13 @@ test('任务侧栏和画布打开同一开始会话流程，手机可直接创�
 
     // 有会话时，创建按钮不改变工作空间的展开状态；只折叠工作空间，不另折叠任务。
     await page.setViewportSize({ width: 1280, height: 900 });
-    const workspace = sidebar.getByTestId('sidebar-workspace-group');
-    await expect(workspace).toHaveCount(1);
+    // 项目根目录也有一组。定位刚创建会话所在的组，折叠后仍按稳定 key 找它。
+    const groups = sidebar.getByTestId('sidebar-workspace-group');
+    const expandedWorkspace = groups.filter({ has: page.getByRole('button', { name: `为${TITLE}开始会话` }) });
+    await expect(expandedWorkspace).toHaveCount(1);
+    const key = await expandedWorkspace.getAttribute('data-workspace-key');
+    expect(key).toBeTruthy();
+    const workspace = groups.and(page.locator(`[data-workspace-key=${JSON.stringify(key)}]`));
     const toggle = workspace.getByTestId('sidebar-workspace-toggle');
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     await expect(workspace.getByTestId('sidebar-session-row')).toHaveCount(1);

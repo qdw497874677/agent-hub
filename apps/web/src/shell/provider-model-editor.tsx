@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
-import { INPUT, SMALL_BUTTON } from './dialog-shell.tsx';
+import { managementAction, managementField } from '../ui/management.tsx';
 import { providersApi, type ProviderProtocolDto } from './api.ts';
 import { useWorkers } from './workers.tsx';
 import {
@@ -12,6 +12,9 @@ import {
   type ModelDraft,
   type ModelDraftErrors
 } from './provider-models.ts';
+
+const INPUT = `${managementField} w-full min-w-0 [@media(any-pointer:coarse)]:!min-h-[44px]`;
+const SMALL_BUTTON = `${managementAction} shrink-0 [@media(any-pointer:coarse)]:!min-h-[44px]`;
 
 /** 行的 DOM id：用模型 id 本身（转义过），筛选时也不会指错行。 */
 const rowDomId = (id: string): string => `model-row-${encodeURIComponent(id)}`;
@@ -187,7 +190,7 @@ export function ModelEditor({
         <span className="shrink-0 text-meta text-tertiary">已选 {selectedCount}/{drafts.length}</span>
       </div>
 
-      <ul className="max-h-[min(26rem,60dvh)] divide-y divide-hair overflow-y-auto overscroll-contain" data-testid="provider-model-list">
+      <ul className="divide-y divide-hair" data-testid="provider-model-list">
         {visible.length === 0 ? (
           <li className="px-2.5 py-3 text-meta text-tertiary">
             {drafts.length === 0 ? '还没有模型：点「拉取模型」，或在下面手动加一个 id。' : '没有匹配的模型。'}
@@ -205,13 +208,15 @@ export function ModelEditor({
               className={`scroll-mt-2 px-2.5 py-2 ${draft.missing ? 'bg-card/40' : draft.selected ? '' : 'bg-card/60'}`}
             >
               <div className="flex items-start gap-2">
-                <input
-                  type="checkbox"
-                  className="mt-1.5 size-4 shrink-0"
-                  checked={draft.selected}
-                  onChange={(event) => onChange(updateDraft(drafts, draft.id, { selected: event.target.checked }))}
-                  aria-label={`保存模型 ${draft.id}`}
-                />
+                <label className="flex size-[44px] shrink-0 items-center justify-center md:pointer-fine:size-[28px] [@media(any-pointer:coarse)]:!size-[44px]">
+                  <input
+                    type="checkbox"
+                    className="size-[20px] accent-[var(--color-fg)]"
+                    checked={draft.selected}
+                    onChange={(event) => onChange(updateDraft(drafts, draft.id, { selected: event.target.checked }))}
+                    aria-label={`保存模型 ${draft.id}`}
+                  />
+                </label>
                 <div className="min-w-0 flex-1">
                   <p
                     className={`truncate font-mono text-meta ${draft.selected && !draft.missing ? 'text-primary' : 'text-tertiary'} ${
@@ -246,7 +251,7 @@ export function ModelEditor({
               </div>
 
               {open ? (
-                <div className="mt-2 grid grid-cols-1 gap-x-3 gap-y-2 pl-6 sm:grid-cols-2">
+                <div className="mt-2 grid min-w-0 grid-cols-1 gap-x-3 gap-y-2 sm:grid-cols-2 sm:pl-6">
                   <label className="block text-xs text-secondary" htmlFor={`${fieldId}-name`}>
                     名称（可选）
                     <input

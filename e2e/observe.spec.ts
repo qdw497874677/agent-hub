@@ -12,7 +12,7 @@ const DATA = process.env['E2E_DATA_DIR'] ?? '/tmp/agent-hub-e2e-data';
 const SHOTS = process.env['E2E_SCREENSHOTS'] ?? '/tmp/opencode/shots/observe';
 mkdirSync(SHOTS, { recursive: true });
 
-test('可观测：列表和树（测试数据，1280×800）', async ({ page, baseURL }) => {
+test('可观测：列表和树（测试数据，1280px 与 320px）', async ({ page, baseURL }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await loginByApi(page);
   const csrf = (await page.context().cookies()).find((c) => c.name === 'hub_csrf')?.value ?? '';
@@ -79,10 +79,23 @@ test('可观测：列表和树（测试数据，1280×800）', async ({ page, ba
   expect(JSON.stringify(observed)).not.toContain('测试挂了');
   await page.goto('/#/observe');
   await page.getByTestId('observe-source').selectOption('dispatch');
-  const row = page.getByTestId('observe-row').filter({ hasText: '任务调度' });
+  const row = page.getByTestId('observe-row').filter({
+    has: page.getByRole('link', { name: '打开树' }).and(page.locator(`[href$="/e2e-d-${tag}"]`)),
+  });
   await expect(row).toHaveAttribute('data-state', 'failed');
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  const fitsViewport = (element: HTMLElement) => {
+    const bounds = element.getBoundingClientRect();
+    return bounds.left >= 0 && bounds.right <= innerWidth + 1 &&
+      element.scrollWidth <= element.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1;
+  };
+  expect(await page.getByTestId('observe-list').evaluate(fitsViewport)).toBe(true);
+  await page.screenshot({ path: `${SHOTS}/observe-impl-list-320.png`, animations: 'disabled' });
   await row.getByRole('link', { name: '打开树' }).click();
   await expect(page.getByTestId('observe-node-detail')).toContainText('不代表收到');
+  expect(await page.getByTestId('observe-detail').evaluate(fitsViewport)).toBe(true);
+  await page.screenshot({ path: `${SHOTS}/observe-impl-tree-320.png`, animations: 'disabled' });
 });
 
 test('未登录调用可观测接口被拒绝，不是空列表', async ({ browser, baseURL }) => {

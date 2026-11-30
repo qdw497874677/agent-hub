@@ -14,6 +14,7 @@ import { SettingsSurface, type SettingsGroup } from './settings-surface.tsx';
 import { ThemeSwitch } from './theme-switch.tsx';
 import { TokenSettings } from './tokens-dialog.tsx';
 import { useRoute } from './use-route.ts';
+import { ManagementPanel } from '../ui/management.tsx';
 
 const PROJECT_ITEMS: { section: ProjectSettingsSection; label: string }[] = [
   { section: 'general', label: '项目信息' },
@@ -101,7 +102,7 @@ export function SettingsHost({ route, projectId }: { route: SettingsRoute; proje
   } else if (target?.scope === 'providers') {
     content = account ? <ProviderSettings me={account} /> : <Notice>登录后可管理模型供应商。</Notice>;
   } else if (target?.scope === 'personal') {
-    if (target.section === 'theme') content = <><Notice>仅在当前浏览器生效。</Notice><ThemeSwitch /></>;
+    if (target.section === 'theme') content = <><Notice>仅在当前浏览器生效。</Notice><ManagementPanel><div className="p-3 md:p-4"><ThemeSwitch /></div></ManagementPanel></>;
     else if (target.section === 'display') content = <><Notice>仅在此浏览器的当前账号下生效。</Notice><DisplaySettingsPanel settings={display} onChange={changeDisplay} showTheme={false} /></>;
     else if (!account) content = <Notice>登录后可查看此设置。</Notice>;
     else if (target.section === 'account') content = <ProfileSettings />;

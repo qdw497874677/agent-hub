@@ -16,6 +16,7 @@ import { useRoute } from './use-route.ts';
 import { machineActions, machineUpdateView, machineVersion, type MachineActions } from './machine-actions.ts';
 import { canAdminister, useAccount } from './account-context.ts';
 import { CapabilityLine, ConnectionLine, Dot, UpdateLine, relativeTime, useWorkers } from './workers.tsx';
+import { managementAction } from '../ui/management.tsx';
 
 /**
  * 机器：一台登记进 hub、真正跑 agent 的机器。全站只有这一个家。
@@ -121,7 +122,7 @@ export function MachinesPage({ workerId, tab }: { workerId: string | null; tab: 
             />
             {openAdd ? (
               <button
-                className="flex h-8 items-center gap-1 rounded-sm border border-hair px-2.5 text-sub text-secondary hover:border-strong hover:text-primary"
+                className={`${managementAction} gap-1 text-sub`}
                 onClick={openAdd}
                 data-testid="machines-add"
               >
@@ -150,7 +151,7 @@ export function MachinesPage({ workerId, tab }: { workerId: string | null; tab: 
                 {/* 只有一台时，那一台自己的「更新」就够了；批量按钮出来只添乱。 */}
                 {updatable.length > 1 ? (
                   <button
-                    className="rounded-sm border border-hair px-2 py-0.5 text-meta text-secondary hover:border-strong hover:text-primary disabled:opacity-50"
+                    className={managementAction}
                     data-testid="machines-update-all"
                     disabled={updateAll.isPending}
                     onClick={() => updateAll.mutate()}
@@ -186,7 +187,7 @@ export function MachinesPage({ workerId, tab }: { workerId: string | null; tab: 
                 </div>
               ) : (
                 <>
-                  <ul className="overflow-hidden rounded-lg border border-hair bg-panel">
+                  <ul className="overflow-hidden rounded-control border border-hair bg-panel">
                     {list.map((worker) => (
                       <MachineRow
                         key={worker.workerId}
@@ -259,7 +260,7 @@ function MachineRow({
         href={formatRoute({ page: 'machines', workerId: worker.workerId, tab: null })}
         onClick={onOpen}
         aria-current={current ? 'page' : undefined}
-        className={`flex w-full items-center gap-2.5 px-3 py-2.5 text-left hover:bg-hover ${current ? 'bg-selected' : ''}`}
+        className={`flex min-h-[44px] w-full items-center gap-2.5 px-3 py-2.5 text-left outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${current ? 'bg-selected' : ''}`}
       >
         <Dot online={online} />
         <span className="min-w-0 flex-1">
@@ -362,11 +363,11 @@ function MachineDetail({
   };
 
   return (
-    <div className="rounded-lg border border-hair bg-panel" data-testid="worker-detail">
+    <div className="min-w-0 rounded-control border border-hair bg-panel" data-testid="worker-detail">
       <header className="flex flex-wrap items-center gap-2 px-3 pb-2 pt-3">
         <a
           href={formatRoute({ page: 'machines', workerId: null, tab: null })}
-          className="-ml-1 flex size-8 shrink-0 items-center justify-center rounded-md text-tertiary hover:bg-hover hover:text-primary lg:hidden"
+          className="-ml-1 flex size-[44px] shrink-0 items-center justify-center rounded-control text-tertiary outline-none hover:bg-hover hover:text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring lg:hidden"
           aria-label="返回机器列表"
           title="返回机器列表"
         >
@@ -398,7 +399,7 @@ function MachineDetail({
             aria-controls={`machine-panel-${item.id}`}
             tabIndex={tab === item.id ? 0 : -1}
             data-testid={`worker-tab-${item.id}`}
-            className={`-mb-px border-b-2 px-2 py-1.5 text-sub ${tab === item.id ? 'border-primary text-primary' : 'border-transparent text-tertiary hover:text-secondary'}`}
+            className={`-mb-px min-h-[44px] min-w-[44px] border-b-2 px-2 py-1.5 text-sub outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:pointer-fine:min-h-[32px] ${tab === item.id ? 'border-primary text-primary' : 'border-transparent text-tertiary hover:text-secondary'}`}
             onClick={() => onTab(item.id)}
           >
             {item.label}
@@ -567,7 +568,7 @@ function UpdatePanel({
       default:
         return (
           <button
-            className="shrink-0 rounded-sm border border-hair px-2.5 py-1 text-meta text-secondary hover:border-strong hover:text-primary disabled:opacity-50"
+            className={`${managementAction} shrink-0`}
             data-testid="machine-update-button"
             disabled={update.isPending}
             title={version === 'outdated' || failed ? '失败会自动回退到当前版本' : '已是最新：只做一次演练，不会重启'}
@@ -694,7 +695,7 @@ function ArmedAction({
   return (
     <span className="flex shrink-0 flex-col items-end gap-0.5">
       <button
-        className={`shrink-0 rounded-sm border px-2.5 py-1 text-meta ${
+        className={`shrink-0 min-h-[44px] min-w-[44px] rounded-control border px-2.5 py-1 text-meta outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:opacity-40 md:pointer-fine:min-h-[30px] ${
           armed ? 'border-rust bg-rust text-canvas' : 'border-hair text-secondary hover:border-rust hover:text-rust'
         }`}
         data-testid={testId}
@@ -746,7 +747,7 @@ function RotateCredential({ worker, online }: { worker: WorkerInfoDto; online: b
           {rotate.isError ? (rotate.error as Error).message : text}
         </span>
         <button
-          className="shrink-0 rounded-sm border border-hair px-2.5 py-1 text-meta text-secondary hover:border-strong hover:text-primary disabled:opacity-50"
+          className={`${managementAction} shrink-0`}
           disabled={!online || rotate.isPending || s.rotation === 'pending'}
           title={online ? '生成新凭据并下发，旧的 5 分钟后作废' : '机器离线不能轮换；只能吊销后重新配对'}
           onClick={() => rotate.mutate()}

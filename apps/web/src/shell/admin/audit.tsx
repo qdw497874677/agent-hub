@@ -2,7 +2,8 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { adminApi, teamApi, type AuditFilterInput } from '../api.ts';
 import { localizeInstants } from '../local-time.ts';
-import { INPUT, SMALL, at, Section, Panel, Empty } from './shared.tsx';
+import { INPUT, SMALL, at, Panel, Empty } from './shared.tsx';
+import { ManagementSection, ManagementPanel, ManagementStatus, managementField, managementAction, managementRow } from '../../ui/management.tsx';
 
 const ACTION_LABEL: Record<string, string> = {
   'user.disable': '停用用户',
@@ -105,33 +106,38 @@ export function AuditView({ source }: { source: 'admin' | 'team' }) {
     queryFn: () => (source === 'admin' ? adminApi.audit(filter) : teamApi.audit(filter))
   });
   const filtered = action !== '' || applied.actor !== '' || applied.ip !== '' || range !== 'all';
+  const management = source === 'admin';
+  const ListPanel = management ? ManagementPanel : Panel;
+  const field = management ? managementField : INPUT;
+  const button = management ? managementAction : SMALL;
+  const status = audit.isLoading ? '载入中…' : audit.isError ? '载入失败' : filtered ? '没有符合条件的记录' : '还没有记录';
   return (
     <>
       <form
-        className="mb-2 flex flex-wrap gap-1.5"
+        className={management ? 'mb-3 flex min-w-0 flex-wrap gap-1.5' : 'mb-2 flex flex-wrap gap-1.5'}
         aria-label="审计过滤"
         onSubmit={(event) => {
           event.preventDefault();
           setApplied({ actor: actor.trim(), ip: ip.trim() });
         }}
       >
-        <select aria-label="动作" className={`${INPUT} w-auto`} value={action} onChange={(e) => setAction(e.target.value)}>
+        <select aria-label="动作" className={`${field} w-auto`} value={action} onChange={(e) => setAction(e.target.value)}>
           {ACTION_OPTIONS.map((option) => (
             <option key={option.value} value={option.value}>{option.label}</option>
           ))}
         </select>
-        <select aria-label="时间" className={`${INPUT} w-auto`} value={range} onChange={(e) => setRange(e.target.value)}>
+        <select aria-label="时间" className={`${field} w-auto`} value={range} onChange={(e) => setRange(e.target.value)}>
           {RANGES.map((option) => (
             <option key={option.value} value={option.value}>{option.label}</option>
           ))}
         </select>
-        <input aria-label="操作人邮箱" placeholder="操作人邮箱" className={`${INPUT} w-36 flex-1`} value={actor} onChange={(e) => setActor(e.target.value)} />
-        <input aria-label="IP" placeholder="IP（可只填前缀）" className={`${INPUT} w-32 flex-1`} value={ip} onChange={(e) => setIp(e.target.value)} />
-        <button type="submit" className={SMALL}>筛选</button>
+        <input aria-label="操作人邮箱" placeholder="操作人邮箱" className={`${field} ${management ? 'min-w-0 flex-[1_1_140px]' : 'w-36 flex-1'}`} value={actor} onChange={(e) => setActor(e.target.value)} />
+        <input aria-label="IP" placeholder="IP（可只填前缀）" className={`${field} ${management ? 'min-w-0 flex-[1_1_140px]' : 'w-32 flex-1'}`} value={ip} onChange={(e) => setIp(e.target.value)} />
+        <button type="submit" className={button}>筛选</button>
         {filtered && (
           <button
             type="button"
-            className={SMALL}
+            className={button}
             onClick={() => {
               setAction('');
               setActor('');
@@ -144,19 +150,19 @@ export function AuditView({ source }: { source: 'admin' | 'team' }) {
           </button>
         )}
       </form>
-      <Panel>
+      <ListPanel>
         {audit.data?.length ? (
           <ul>
             {audit.data.map((entry) => (
-              <li key={entry.id} data-testid="audit-entry" className="border-b border-hair px-3 py-2 last:border-b-0">
-                <div className="flex items-baseline gap-2">
-                  <span className={`shrink-0 text-body ${entry.action === 'auth.login_failed' ? 'text-rust' : 'text-primary'}`}>
+              <li key={entry.id} data-testid="audit-entry" className={management ? managementRow : 'border-b border-hair px-3 py-2 last:border-b-0'}>
+                <div className={management ? 'flex flex-wrap items-baseline gap-x-2 gap-y-0.5' : 'flex items-baseline gap-2'}>
+                  <span className={`${management ? 'font-medium [overflow-wrap:anywhere]' : 'shrink-0'} text-body ${entry.action === 'auth.login_failed' ? 'text-rust' : 'text-primary'}`}>
                     {ACTION_LABEL[entry.action] ?? entry.action}
                   </span>
-                  <span className="min-w-0 flex-1 truncate text-body text-secondary">{entry.target}</span>
+                  <span className={`min-w-0 flex-1 text-body text-secondary ${management ? '[overflow-wrap:anywhere]' : 'truncate'}`}>{entry.target}</span>
                   <span className="shrink-0 text-meta text-tertiary">{at(entry.at)}</span>
                 </div>
-                <p className="truncate text-meta text-tertiary">
+                <p className={`text-meta text-tertiary ${management ? '[overflow-wrap:anywhere]' : 'truncate'}`}>
                   {entry.actorEmail || '（未知账号）'}
                   {entry.ip ? ` · ${entry.ip}` : ''}
                   {entry.detail ? ` · ${localizeInstants(entry.detail)}` : ''}
@@ -164,20 +170,19 @@ export function AuditView({ source }: { source: 'admin' | 'team' }) {
               </li>
             ))}
           </ul>
-        ) : (
-          <Empty text={audit.isLoading ? '载入中…' : audit.isError ? '载入失败' : filtered ? '没有符合条件的记录' : '还没有记录'} />
-        )}
-      </Panel>
+        ) : management ? (
+          <ManagementStatus text={status} state={audit.isLoading ? 'loading' : audit.isError ? 'error' : 'empty'} />
+        ) : <Empty text={status} />}
+      </ListPanel>
     </>
   );
 }
 
 export function Audit() {
   return (
-    <Section title="审计日志" aside={<span className="text-meta text-tertiary">最多 100 条</span>}>
+    <ManagementSection title="审计日志" aside={<span className="text-meta text-tertiary">最多 100 条</span>}>
       <AuditView source="admin" />
-    </Section>
+    </ManagementSection>
   );
 }
-
 

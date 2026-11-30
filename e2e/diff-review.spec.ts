@@ -73,6 +73,14 @@ for (const width of [1280, 390]) {
           await diff.getByTestId('review-add').click();
           await diff.getByTestId('review-text').fill(text);
           expect(await fits()).toBe(true);
+          if (phone) {
+            for (const id of ['review-save', 'review-text']) {
+              const box = (await diff.getByTestId(id).boundingBox())!;
+              expect(box.x).toBeGreaterThanOrEqual(0);
+              expect(box.x + box.width).toBeLessThanOrEqual(width + 1);
+            }
+            expect((await diff.getByTestId('review-save').boundingBox())!.height).toBeGreaterThanOrEqual(44);
+          }
           await diff.getByTestId('review-save').click();
           await expect(diff.getByTestId('review-text')).toHaveCount(0);
           await showReviewList();
@@ -112,6 +120,7 @@ for (const width of [1280, 390]) {
         await note('检查改后两行').getByTestId('review-select').check();
         await note('检查原始第一行').getByTestId('review-select').check();
         await panel.getByTestId('review-target').selectOption(target.id);
+        if (phone) expect((await panel.getByTestId('review-send').boundingBox())!.height).toBeGreaterThanOrEqual(44);
         const attempts: Send[] = [];
         // Drop the first request before admission. Retrying must keep the draft
         // selection and reuse the same request key rather than creating a batch.

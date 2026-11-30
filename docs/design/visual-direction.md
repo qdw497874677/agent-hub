@@ -1,6 +1,6 @@
 # 视觉方向：深色控制室
 
-状态：草案 v1。配套 [定位](../product/positioning.md)、[技术选型](../architecture/tech-stack.md)、原型图 `docs/design/mockups/`
+状态：历史草案 v1，保留画布关系线型和状态语义的设计缘由。当前主题、浮层和组件约定见[前端样式与组件约定](frontend-style-system.md)。配套 [定位](../product/positioning.md)、[技术选型](../architecture/tech-stack.md)、原型图 `docs/design/mockups/`
 
 深色为**默认皮肤**。浅色（暖纸）不做调度，留作 T2 跟随系统刷新。理由：深色是用户选的默认；浅色皮肤在画布上更好看但纸白大面积发光会让人在长时间使用后先累眼睛，两套同时维护的代价在 v1 不值得付。
 

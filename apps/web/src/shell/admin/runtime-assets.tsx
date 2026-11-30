@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { runtimeAssetsApi } from '../api/runtime-assets.ts';
-import { Empty, Panel, Section, SMALL } from './shared.tsx';
+import { ManagementStatus as Empty, ManagementPanel as Panel, ManagementSection as Section, managementAction, managementRow } from '../../ui/management.tsx';
 import { useAccount } from '../account-context.ts';
 import type { AuthState } from '../api.ts';
 
@@ -12,17 +12,17 @@ export function RuntimeAssetsCatalog() {
     <Section title="运行时" aside={<span className="text-meta text-tertiary">版本目录</span>}>
       <Panel>
         <div data-testid="runtime-assets-catalog">
-          {catalog.isLoading ? <Empty text="正在读取运行时版本…" /> : catalog.isError ? (
+          {catalog.isLoading ? <Empty text="正在读取运行时版本…" state="loading" /> : catalog.isError ? (
             <div role="alert" className="flex flex-wrap items-center gap-2 px-3 py-3 text-meta text-rust">
               无法读取运行时版本。
-              <button className={SMALL} onClick={() => void catalog.refetch()}>刷新</button>
+              <button className={managementAction} onClick={() => void catalog.refetch()}>刷新</button>
             </div>
           ) : catalog.data?.releases.length ? (
             <ul>
               {catalog.data.releases.map((release) => (
-                <li key={release.id} data-testid="runtime-asset-release" data-release-id={release.id} className="border-b border-hair px-3 py-3 last:border-b-0">
+                <li key={release.id} data-testid="runtime-asset-release" data-release-id={release.id} className={managementRow}>
                   <div className="flex flex-wrap items-center gap-2 text-body text-primary">
-                    <span className="font-medium">{release.name}</span>
+                    <span className="font-medium [overflow-wrap:anywhere]">{release.name}</span>
                     <span className="rounded-sm border border-hair px-1.5 text-meta text-secondary">OpenCode {release.runtimeVersion}</span>
                     {release.pluginVersion ? <span className="rounded-sm border border-hair px-1.5 text-meta text-secondary">omo-slim {release.pluginVersion}</span> : null}
                   </div>

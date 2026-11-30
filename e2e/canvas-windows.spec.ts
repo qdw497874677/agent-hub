@@ -239,3 +239,21 @@ test.describe('画布中展开会话', () => {
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/mobile-window-2.png` });
   });
 });
+
+test.describe('触屏平板窗口控件', () => {
+  test.use({ hasTouch: true, viewport: { width: 768, height: 1024 } });
+
+  test('窗口标题栏控件有 44px 触控目标', async ({ page, baseURL }) => {
+    expect(await page.evaluate(() => matchMedia('(any-pointer: coarse)').matches)).toBe(true);
+    const { ids } = await setup(page, baseURL!, 1);
+    await card(page, ids[0]!).getByRole('button', { name: '在画布中展开' }).click();
+    const window = win(page, ids[0]!);
+    await expect(window).toBeVisible();
+    for (const name of ['最小化', '最大化', '打开会话页', '关闭窗口']) {
+      const bounds = await window.getByRole('button', { name, exact: true }).boundingBox();
+      expect(bounds, name).not.toBeNull();
+      expect(bounds!.width, name).toBeGreaterThanOrEqual(44);
+      expect(bounds!.height, name).toBeGreaterThanOrEqual(44);
+    }
+  });
+});

@@ -61,13 +61,19 @@ async function fakeWorkers(page: Page, workers: unknown[] = FAKE_WORKERS): Promi
 }
 
 async function openTeam(page: Page): Promise<void> {
-  if (await page.getByTestId('settings-surface').isVisible()) await page.getByTestId('settings-surface').getByRole('button', { name: '返回应用' }).click();
+  const surface = page.getByTestId('settings-surface');
+  if (/^#\/settings(?:\/|$)/.test(new URL(page.url()).hash)) {
+    // The URL survives reload; the settings portal may not be mounted yet.
+    await surface.getByRole('button', { name: '返回应用' }).click();
+    await expect(page).not.toHaveURL(/#\/settings(?:\/|$)/);
+    await expect(surface).toHaveCount(0);
+  }
   const wide = await page.evaluate(() => window.matchMedia('(min-width: 1024px)').matches);
   const menu = page.getByTestId(wide ? 'shell-more' : 'global-menu-button');
   await expect(menu).toBeVisible();
   await menu.click();
   await page.getByTestId('shell-panel-more').getByRole('button', { name: '设置', exact: true }).click();
-  await page.getByTestId('settings-surface').getByRole('link', { name: '团队默认模型', exact: true }).click();
+  await surface.getByRole('link', { name: '团队默认模型', exact: true }).click();
 }
 
 const row = (page: Page, runtime: string) => page.locator(`[data-testid="agent-defaults-row"][data-runtime="${runtime}"]`);

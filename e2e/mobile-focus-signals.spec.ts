@@ -101,10 +101,11 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     await page.goto(`/#/p/${project.id}/focus/${session.id}`);
     await page.getByTestId('session-model-trigger').click();
     const picker = page.getByTestId('session-model-picker');
+    await expect(picker).toBeVisible();
     await expect(picker.getByTestId('new-session-with-model')).toHaveCount(0);
-    await picker.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.keyboard.press('Escape');
 
-    // Hub 模型与本机模型并存时，把不能原地切换的原因留在选择器里。
+    // Hub 模型与本机模型并存时，在选择器预告要另建，会话后果由确认层说明。
     const seeded = await page.request.post('/api/providers', {
       data: {
         slug: `e2e-scope-${Date.now().toString(36)}`,
@@ -233,13 +234,13 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     await page.keyboard.press('Escape');
     await expect(sheet).toHaveCount(0);
 
-    // —— 换提供商的提醒：进模型选择器，选之前就能看见；输入区下面不再常驻一行
+    // —— 换提供商的提醒：标记「新建会话」；输入区下面不再常驻一行
     await expect(page.getByTestId('hub-switch-note')).toBeHidden();
     await page.getByTestId('session-model-trigger').click();
     const crossSource = page.getByTestId('new-session-with-model').filter({ hasText: 'scope1' });
-    await expect(crossSource).toContainText('不同来源，不能在当前会话切换');
+    await expect(crossSource).toContainText('新建会话');
     if (SHOTS) await page.screenshot({ path: join(SHOTS, 'mobile-model-note.png') });
-    await picker.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.keyboard.press('Escape');
     await expect(crossSource).toHaveCount(0);
 
     // —— 320：一格也不横向溢出，入口还在
@@ -264,7 +265,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     await expect(page.getByTestId('hub-switch-note')).toHaveCount(0);
     await page.getByTestId('session-model-trigger').click();
     await expect(crossSource).toBeVisible();
-    await picker.getByRole('button', { name: '关闭', exact: true }).click();
+    await page.keyboard.press('Escape');
     await page.setViewportSize({ width: 1440, height: 900 });
     await expect(hint).toHaveAttribute('data-stage', 'runtime');
     if (SHOTS) await page.screenshot({ path: join(SHOTS, 'mobile-signal-1280.png') });

@@ -1,7 +1,8 @@
 import { useQuery } from '@tanstack/react-query';
 import { adminApi } from '../api.ts';
 import type { SettingsDto } from '../api.ts';
-import { at, Section, Panel, Empty, errorText, useAdminAction } from './shared.tsx';
+import { at, errorText, useAdminAction } from './shared.tsx';
+import { ManagementSection as Section, ManagementPanel as Panel, ManagementStatus as Empty, managementRow } from '../../ui/management.tsx';
 import { WorkdirTerminalSettings } from './workdir-terminal-settings.tsx';
 
 export function Overview() {
@@ -17,25 +18,29 @@ export function Overview() {
   return (
     <>
       <Section title="概览">
-        <div className="grid grid-cols-3 gap-2">
-          {stats.map(([label, value]) => (
-            <div key={label} className="rounded-md border border-hair bg-panel px-3 py-2.5">
-              <p className="text-meta text-tertiary">{label}</p>
-              <p className="mt-0.5 text-head text-primary">{value}</p>
-            </div>
-          ))}
-        </div>
+        <Panel>
+          {stats.length ? (
+            <dl className="grid grid-cols-3 divide-x divide-hair">
+              {stats.map(([label, value]) => (
+                <div key={label} className="min-w-0 px-2.5 py-2.5 md:px-4">
+                  <dt className="text-meta text-fg-muted">{label}</dt>
+                  <dd className="mt-0.5 text-head tabular-nums text-fg [overflow-wrap:anywhere]">{value}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : <Empty text={overview.isError ? '概览读取失败' : '正在读取概览…'} state={overview.isError ? 'error' : 'loading'} />}
+        </Panel>
       </Section>
       <Section title="最近注册">
-        <Panel>
+        {data ? <Panel>
           {data?.recentUsers.length ? (
             <ul>
               {data.recentUsers.map((user) => (
                 <li
                   key={user.email}
-                  className="flex items-baseline gap-2 border-b border-hair px-3 py-2 last:border-b-0"
+                  className={`${managementRow} flex flex-wrap items-baseline gap-x-2 gap-y-0.5`}
                 >
-                  <span className="min-w-0 flex-1 truncate text-body text-primary">{user.email}</span>
+                  <span className="min-w-0 flex-1 text-body text-primary [overflow-wrap:anywhere]">{user.email}</span>
                   <span className="shrink-0 text-meta text-tertiary">
                     {user.role === 'owner' ? '主人' : '成员'} · {at(user.createdAt)}
                   </span>
@@ -45,19 +50,19 @@ export function Overview() {
           ) : (
             <Empty text="还没有人注册" />
           )}
-        </Panel>
+        </Panel> : null}
       </Section>
       <Section title="最近登录">
-        <Panel>
+        {data ? <Panel>
           {data?.recentLogins.length ? (
             <ul>
               {data.recentLogins.map((login, index) => (
-                <li key={index} className="border-b border-hair px-3 py-2 last:border-b-0">
+                <li key={index} className={managementRow}>
                   <div className="flex items-baseline gap-2">
-                    <span className="min-w-0 flex-1 truncate text-body text-primary">{login.email}</span>
+                    <span className="min-w-0 flex-1 text-body text-primary [overflow-wrap:anywhere]">{login.email}</span>
                     <span className="shrink-0 text-meta text-tertiary">{at(login.at)}</span>
                   </div>
-                  <p className="truncate text-meta text-tertiary">
+                  <p className="text-meta text-tertiary [overflow-wrap:anywhere]">
                     {login.method === 'password' ? '密码' : login.method} · {login.userAgent ?? '未知设备'}
                   </p>
                 </li>
@@ -66,7 +71,7 @@ export function Overview() {
           ) : (
             <Empty text="暂无登录记录" />
           )}
-        </Panel>
+        </Panel> : null}
       </Section>
       <PlatformSettings />
       <WorkdirTerminalSettings />
@@ -104,7 +109,7 @@ function PlatformSettings() {
             />
           </>
         ) : (
-          <Empty text="载入中…" />
+          <Empty text={settings.isError ? '平台设置读取失败' : '载入中…'} state={settings.isError ? 'error' : 'loading'} />
         )}
       </Panel>
     </Section>
@@ -125,7 +130,7 @@ function Toggle({
   disabled: boolean;
 }) {
   return (
-    <label className="flex cursor-pointer items-start gap-3 border-b border-hair px-3 py-3 last:border-b-0">
+    <label className={`${managementRow} flex min-h-[44px] cursor-pointer items-start gap-3`}>
       <span className="min-w-0 flex-1">
         <span className="block text-body text-primary">{label}</span>
         {hint ? <span className="block text-meta text-tertiary">{hint}</span> : null}
