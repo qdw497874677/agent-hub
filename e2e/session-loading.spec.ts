@@ -123,12 +123,16 @@ for (const width of [1280, 390]) {
       });
       await page.reload();
       const history = page.getByTestId('session-history-state');
+      const placeholder = page.getByTestId('session-history-placeholder');
       await expect(history).toContainText('正在读取会话记录');
+      await expect(placeholder).toBeVisible();
+      await expect(placeholder).toHaveAttribute('aria-hidden', 'true');
       await expect(page.getByText('这条会话还没有说话', { exact: false })).toHaveCount(0);
       const composer = page.getByLabel('发送消息');
       await expect(composer).toBeEditable();
       historyGate.release();
       await expect(history).toContainText('会话记录读取失败');
+      await expect(placeholder).toHaveCount(0);
       failHistory = false;
       await history.getByRole('button', { name: '重试' }).click();
       await expect(history).toHaveCount(0);
@@ -153,6 +157,7 @@ for (const width of [1280, 390]) {
       });
       await page.reload();
       await expect(history).toContainText('正在读取会话记录');
+      await expect(placeholder).toBeVisible();
       await snapshotCaptured.promise;
       await expect(page.locator('html')).toHaveAttribute('data-live-stream-opened', 'true');
       const log = page.getByRole('log', { name: '会话记录' });
@@ -174,6 +179,8 @@ for (const width of [1280, 390]) {
       await composer.press('ControlOrMeta+Shift+Enter');
       await ackReached.promise;
       await expect(page.locator('html')).toHaveAttribute('data-live-prompt-received', 'true');
+      await expect(log.getByText('实时到达的新消息', { exact: true })).toBeVisible();
+      await expect(placeholder).toHaveCount(0);
       await composer.fill('回执期间写的草稿');
       // 切到全站页面会真正卸载专注会话；锁和新草稿不能随组件消失。
       await page.getByTestId(width < 1024 ? 'global-menu-button' : 'shell-more').click();
@@ -219,6 +226,7 @@ for (const width of [1280, 390]) {
       const sync = page.getByTestId('session-sync-state');
       await expect(sync).toHaveAttribute('data-state', 'syncing');
       await expect(log.getByText(oldText, { exact: true })).toBeVisible();
+      await expect(placeholder).toHaveCount(0);
       await expect(log.getByText(missedText, { exact: true })).toHaveCount(0);
       syncGate.release();
       await expect(sync).toHaveAttribute('data-state', 'stale');

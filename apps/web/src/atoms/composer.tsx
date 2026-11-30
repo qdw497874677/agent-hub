@@ -196,7 +196,6 @@ export function Composer({
           ? []
           : files.map((path) => ({ key: path, label: path, hint: '', pick: () => pickFile(path) }));
 
-  const running = awaiting;
   const offline = useOfflineNotice(session.workerId);
   const canSend = (filled || items.length > 0) && !busy && !entry.pending && (allowOfflineSend || offline === null);
 
@@ -360,7 +359,7 @@ export function Composer({
         </ul>
       ) : null}
       <div
-        className={`rounded-overlay border bg-surface-2 py-2 transition-[border-color] duration-[var(--dur-fast)] focus-within:border-fg/30 ${large ? 'px-3 shadow-composer' : 'px-2.5'} ${
+        className={`rounded-overlay border bg-surface-2 py-2 focus-within:border-fg/30 motion-safe:transition-[border-color] motion-safe:duration-[var(--dur-fast)] ${large ? 'px-3 shadow-composer' : 'px-2.5'} ${
           dragging ? 'border-ring' : 'border-strong'
         }`}
         onDragOver={(event) => {
@@ -516,7 +515,7 @@ export function Composer({
             />
           </div>
           <ActionDot
-            running={running}
+            running={awaiting}
             canSend={canSend}
             onSend={() => void send()}
             onInterrupt={onInterrupt}

@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import type { AgentDto, CanvasDto, WorkerInfoDto } from '@agent-hub/contract';
 import { loginByApi } from './login.ts';
 
 const SHOTS = process.env['E2E_SCREENSHOTS'];
@@ -12,14 +13,25 @@ const SHOTS = process.env['E2E_SCREENSHOTS'];
  *   390×430 这种矮视口（键盘弹出后）也点得到「开始」。
  * 桌面保持原样：两个折叠块默认展开、不出现复核行。
  *
- * 机器用 E2E 服务端自带的本机 worker（playwright.config 的 HUB_SPAWN_WORKER=1），
- * 与 hub-dialog / canvas 一样：只建项目和任务，不去动 worker 生命周期。
- * 多台机器 / 某台未安装的状态只有一个 worker 时造不出来，那两条用网络夹具替换
- * /api/workers 的响应：两台机器的就绪状态与模型都由夹具写明，不读宿主 Pi 的检测结果，
- * 只验「状态怎么摆」，不代表 agent 真能启动。
+ * 不替换机器列表的用例使用 E2E 服务端自带的 worker，不动其生命周期。
+ * 需要指定机器状态的用例替换 /api/workers 和画布里的 agent 目录：
+ * 不必等待宿主 Worker 或运行时探测，只验界面反馈，不代表 agent 真能启动。
  */
 
-type WorkerJson = Record<string, unknown>;
+const fixtureWorkerBase = {
+  versionStatus: 'current',
+  roots: ['/tmp'],
+  actions: {
+    update: false,
+    updateLogs: false,
+    disconnect: false,
+    rotateCredential: false,
+    revokeCredential: false,
+    installRuntime: false,
+    installComponent: false,
+    configureResources: false
+  }
+} satisfies Pick<WorkerInfoDto, 'versionStatus' | 'roots' | 'actions'>;
 
 /** 登录 + 建项目和任务，先不导航：网络夹具要在页面发请求之前装好。 */
 async function preparePanel(page: Page, baseURL: string): Promise<{ projectId: string; name: string }> {
@@ -58,55 +70,52 @@ async function settleSheet(page: Page): Promise<void> {
     .toBe(true);
 }
 
-/** 只借真 worker 的「形状」（主机名、版本、能力、允许目录）：轮询到一台在线的就够。 */
-async function waitForOnlineWorker(page: Page): Promise<WorkerJson> {
-  for (let attempt = 0; attempt < 80; attempt++) {
-    const list = (await (await page.request.get('/api/workers')).json()) as WorkerJson[];
-    const online = list.find((worker) => worker['state'] === 'online');
-    if (online !== undefined) return online;
-    await page.waitForTimeout(500);
-  }
-  throw new Error('40 秒内没有等到在线 worker，夹具装不起来');
-}
-
 const FIXTURE_MODEL = 'fixture/ready-model';
 const FIXTURE_HINT = 'PATH 里找不到 opencode，可设 OPENCODE_COMMAND 指定路径';
+const fixtureAgents = ['A', 'B'].map((label): AgentDto => {
+  const capability = { state: 'available' } as const;
+  return {
+    id: `fixture-agent-${label.toLowerCase()}`,
+    label: `测试 Agent ${label}`,
+    defaultModel: FIXTURE_MODEL,
+    models: [FIXTURE_MODEL],
+    options: [],
+    capabilities: {
+      prompt: capability, interrupt: capability, fork: capability, resume: capability,
+      tool_calls: capability, artifacts: capability, structured_events: capability, attachments: capability
+    }
+  };
+});
+const fixtureAgentIds = fixtureAgents.map(({ id }) => id);
+
+async function stubAgentCatalog(page: Page, projectId: string): Promise<void> {
+  await page.route(`**/api/projects/${projectId}/canvas`, async (route) => {
+    const response = await route.fetch();
+    const canvas = (await response.json()) as CanvasDto;
+    await route.fulfill({ response, json: { ...canvas, agents: fixtureAgents } });
+  });
+}
 
 /**
- * 两台机器：hub 本机那台 agent 未安装，qdw-nas 正常。真服务端只 spawn 一台 worker，
- * 造不出这个状态，所以只替换 /api/workers 的响应（项目 / 任务 / 目录仍是真的）。
- *
- * 两台机器的 readiness 与 models 全部由夹具写明，不复制宿主 worker 的检测结果：
- * 真机上的 Pi 可能「检测超时」，复制过来就是两台都不可用，用例会被环境带着跑。
- * agent 名单取自画布（对话框里能选的就是这些），保证每台机器都把每个 agent 覆盖到。
+ * 两台机器：hub 本机那台 agent 未安装，qdw-nas 正常。项目 / 任务 / 目录使用真服务端。
  */
 async function fixtureTwoMachines(page: Page, projectId: string): Promise<void> {
-  const base = await waitForOnlineWorker(page);
-  const canvas = (await (await page.request.get(`/api/projects/${projectId}/canvas`)).json()) as {
-    agents?: Array<{ id: string }>;
-  };
-  const agentIds = (canvas.agents ?? []).map((agent) => agent.id);
-  if (agentIds.length === 0) throw new Error('画布里没有 agent，夹具不知道要给哪台机器写状态');
-
-  const ready = agentIds.map((agentId) => ({
+  await stubAgentCatalog(page, projectId);
+  const ready: WorkerInfoDto['agentModels'] = fixtureAgentIds.map((agentId) => ({
     agentId,
     models: [FIXTURE_MODEL],
     defaultModel: FIXTURE_MODEL,
     readiness: { state: 'ready' }
   }));
-  const down = agentIds.map((agentId) => ({
+  const down: WorkerInfoDto['agentModels'] = fixtureAgentIds.map((agentId) => ({
     agentId,
     models: [] as string[],
     defaultModel: '',
     readiness: { state: 'unavailable', reason: '未安装', hint: FIXTURE_HINT }
   }));
-  // 安装任务 / 卡顿原因 / 版本更新这些属于「那台真机此刻在干嘛」，别带进夹具
-  const shape = Object.fromEntries(
-    Object.entries(base).filter(([key]) => !['runtimeJob', 'reason', 'drift', 'update'].includes(key))
-  );
-  const payload: WorkerJson[] = [
-    { ...shape, workerId: 'fixture-local', label: 'aliyun-server-本机', origin: 'local', agentIds, agentModels: down },
-    { ...shape, workerId: 'fixture-nas', label: 'qdw-nas', origin: 'remote', agentIds, agentModels: ready }
+  const payload: WorkerInfoDto[] = [
+    { ...fixtureWorkerBase, workerId: 'fixture-local', label: 'aliyun-server-本机', origin: 'local', state: 'online', agentIds: fixtureAgentIds, agentModels: down },
+    { ...fixtureWorkerBase, workerId: 'fixture-nas', label: 'qdw-nas', origin: 'remote', state: 'online', agentIds: fixtureAgentIds, agentModels: ready }
   ];
   await page.route('**/api/workers', (route) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(payload) }));
 }
@@ -197,32 +206,21 @@ test.describe('390×844 · 唯一在线机器但当前 agent 不可用（网络�
   test('换 Agent 展开并聚焦原选择器，随后机器、目录和开始都可用', async ({ page, baseURL }) => {
     test.setTimeout(180_000);
     const { projectId } = await preparePanel(page, baseURL!);
-    const base = await waitForOnlineWorker(page);
-    const canvas = (await (await page.request.get(`/api/projects/${projectId}/canvas`)).json()) as {
-      agents?: Array<{ id: string; defaultModel?: string }>;
-    };
-    const agentIds = (canvas.agents ?? []).map((agent) => agent.id);
-    // 至少要有两个 agent，才验证得了「换一个」；本机/假 ACP 环境都满足，不满足就明确说夹具缺料
-    expect(agentIds.length, '画布里至少要有两个 agent 才能测换 Agent').toBeGreaterThanOrEqual(2);
-    const downId = agentIds[0]!;
-    const readyId = agentIds[1]!;
-    const shape = Object.fromEntries(
-      Object.entries(base).filter(([key]) => !['runtimeJob', 'reason', 'drift', 'update'].includes(key))
-    );
-    const models = agentIds.map((agentId) =>
+    await stubAgentCatalog(page, projectId);
+    const [downId, readyId] = fixtureAgentIds;
+    const models: NonNullable<WorkerInfoDto['agentModels']> = fixtureAgentIds.map((agentId) =>
       agentId === downId
-        ? { agentId, models: [] as string[], defaultModel: '', readiness: { state: 'unavailable', reason: '未安装', hint: FIXTURE_HINT } }
+        ? { agentId, models: [], defaultModel: '', readiness: { state: 'unavailable', reason: '未安装', hint: FIXTURE_HINT } }
         : { agentId, models: [FIXTURE_MODEL], defaultModel: FIXTURE_MODEL, readiness: { state: 'ready' } }
     );
     // 唯一一台在线机器：第一个 Agent 未安装，其余可用。
-    // 只替换 /api/workers；项目、任务、目录仍是真服务端，不启动真模型。
-    const worker = {
-      ...shape,
+    const worker: WorkerInfoDto = {
+      ...fixtureWorkerBase,
       workerId: 'fixture-only-online',
       label: '唯一在线机',
       origin: 'remote',
       state: 'online',
-      agentIds,
+      agentIds: fixtureAgentIds,
       agentModels: models
     };
     let readinessChanged = false;
@@ -244,12 +242,12 @@ test.describe('390×844 · 唯一在线机器但当前 agent 不可用（网络�
     const section = page.getByTestId('derive-agent-section');
     if ((await section.getAttribute('open')) === null) await section.locator('summary').click();
     const picker = page.locator('#derive-agent');
-    await expect(picker).toHaveValue(readyId);
+    await expect(picker).toHaveValue(readyId!);
     await picker.dispatchEvent('change');
     readinessChanged = true;
     const message = page.getByTestId('machine-availability');
     await expect(message).toHaveAttribute('data-kind', 'agent-unavailable');
-    await expect(picker).toHaveValue(readyId);
+    await expect(picker).toHaveValue(readyId!);
     await expect(run.locator('#derive-model')).toBeDisabled();
     await expect(message).toContainText('暂时都用不了');
     await expect(message).not.toContainText('现在没有在线的机器');
@@ -274,11 +272,11 @@ test.describe('390×844 · 唯一在线机器但当前 agent 不可用（网络�
     await expect(picker).toBeVisible();
 
     // 3）手动换为另一已就绪的 Agent：机器可用，目录可选，开始可用。
-    await picker.selectOption(downId);
+    await picker.selectOption(downId!);
     await expect(message).toHaveCount(0);
     await expect(run).toContainText('唯一在线机');
     await expect(page.getByTestId('derive-start-hint')).toContainText('工作目录');
-    await run.getByRole('radio', { name: /新建临时工作目录/ }).click();
+    await run.getByRole('radio', { name: /新建空的临时目录/ }).click();
     const start = run.getByRole('button', { name: '开始', exact: true });
     await expect(start).toBeEnabled();
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/390-agent-switched.png` });
@@ -287,22 +285,15 @@ test.describe('390×844 · 唯一在线机器但当前 agent 不可用（网络�
   test('唯一机器离线：说全离线，不给「换 Agent」', async ({ page, baseURL }) => {
     test.setTimeout(120_000);
     const { projectId } = await preparePanel(page, baseURL!);
-    const base = await waitForOnlineWorker(page);
-    const canvas = (await (await page.request.get(`/api/projects/${projectId}/canvas`)).json()) as {
-      agents?: Array<{ id: string }>;
-    };
-    const agentIds = (canvas.agents ?? []).map((agent) => agent.id);
-    const shape = Object.fromEntries(
-      Object.entries(base).filter(([key]) => !['runtimeJob', 'reason', 'drift', 'update'].includes(key))
-    );
-    const worker = {
-      ...shape,
+    await stubAgentCatalog(page, projectId);
+    const worker: WorkerInfoDto = {
+      ...fixtureWorkerBase,
       workerId: 'fixture-offline',
       label: '离线机',
       origin: 'remote',
       state: 'offline',
-      agentIds,
-      agentModels: agentIds.map((agentId) => ({ agentId, models: [FIXTURE_MODEL], defaultModel: FIXTURE_MODEL, readiness: { state: 'ready' } }))
+      agentIds: fixtureAgentIds,
+      agentModels: fixtureAgentIds.map((agentId) => ({ agentId, models: [FIXTURE_MODEL], defaultModel: FIXTURE_MODEL, readiness: { state: 'ready' } }))
     };
     await page.route('**/api/workers', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([worker]) })
@@ -351,7 +342,7 @@ test.describe('390×844 · 多台机器（网络夹具）', () => {
 
     // 选中机器的工作目录区就在这一行下面，不被警告挤走
     await expect(run.getByTestId('ws-none-linked')).toContainText('这台机器上还没有');
-    await expect(run.getByRole('radio', { name: /新建临时工作目录/ })).toBeVisible();
+    await expect(run.getByRole('radio', { name: /新建空的临时目录/ })).toBeVisible();
 
     // 展开才看处理办法与「重新检测」
     await summary.click();
@@ -429,6 +420,39 @@ test.describe('390×430（键盘弹出后的高度）', () => {
   });
 });
 
+test.describe('390×844 · 触屏抽屉', () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+
+  test('短拖松手后复位，长拖关闭', async ({ page, baseURL }) => {
+    const { projectId } = await preparePanel(page, baseURL!);
+    await fixtureTwoMachines(page, projectId);
+    await openCanvas(page, projectId);
+    const run = page.getByRole('dialog', { name: '开始会话' });
+    const grabber = run.getByTestId('dialog-grabber');
+    await expect(run.getByRole('radio', { name: /新建空的临时目录/ })).toBeVisible();
+    const cdp = await page.context().newCDPSession(page);
+    const dragDown = async (distance: number) => {
+      await settleSheet(page);
+      const origin = (await grabber.boundingBox())!;
+      const x = origin.x + origin.width / 2;
+      const y = origin.y + origin.height / 2;
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+      for (let step = 1; step <= 4; step++) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y + distance * step / 4 }] });
+      }
+      await expect.poll(async () => (await grabber.boundingBox())!.y - origin.y, { timeout: 5000 }).toBeCloseTo(distance, 0);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      return origin.y;
+    };
+    const startY = await dragDown(44);
+    await expect(run).toBeVisible();
+    await settleSheet(page);
+    expect((await grabber.boundingBox())!.y).toBeCloseTo(startY, 0);
+    await dragDown(110);
+    await expect(run).toHaveCount(0);
+  });
+});
+
 test.describe('1440×900', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
@@ -448,4 +472,51 @@ test.describe('1440×900', () => {
     await expect(page.getByTestId('derive-review')).toHaveCount(0);
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/desktop-1440.png` });
   });
+
+  for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+    test(`桌面弹窗 Escape / 遮罩关闭，焦点回到触发按钮 (${reducedMotion})`, async ({ page, baseURL }) => {
+      await page.emulateMedia({ reducedMotion });
+      const { projectId } = await preparePanel(page, baseURL!);
+      await page.goto(`/#/p/${projectId}/canvas`);
+      const trigger = page.locator('.react-flow__node-task').filter({ hasText: '面板里的任务' }).getByRole('button', { name: '＋ 会话' });
+      const run = page.getByRole('dialog', { name: '开始会话' });
+      await page.evaluate(() => {
+        document.addEventListener('transitionrun', (event: TransitionEvent) => {
+          if (!(event.target instanceof HTMLElement) || event.target.getAttribute('aria-label') !== '开始会话' || event.propertyName !== 'opacity') return;
+          if (!event.target.closest('[data-closing]')) document.documentElement.setAttribute('data-test-dialog-enter', 'true');
+        });
+        // getAnimations 刷新关闭态的样式，避免机器忙时在绘制下一帧之前就到达退出计时。
+        new MutationObserver((records) => {
+          for (const { target } of records) {
+            if (!(target instanceof HTMLElement) || target.dataset.closing !== 'true') continue;
+            const panel = target.querySelector('[role="dialog"][aria-label="开始会话"]');
+            if (panel?.getAnimations().some((motion) => motion instanceof CSSTransition && motion.transitionProperty === 'opacity')) {
+              document.documentElement.setAttribute('data-test-dialog-exit', 'true');
+            }
+          }
+        }).observe(document.body, { attributes: true, subtree: true, attributeFilter: ['data-closing'] });
+      });
+      await trigger.focus();
+      await page.keyboard.press('Enter');
+      await expect(run).toBeFocused();
+      if (reducedMotion === 'no-preference') {
+        await expect(page.locator('html')).toHaveAttribute('data-test-dialog-enter', 'true');
+        await expect(run).toHaveCSS('opacity', '1');
+      } else {
+        await expect(run).toHaveCSS('transition-duration', '0s');
+      }
+      await page.keyboard.press('Escape');
+      await expect(run).toHaveCount(0);
+      await expect(trigger).toBeFocused();
+      if (reducedMotion === 'no-preference') {
+        await expect(page.locator('html')).toHaveAttribute('data-test-dialog-exit', 'true');
+      }
+
+      await page.keyboard.press('Enter');
+      await expect(run).toBeFocused();
+      await page.getByTestId('dialog-scrim').click({ position: { x: 12, y: 12 } });
+      await expect(run).toHaveCount(0);
+      await expect(trigger).toBeFocused();
+    });
+  }
 });

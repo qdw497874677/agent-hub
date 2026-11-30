@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -9,7 +10,7 @@ import {
   type ReactNode
 } from 'react';
 import { createPortal } from 'react-dom';
-import { useNarrow } from './device.ts';
+import { reducedMotion, useNarrow } from './device.ts';
 import { useModalFocus } from './focus-trap.ts';
 
 const REDUCED_MOTION = '(prefers-reduced-motion: reduce)';
@@ -17,6 +18,8 @@ const REDUCED_MOTION = '(prefers-reduced-motion: reduce)';
 const SHEET_IN_MS = 240;
 const SHEET_OUT_MS = 200;
 const SHEET_EASE = 'cubic-bezier(0.2,0.8,0.2,1)';
+const DIALOG_OUT_MS = 120;
+const DIALOG_MOTION_STYLE = { '--dialog-out': `${DIALOG_OUT_MS}ms` } as CSSProperties;
 /** 往下拖过这么远就关（或收起）；没到就弹回去。 */
 const DISMISS_AFTER_PX = 80;
 /** 手指/鼠标抖一两像素不算拖动，否则轻点把手会被当成拖拽。 */
@@ -104,17 +107,23 @@ function useSheetMotion(onClose: () => void, suspended = false) {
   function requestClose() {
     if (closingRef.current) return;
     closingRef.current = true;
-    if (reduced) {
-      closeRef.current();
-      return;
-    }
     offsetRef.current = 0;
     setOffset(0);
     setDragging(false);
+    const finish = () => {
+      closingRef.current = false;
+      setClosing(false);
+      closeRef.current();
+    };
+    if (reducedMotion()) {
+      finish();
+      return;
+    }
     setClosing(true);
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
-      closeRef.current();
+      // 关闭回调可能在提交期间拒绝关闭；还留在页面的话就回到打开态。
+      finish();
     }, SHEET_OUT_MS);
   }
 
@@ -281,7 +290,7 @@ export function Sheet({
             type="button"
             data-testid="dialog-grabber"
             aria-label={`收起${title}`}
-            className="flex h-[28px] w-full shrink-0 cursor-grab touch-none items-center justify-center active:cursor-grabbing"
+            className="sheet-grabber flex h-[28px] w-full shrink-0 cursor-grab items-center justify-center active:cursor-grabbing"
             {...motion.grabberProps}
           >
             <span aria-hidden className="h-[4px] w-[32px] rounded-full bg-strong" />
@@ -356,7 +365,7 @@ export function InlineSheet({
           aria-expanded={!collapsed}
           aria-controls={bodyId}
           aria-label={collapsed ? `展开${title}` : `收起${title}`}
-          className="flex h-[28px] w-full shrink-0 touch-none items-center justify-center gap-1.5 text-[11px] text-tertiary"
+          className="sheet-grabber flex h-[28px] w-full shrink-0 items-center justify-center gap-1.5 text-[11px] text-tertiary"
           onPointerDown={(event) => {
             if (event.pointerType === 'mouse' && event.button !== 0) return;
             dragRef.current = { pointerId: event.pointerId, from: event.clientY };
@@ -500,21 +509,50 @@ function DesktopDialog({
   testId?: string;
 }) {
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const closeTimer = useRef<number | null>(null);
+  const [closing, setClosing] = useState(false);
   const isTop = useModalFocus(panelRef);
+  const requestClose = useCallback(() => {
+    if (closeTimer.current !== null || !isTop()) return;
+    if (reducedMotion()) {
+      onClose();
+      return;
+    }
+    setClosing(true);
+    closeTimer.current = window.setTimeout(() => {
+      closeTimer.current = null;
+      if (panelRef.current === null) return;
+      // 回调用请求当时的版本；如果因忙碌拒绝关闭，面板回弹并可以再次关闭。
+      setClosing(false);
+      onClose();
+    }, DIALOG_OUT_MS);
+  }, [isTop, onClose]);
+
+  useEffect(() => () => {
+    if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
+  }, []);
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTop()) onClose();
+      if (event.key === 'Escape') requestClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, isTop]);
+  }, [requestClose]);
 
   // portal 到 body：画布里带 transform 的祖先会把 fixed 的参照系换掉，留在原地弹窗就会被裁。
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/55 backdrop-blur-[2px] px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:items-center sm:pb-0"
-      onClick={onClose}
+      className="desktop-dialog fixed inset-0 z-50 flex items-end justify-center px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:items-center sm:pb-0"
+      data-closing={closing || undefined}
+      style={DIALOG_MOTION_STYLE}
     >
+      <div
+        data-testid="dialog-scrim"
+        aria-hidden
+        className="desktop-dialog-scrim absolute inset-0 -z-10 bg-black/55 backdrop-blur-[2px]"
+        onClick={requestClose}
+      />
       <div
         ref={panelRef}
         role="dialog"
@@ -522,18 +560,23 @@ function DesktopDialog({
         aria-label={title}
         tabIndex={-1}
         data-testid={testId}
-        className={`w-full rounded-overlay border border-strong bg-overlay shadow-overlay outline-none ${
+        className={`desktop-dialog-panel w-full rounded-overlay border border-strong bg-overlay shadow-overlay outline-none ${
           footer === undefined
             ? `p-4 ${wide ? 'relative flex max-h-[88dvh] max-w-[820px] flex-col' : 'max-h-[88dvh] max-w-[420px] overflow-y-auto overscroll-contain'}`
             : `relative flex max-h-[88dvh] flex-col overflow-hidden ${wide ? 'max-w-[820px]' : 'max-w-[420px]'}`
         }`}
         onClick={(event) => event.stopPropagation()}
+        onClickCapture={(event) => {
+          if (!closing) return;
+          event.preventDefault();
+          event.stopPropagation();
+        }}
       >
         {wide ? (
           <button
             aria-label="关闭"
             className="absolute right-2 top-2 flex h-11 w-11 items-center justify-center rounded-sm text-body text-tertiary hover:text-primary"
-            onClick={onClose}
+            onClick={requestClose}
           >
             ×
           </button>
