@@ -15,7 +15,10 @@ export async function handoffRecord(deps: Pick<Deps, 'agentHandoffs'>, sessionId
 }
 
 /** Ordinary sources may enqueue only after the dedicated atomic first admission. */
-export async function admitHandoffIngress(deps: Pick<Deps, 'agentHandoffs'>, sessionId: string, clientMessageId?: string): Promise<Result<void, DomainError>> {
+export async function admitHandoffIngress(deps: Pick<Deps, 'agentHandoffs' | 'modelResumes'>, sessionId: string, clientMessageId?: string): Promise<Result<void, DomainError>> {
+  try {
+    if (await deps.modelResumes?.byId(sessionId)) return err(conflict('模型重启尚未确认，请先恢复原模型'));
+  } catch { return err(unavailable('无法确认模型重启状态，暂时不能继续')); }
   const record = await handoffRecord(deps, sessionId);
   if (!record.ok) return record;
   if (record.value && !record.value.first) return err(conflict('交接首条消息尚未确认'));

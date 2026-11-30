@@ -169,6 +169,48 @@ test('OpenCode EOF with a living child and a foreign response is not a turn outc
   assert.ok(!events.some((event) => event.kind === 'ended' && event.deliveryId === 'd-first'));
 });
 
+test('OpenCode strict model resume requires a fresh exact ACP model response on the original native session', async (t) => {
+  for (const scenario of ['exact', 'empty', 'different', 'duplicate', 'bad-type', 'legacy', 'wrong-session', 'load-failed']) {
+    await t.test(scenario, async (sub) => {
+      const script = `
+        const scenario = ${JSON.stringify(scenario)};
+        const model = (currentValue, type = 'select') => ({id:'model',category:'model',name:'Model',type,currentValue,options:[]});
+        const send = value => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value}) + '\\n');
+        require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+          const {id, method, params} = JSON.parse(line);
+          const result = data => send({id,result:data});
+          const error = () => send({id,error:{code:-32603,message:'unexpected request ' + method}});
+          if (method === 'initialize') return result({protocolVersion:1,agentCapabilities:{loadSession:true}});
+          if (method === 'session/load' && params.sessionId === 'original') {
+            if (scenario === 'load-failed') return error();
+            if (scenario === 'legacy') return result({models:{currentModelId:'native/new'}});
+            if (scenario === 'wrong-session') return result({sessionId:'wrong',configOptions:[model('native/old')]});
+            return result({configOptions:[model(scenario === 'empty' ? 'native/new' : 'native/old')]});
+          }
+          if (method === 'session/set_config_option' && params.sessionId === 'original' && params.value === 'native/new') {
+            if (scenario === 'empty') return result({});
+            if (scenario === 'different') return result({configOptions:[model('native/old')]});
+            if (scenario === 'duplicate') return result({configOptions:[model('native/new'),model('native/old')]});
+            if (scenario === 'bad-type') return result({configOptions:[model('native/new','unknown')]});
+            return result({configOptions:[model('native/new')]});
+          }
+          // A new session, fake/set_model receipt, or use of another native ref must not pass.
+          return error();
+        });`;
+      const runtime = createAcpRuntime({ id: 'opencode', label: 'OpenCode', command: process.execPath, args: ['-e', script], codec: opencodeCodec });
+      const started = await runtime.start(await spec(sub, {
+        requireModelResume: true, resume: { agentSessionRef: 'original', cursor: 0 },
+        options: { model: 'native/new' }
+      }));
+      if (scenario !== 'exact') return assert.equal(started.ok, false);
+      assert.ok(started.ok);
+      sub.after(() => started.value.dispose());
+      assert.equal(started.value.nativeSessionRef?.(), 'original');
+      assert.equal(started.value.options().find((option) => option.id === 'model')?.current, 'native/new');
+    });
+  }
+});
+
 test('OpenCode proven failure closes the event queue when keepAlive is false', async (t) => {
   const script = `
     const send = value => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value}) + '\\n');

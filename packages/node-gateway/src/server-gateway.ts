@@ -19,6 +19,8 @@ import {
   WORKER_CAPABILITY_PROJECT_GIT_BUNDLE_IMPORT,
   WORKER_CAPABILITY_SESSION_START_READY,
   WORKER_CAPABILITY_SESSION_START_NATIVE_REF,
+  WORKER_CAPABILITY_MODEL_RESUME_V1,
+  branchAgentSessionRefSchema,
   WORKER_CAPABILITY_OPTION_RECEIPT,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1,
@@ -129,7 +131,7 @@ export interface SessionStartMetadata {
   readonly connectionId: string;
   readonly isCurrent: () => boolean;
   /** Only present on an accepted keyed ready report, never on unkeyed callbacks. */
-  readonly ready?: { readonly agentSessionRef?: string; readonly options?: readonly RuntimeOption[] };
+  readonly ready?: { readonly agentSessionRef?: string; readonly options?: readonly RuntimeOption[]; readonly modelResume?: string };
 }
 
 export interface GatewayHooks {
@@ -330,6 +332,7 @@ interface Registered {
   durableDelivery: boolean;
   sessionStartReady: boolean;
   sessionStartNativeRef: boolean;
+  modelResume: boolean;
   optionReceipt: boolean;
   branchAttempt: boolean;
   branchAttemptAgents: Set<string>;
@@ -507,7 +510,12 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   const registry = new Map<string, Registered>();
   const placement = new Map<string, string>();
   // Readiness is bound to the socket and generation, never inferred from hello/adopt.
-  const starts = new Map<string, { workerId: string; socket: WebSocket; attemptId: string; startedAt: number; state: 'starting' | 'ready' | 'failed'; reason?: 'runtime' | 'configuration'; deliveries: Map<string, number>; seen: Uint8Array }>();
+  const starts = new Map<string, {
+    workerId: string; socket: WebSocket; attemptId: string; startedAt: number;
+    state: 'starting' | 'ready' | 'failed'; reason?: 'runtime' | 'configuration';
+    modelResume?: { ref: string; model: string; proven: boolean };
+    deliveries: Map<string, number>; seen: Uint8Array;
+  }>();
   const optionRequests = new Map<string, { requestId: string; optionId: string; socket: WebSocket; workerId: string; start: unknown; consumed: boolean }>();
   const endedStarts = new Map<string, { workerId: string; socket: WebSocket; attemptId: string }>();
   // Cleanly ended generations may still have attachment preparation in flight.
@@ -568,6 +576,9 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     return entry && entry.sessionStartReady && entry.sessionStartNativeRef && entry.durableDelivery && canInvoke(entry.capabilities, 'sessions')
       ? entry.startConnectionId : null;
   }
+  function sessionModelResumeConnection(workerId: string): string | null {
+    return online(workerId)?.modelResume ? sessionStartConnection(workerId) : null;
+  }
   function sessionStartMetadata(sessionId: string, workerId: string, entry: Registered, socket: WebSocket): SessionStartMetadata | undefined {
     const start = starts.get(sessionId);
     const isCurrent = () => !!start && starts.get(sessionId) === start && start.socket === socket && start.workerId === workerId
@@ -587,6 +598,15 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     if (start.state === 'failed') return { state: 'failed' as const, reason: start.reason ?? 'runtime' as const };
     if (now() - start.startedAt >= (options.sessionStartTimeoutMs ?? 90_000)) return { state: 'failed' as const, reason: 'timed_out' as const };
     return { state: 'starting' as const };
+  }
+  function acceptModelResume(sessionId: SessionId, workerId: string, attemptId: string, connectionId: string): boolean {
+    const entry = online(workerId);
+    if (!entry?.socket || sessionModelResumeConnection(workerId) !== connectionId) return false;
+    const start = starts.get(sessionId);
+    if (!start?.modelResume?.proven || start.state !== 'starting' || start.attemptId !== attemptId
+      || !sessionStartMetadata(sessionId, workerId, entry, entry.socket)) return false;
+    start.state = 'ready';
+    return true;
   }
   function invalidateSocket(socket: WebSocket): void {
     for (const [id, start] of starts) if (start.socket === socket) starts.delete(id);
@@ -962,9 +982,29 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   }
 
   function dispatchTo(command: WorkerCommand): Result<void, DomainError> {
+    const previous = starts.get(command.sessionId);
+    if (previous?.modelResume && previous.state !== 'ready' && command.kind !== 'dispose'
+      && !(command.kind === 'start_session' && command.requireModelResume)) {
+      const error = conflict('Model change is not confirmed; command not sent');
+      return { ok: false, error: command.kind === 'prompt' && command.deliveryId ? { ...error, deliveryDeferred: true } : error };
+    }
     if (command.kind === 'start_session') {
       const entry = online(command.workerId);
       const explicitAttempt = command.startAttemptId;
+      let modelResume: { ref: string; model: string; proven: boolean } | undefined;
+      if (command.requireModelResume) {
+        const ref = command.resume?.agentSessionRef;
+        const model = command.options['model'];
+        if (!explicitAttempt || !command.expectedStartConnectionId || command.agentId !== 'opencode'
+          || command.branch || command.branchAttemptId !== undefined || !branchAgentSessionRefSchema.safeParse(ref).success
+          || typeof ref !== 'string' || typeof model !== 'string' || !model.trim() || model.length > 2048) {
+          return { ok: false, error: invalid('Invalid strict model resume; command not sent') };
+        }
+        if (sessionModelResumeConnection(command.workerId) !== command.expectedStartConnectionId) {
+          return { ok: false, error: conflict('Worker cannot attest this model resume on the expected connection; command not sent') };
+        }
+        modelResume = { ref, model, proven: false };
+      }
       if (command.expectedStartConnectionId !== undefined && explicitAttempt === undefined)
         return { ok: false, error: invalid('expectedStartConnectionId requires startAttemptId; command not sent') };
       if (explicitAttempt !== undefined) {
@@ -1005,7 +1045,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       const attemptId = entry?.sessionStartReady && entry.durableDelivery ? explicitAttempt ?? randomUUID() : undefined;
       if (attemptId && entry?.socket) {
         managedSessions.add(command.sessionId);
-        starts.set(command.sessionId, { workerId: command.workerId, socket: entry.socket, attemptId, startedAt: now(), state: 'starting', deliveries: new Map(), seen: new Uint8Array(32_768) });
+        starts.set(command.sessionId, { workerId: command.workerId, socket: entry.socket, attemptId, startedAt: now(), state: 'starting', ...(modelResume ? { modelResume } : {}), deliveries: new Map(), seen: new Uint8Array(32_768) });
       }
       const sent = sendTo(command.workerId, { ...wire, ...(attemptId ? { startAttemptId: attemptId } : {}) });
       if (sent.ok) placement.set(command.sessionId, command.workerId);
@@ -1228,6 +1268,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           durableDelivery: frame.capabilities?.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) === true,
           sessionStartReady: frame.capabilities?.includes(WORKER_CAPABILITY_SESSION_START_READY) === true,
           sessionStartNativeRef: frame.capabilities?.includes(WORKER_CAPABILITY_SESSION_START_NATIVE_REF) === true,
+          modelResume: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_RESUME_V1) === true,
           optionReceipt: frame.capabilities?.includes(WORKER_CAPABILITY_OPTION_RECEIPT) === true,
           branchAttempt: frame.capabilities?.includes(WORKER_CAPABILITY_BRANCH_ATTEMPT) === true,
           branchAttemptAgents: new Set(frame.branchAttemptAgents ?? []),
@@ -1402,6 +1443,14 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         hooks.onServiceLog?.(from, frame.serviceId, frame.chunk);
         return;
       }
+      // These frames are not keyed to the process that emitted them. Do not let
+      // either the old process or the provisional replacement mutate Hub state.
+      if (frame.type === 'event' || frame.type === 'agent_session' || frame.type === 'turn_ref'
+        || frame.type === 'branch_result' || frame.type === 'branch_attempt_result'
+        || frame.type === 'options' || frame.type === 'option_receipt' || frame.type === 'status') {
+        const provisional = starts.get(frame.sessionId);
+        if (provisional?.modelResume && provisional.state !== 'ready') return;
+      }
       if (frame.type === 'event') {
         if (frame.event.kind === 'ended' && frame.event.deliveryId && !isUnknownOutcomeEnded(frame.event)) {
           const deliveryId = frame.event.deliveryId;
@@ -1442,12 +1491,32 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           hooks.onSessionStartEnded?.(from, frame.sessionId as SessionId, frame.startAttemptId, () => endedStarts.get(frame.sessionId) === end);
         } else {
           if (start.state !== 'starting') return;
-          start.state = frame.state;
+          if (frame.state === 'ready' && start.modelResume) {
+            if (start.modelResume.proven) return;
+            if (sessionStartReadiness(frame.sessionId as SessionId, from).state !== 'starting') return;
+            if (frame.agentSessionRef !== start.modelResume.ref || frame.modelResume !== start.modelResume.model) {
+              start.state = 'failed';
+              start.reason = 'configuration';
+              hooks.onSessionStartChanged?.(from, frame.sessionId as SessionId, sessionStartMetadata(frame.sessionId, from, entry, socket));
+              return;
+            }
+            start.modelResume.proven = true;
+          } else {
+            start.state = frame.state;
+          }
           if (frame.state === 'failed') start.reason = frame.reason ?? 'runtime';
         }
         const metadata = sessionStartMetadata(frame.sessionId, from, entry, socket);
         hooks.onSessionStartChanged?.(from, frame.sessionId as SessionId, metadata && frame.state === 'ready'
-          ? { ...metadata, ready: { ...(frame.agentSessionRef === undefined ? {} : { agentSessionRef: frame.agentSessionRef }), ...(frame.options === undefined ? {} : { options: frame.options }) } }
+          ? {
+            ...metadata,
+            isCurrent: () => metadata.isCurrent() && start.state !== 'failed',
+            ready: {
+              ...(frame.agentSessionRef === undefined ? {} : { agentSessionRef: frame.agentSessionRef }),
+              ...(frame.options === undefined ? {} : { options: frame.options }),
+              ...(start.modelResume && frame.modelResume !== undefined ? { modelResume: frame.modelResume } : {})
+            }
+          }
           : metadata);
       } else if (frame.type === 'prompt_start_refused') {
         const start = starts.get(frame.sessionId);
@@ -1727,12 +1796,14 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
 
   const gateway: NodeGateway = {
     sessionStartConnection,
+    sessionModelResumeConnection,
+    acceptModelResume,
     sessionStartReadiness,
     retrySessionStart(sessionId: SessionId, workerId?: string | null): void {
       const end = endedStarts.get(sessionId);
       if (end && (!workerId || end.workerId === workerId)) endedStarts.delete(sessionId);
       const start = starts.get(sessionId);
-      if (start && (!workerId || start.workerId === workerId) && sessionStartReadiness(sessionId, workerId).state === 'failed') starts.delete(sessionId);
+      if (start && !start.modelResume && (!workerId || start.workerId === workerId) && sessionStartReadiness(sessionId, workerId).state === 'failed') starts.delete(sessionId);
     },
     async status(): Promise<WorkerStatus[]> {
       return statuses();
@@ -2059,6 +2130,7 @@ function toWire(command: WorkerCommand): ServerToWorker {
         options: command.options,
         ...(command.branch ? { branch: { ...command.branch } } : {}),
         ...(command.branchAttemptId === undefined ? {} : { branchAttemptId: command.branchAttemptId }),
+        ...(command.requireModelResume ? { requireModelResume: true } : {}),
         ...(command.tools ? { tools: command.tools } : {}),
         ...(command.mcp && command.mcp.length > 0
           ? { mcp: command.mcp.map((entry) => (entry.transport === 'stdio' ? { ...entry, args: [...entry.args], env: { ...entry.env } } : { ...entry })) }

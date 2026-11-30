@@ -9,7 +9,7 @@ import type { Deps, RuntimeOption, SessionId } from '@agent-hub/domain';
 
 /** Persist gateway-fenced non-model observations; model receipts require a live exact waiter. */
 export async function ingestOptionReceipt(
-  deps: Pick<Deps, 'queue' | 'sessions' | 'now'>,
+  deps: Pick<Deps, 'queue' | 'sessions' | 'now'> & Partial<Pick<Deps, 'modelResumes'>>,
   waiters: Pick<ReturnType<typeof createOptionWaiters>, 'receipt' | 'target' | 'expectedModel'>,
   sessionId: SessionId,
   requestId: string,
@@ -29,6 +29,7 @@ export async function ingestOptionReceipt(
   }
   if (outcome === 'applied' && options) {
     const persisted = await deps.queue.run(sessionId, async () => {
+      if (await deps.modelResumes?.byId(sessionId)) return false;
       if (!isCurrent()) return false;
       let saved = false;
       const sessions = {

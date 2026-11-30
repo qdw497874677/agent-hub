@@ -101,6 +101,150 @@ function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}): {
   return { ctx, sessions: installSessions(ctx, transport), frames };
 }
 
+test('provider replacements revoke old loopback relay; native reuse and failed validation preserve the live runtime', async () => {
+  const log: string[] = [];
+  const specs: Parameters<AgentRuntime['start']>[0][] = [];
+  const runtime: AgentRuntime = {
+    descriptor: { ...descriptor(), providers: ['openai-chat'] },
+    async start(spec) {
+      specs.push(spec);
+      return { ok: true, value: fakeSession('s', String(specs.length), log) };
+    }
+  };
+  const { ctx, sessions } = setup(runtime);
+  const provider: NonNullable<StartCommand['provider']> = {
+    slug: 'gw', name: 'GW', protocol: 'openai-chat', models: [{ id: 'm' }],
+    via: 'direct', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'secret'
+  };
+  const status = async (index: number) => {
+    const relay = specs[index]!.provider!;
+    const response = await fetch(`${relay.baseUrl}/models`, { headers: { authorization: 'Bearer wrong' } });
+    await response.text();
+    return response.status;
+  };
+  try {
+    await sessions.run(startCommand('s', '/tmp', { provider }));
+    assert.equal(await status(0), 401);
+    await sessions.run(startCommand('s', '/tmp', { provider: { ...provider, protocol: 'anthropic' } }));
+    assert.equal(await status(0), 401);
+    await sessions.run(startCommand('s', '/tmp', { provider }));
+    assert.equal(await status(0), 404);
+    assert.equal(await status(1), 401);
+    await sessions.run(startCommand('s', '/tmp'));
+    assert.equal(await status(1), 404);
+    assert.equal(specs.length, 3);
+    await sessions.run(startCommand('s', '/tmp'));
+    assert.equal(specs.length, 3);
+    assert.deepEqual(log, ['dispose:1', 'dispose:2']);
+  } finally {
+    await sessions.closeAll();
+    await ctx.providerRelay.stop();
+  }
+});
+
+test('strict OpenCode rehost requires a fresh runtime and exact ready proof', async (t) => {
+  const log: string[] = [];
+  const specs: Parameters<AgentRuntime['start']>[0][] = [];
+  let ref = 'original';
+  const modelOption = { id: 'model', label: 'Model', category: 'model' as const, kind: 'select' as const, current: 'hub-gw/m', choices: [] };
+  let values: ReturnType<RuntimeSession['options']> = [modelOption];
+  const runtime: AgentRuntime = {
+    descriptor: { ...descriptor(), id: asAgentId('opencode') },
+    async start(spec) {
+      specs.push(spec);
+      const session = fakeSession('s', String(specs.length), log);
+      session.nativeSessionRef = () => ref;
+      session.options = () => values;
+      return { ok: true, value: session };
+    }
+  };
+  const { sessions, frames } = setup(runtime);
+  t.after(() => sessions.closeAll());
+  const command = (attempt: string) => startCommand('s', '/tmp', {
+    agentId: 'opencode', startAttemptId: attempt, resume: { agentSessionRef: 'original', cursor: 0 },
+    options: { model: 'hub-gw/m' }, ...{ requireModelResume: true as const }
+  });
+  await sessions.run(command('one'));
+  await sessions.run(command('two'));
+  assert.equal(specs.length, 2);
+  assert.equal((specs[1] as typeof specs[number] & { requireModelResume?: true }).requireModelResume, true);
+  assert.deepEqual(log, ['dispose:1']);
+  const ready = frames.filter((f) => f.type === 'session_start_result' && f.state === 'ready');
+  assert.deepEqual(ready.map((f) => [f.startAttemptId, f.agentSessionRef, f.options?.[0]?.current]), [
+    ['one', 'original', 'hub-gw/m'], ['two', 'original', 'hub-gw/m']
+  ]);
+  assert.deepEqual(ready.map((f) => (f as typeof f & { modelResume?: string }).modelResume), ['hub-gw/m', 'hub-gw/m']);
+
+  values = [modelOption, ...Array.from({ length: 65 }, (_, i) => ({ ...modelOption, id: `other-${i}` }))];
+  await sessions.run(command('large-catalog'));
+  const large = frames.find((f) => f.type === 'session_start_result' && f.startAttemptId === 'large-catalog');
+  assert.ok(large && large.type === 'session_start_result' && large.state === 'ready');
+  assert.equal(large.options, undefined);
+  assert.equal((large as typeof large & { modelResume?: string }).modelResume, 'hub-gw/m');
+
+  for (const [name, nextRef, nextOptions] of [
+    ['ref', 'other', [modelOption]],
+    ['missing', 'original', []],
+    ['wrong', 'original', [{ ...modelOption, current: 'other' }]],
+    ['duplicate', 'original', [modelOption, modelOption]],
+    ['kind', 'original', [{ ...modelOption, kind: 'boolean' as const, current: true }]],
+    ['category', 'original', [{ ...modelOption, category: 'custom' as const }]]
+  ] as const) {
+    ref = nextRef;
+    values = [...nextOptions];
+    await sessions.run(command(name));
+    const result = frames.find((f) => f.type === 'session_start_result' && f.startAttemptId === name);
+    assert.ok(result && result.type === 'session_start_result');
+    assert.equal(result.state, 'failed');
+    assert.equal(result.reason, 'configuration');
+    assert.equal(log.at(-1), `dispose:${specs.length}`);
+  }
+});
+
+test('strict failed runtime start does not retry or report ready', async (t) => {
+  let starts = 0;
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    starts++;
+    return { ok: false, error: { code: 'invalid', message: 'load failed' } };
+  } };
+  const { sessions, frames } = setup(runtime);
+  t.after(() => sessions.closeAll());
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'failure', resume: { agentSessionRef: 'ref', cursor: 0 }, options: { model: 'm' }, ...{ requireModelResume: true as const } }));
+  assert.equal(starts, 1);
+  assert.deepEqual(frames.filter((f) => f.type === 'session_start_result').map((f) => [f.state, f.reason]), [['failed', 'runtime']]);
+});
+
+test('strict rehost rejects invalid commands before replacing a live runtime', async (t) => {
+  const log: string[] = [];
+  let starts = 0;
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    starts++;
+    return { ok: true, value: fakeSession('s', 'live', log) };
+  } };
+  const { sessions, frames } = setup(runtime);
+  t.after(() => sessions.closeAll());
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode' }));
+  const base = { agentId: 'opencode', resume: { agentSessionRef: 'original', cursor: 0 }, options: { model: 'm' }, requireModelResume: true as const };
+  for (const [name, extra] of [
+    ['null-ref', { resume: null }], ['pending', { resume: { agentSessionRef: ' pending ', cursor: 0 } }],
+    ['empty-model', { options: { model: ' ' } }], ['long-model', { options: { model: 'x'.repeat(2049) } }],
+    ['branch', { branch: { fromAgentSessionRef: 'p', turnRef: null, previousTurnRef: null } }]
+  ] as const) {
+    await sessions.run(startCommand('s', '/tmp', { ...base, ...extra, startAttemptId: name }));
+    assert.ok(frames.some((f) => f.type === 'session_start_result' && f.startAttemptId === name && f.state === 'failed' && f.reason === 'configuration'));
+  }
+  await sessions.run(startCommand('s', '/tmp', { ...base })); // unkeyed cannot opt in
+  assert.equal(starts, 1);
+  assert.deepEqual(log, []);
+
+  let otherStarts = 0;
+  const other = setup({ descriptor: descriptor(), async start() { otherStarts++; return { ok: true, value: fakeSession('s', 'other', []) }; } });
+  t.after(() => other.sessions.closeAll());
+  await other.sessions.run(startCommand('s', '/tmp', { ...base, agentId: 'echo', startAttemptId: 'other' }));
+  assert.equal(otherStarts, 0);
+  assert.ok(other.frames.some((f) => f.type === 'session_start_result' && f.state === 'failed' && f.reason === 'configuration'));
+});
+
 test('prompt origin reaches runtime unchanged alongside delivery identity and text', async () => {
   const session = fakeSession('s', 'one', []);
   const received: Parameters<RuntimeSession['prompt']>[0][] = [];
@@ -268,6 +412,7 @@ test('keyed ready proof snapshots the exact fresh and reused session, omitting i
   assert.deepEqual(reports.map((f) => [f.startAttemptId, f.agentSessionRef, f.options?.[0]?.current]), [
     ['first', 'native-first', 'one'], ['reused', 'native-reused', 'two'], ['replacement', 'native-replacement', 'replacement']
   ]);
+  assert.ok(reports.every((f) => !('modelResume' in f)), 'non-strict readiness must not assert model resume');
   assert.equal(starts, 2);
 
   const bad = fakeSession('bad', 'bad', log);

@@ -63,7 +63,7 @@ export async function admitPlannedPlacement(
  */
 export async function ensureHosted(
   deps: Pick<Deps, 'hosting' | 'tasks' | 'taskGate' | 'projects' | 'gateway' | 'sessions' | 'workspaces' | 'bots' | 'workspaceGroups' | 'now'> &
-    Partial<Pick<Deps, 'toolGrants' | 'environment' | 'branchAttempts' | 'agentHandoffs' | 'deliveries' | 'plannedWorktreeGuard'>>,
+    Partial<Pick<Deps, 'toolGrants' | 'environment' | 'branchAttempts' | 'agentHandoffs' | 'deliveries' | 'plannedWorktreeGuard' | 'modelResumes'>>,
   session: Session,
   options: { readonly requireFresh?: boolean } = {}
 ): Promise<Result<void, DomainError>> {

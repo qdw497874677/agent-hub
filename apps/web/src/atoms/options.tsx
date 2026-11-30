@@ -9,6 +9,8 @@ import { useHandoffCandidates } from './agent-handoff.tsx';
 import type { SessionDto } from '../shell/api.ts';
 import { useNewSessionWithModel } from '../shell/new-session-with-model.ts';
 import { useNarrow } from '../shell/device.ts';
+import { DialogShell, PRIMARY_BUTTON, SECONDARY_BUTTON } from '../shell/dialog-shell.tsx';
+import { useModelSwitch } from './model-switch.ts';
 
 interface Props {
   readonly options: readonly RuntimeOptionDto[];
@@ -50,8 +52,10 @@ const CHIP = 'rounded-full border border-hair bg-transparent px-2.5 hover:bg-hov
 
 export function OptionControls({ options, values, onChange, sessionId, agentLabel, session, projectId, compact = false, mobileLayout = false, disabled = false, handoffConflict }: Props) {
   const feedback = useOptionFeedback(sessionId);
+  const modelSwitch = useModelSwitch(sessionId, session.agentId, projectId);
+  const [confirmation, setConfirmation] = useState<{ model: string; original: string } | null>(null);
   const modelFeedback = feedback[options.find((option) => option.category === 'model')?.id ?? 'model'];
-  const handoff = useHandoffCandidates(session, projectId, handoffConflict
+  const handoff = useHandoffCandidates(session, projectId, handoffConflict ?? (modelSwitch.blocked ? '模型切换状态未确认，暂不能交接' : undefined)
     ?? (modelFeedback?.state === 'pending' ? '正在等待模型切换回执，暂不能交接'
       : modelFeedback?.state === 'unconfirmed' && modelFeedback.observed === undefined ? '当前模型切换结果未确认，请重新查看设置后再交接' : undefined));
   const openNewSession = useNewSessionWithModel();
@@ -112,7 +116,7 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
                 type="checkbox"
                 aria-label={option.label}
                 checked={current === true}
-                disabled={disabled || waiting}
+                disabled={disabled || waiting || modelSwitch.blocked}
                 aria-busy={waiting || undefined}
                 onChange={(event) => runChange(option.id, event.target.checked)}
               />
@@ -122,26 +126,32 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
         }
         const items = flatChoices(option);
         if (option.category === 'model') {
-          const currentModel = String(current);
+          const currentModel = modelSwitch.blocked && modelSwitch.state?.original ? modelSwitch.state.original : String(current);
           const uncertain = status?.state === 'unconfirmed' && status.observed === undefined;
           const canStartNew = openNewSession !== null && session.taskId !== null && session.kind !== 'side' && !session.parentSessionId && !!session.workerId && (!!session.workspaceId || !!session.groupId);
           const rows = [...new Map(items.map((item) => [item.value, item])).values()].filter((item) => item.value !== '').map((item) => {
             const restart = currentModel !== '' && !sameModelScope(item.value, currentModel);
-            const provider = providerOf(item);
+            const eligibilityChecking = session.agentId === 'opencode' && modelSwitch.eligibilityChecking;
+            const supportedSwitch = restart && session.agentId === 'opencode' && !eligibilityChecking && modelSwitch.state?.state === 'available';
+            // Runtime group labels are presentation, not necessarily the model's provider.
+            const provider = providerOf(session.agentId === 'opencode' ? { ...item, group: undefined } : item);
             const source = `${modelScope(item.value).kind === 'hub' ? 'Hub' : '本机'}${provider === '其它' ? '' : ` · ${provider}`}`;
             const unavailable = item.disabled ? item.description ?? '运行时不允许选择此模型'
+              : modelSwitch.blocked ? '模型切换状态未确认，请重新查看'
+              : restart && eligibilityChecking ? '正在查看切换资格'
               : waiting ? '正在等待模型切换回执'
               : uncertain ? '当前切换结果未确认，请重新查看设置'
               : !currentModel ? '当前模型未确认，暂不能切换'
-              : restart && !canStartNew ? '不同来源，当前会话不能切换；此处暂不能新建会话'
-              : undefined;
+              : supportedSwitch && handoffConflict ? handoffConflict : undefined;
+            const blockedReason = unavailable ?? (restart && !supportedSwitch && !canStartNew ? '不同来源，当前会话不能切换；此处暂不能新建会话' : undefined);
             return {
-              id: item.value, label: item.label, keywords: item.keywords, source, unavailable,
-              newSession: restart && !unavailable,
-              detail: restart ? '不同来源，不能在当前会话切换。用此模型新开会话，不带旧对话。' : item.description ?? item.meta,
+              id: item.value, label: item.label, keywords: item.keywords, source, unavailable: blockedReason,
+              newSession: restart && !supportedSwitch && !blockedReason,
+              detail: supportedSwitch ? '重启运行时并保留当前对话和草稿。' : restart ? '不同来源，不能在当前会话切换。用此模型新开会话，不带旧对话。' : item.description ?? item.meta,
               select: () => {
-                if (unavailable) return;
-                if (restart) openNewSession?.(session, item.value);
+                if (blockedReason) return;
+                if (supportedSwitch) setConfirmation({ model: item.value, original: currentModel });
+                else if (restart) openNewSession?.(session, item.value);
                 else runChange(option.id, item.value);
               }
             };
@@ -157,7 +167,7 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
               current={{ id: session.agentId, label: agentLabel, rows, notice: !hasModel ? { text: '运行时未报告模型', warning: true }
                 : !currentModel && !nextText ? { text: '当前模型未确认', warning: true } : undefined }}
               currentModel={currentModel} alternatives={handoff.alternatives} catalogNotice={handoff.notice}
-              next={nextText && target ? { text: nextText, target } : undefined} disabled={disabled} pending={waiting}
+              next={nextText && target ? { text: nextText, target } : undefined} disabled={disabled} pending={waiting} onOpen={modelSwitch.recheckEligibility}
               className={`${compact ? `min-w-[44px] ${mobile ? 'min-h-[44px] flex-1 basis-0' : 'shrink basis-auto option-control'} ${CHIP}` : 'rounded-sm border border-hair bg-card px-1 py-0.5'} max-w-[180px] text-meta text-secondary outline-none hover:border-strong focus:border-ring`}
             />
           );
@@ -173,7 +183,7 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
             data-category={option.category}
             className={`${mobile ? 'max-w-[180px]' : option.category === 'agent' ? 'max-w-[112px]' : 'max-w-[72px] sm:max-w-[132px]'} ${compact ? `${mobile ? '' : 'option-control'} appearance-none ${CHIP}` : 'rounded-sm border border-hair bg-card px-1 py-0.5'} min-h-[44px] min-w-[44px] md:min-h-0 truncate text-meta text-secondary outline-none hover:border-strong focus:border-ring`}
             value={String(current)}
-            disabled={disabled || waiting}
+            disabled={disabled || waiting || modelSwitch.blocked}
             aria-busy={waiting || undefined}
             // 下拉里选东西不该顺手把卡片拖走
             onClick={(event) => event.stopPropagation()}
@@ -207,16 +217,26 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
       {mobile ? controls.filter((_, index) => visible[index]?.category === 'model') : controls}
       {mobile && settingsOpen ? <div data-testid="session-options-panel" className="absolute bottom-full right-0 z-20 mb-2 flex w-64 max-w-[80vw] flex-col gap-1 rounded-lg border border-strong bg-overlay p-3 shadow-overlay">{controls.filter((_, index) => visible[index]?.category !== 'model')}{visible.every((option) => option.category === 'model') ? <p className="text-meta text-tertiary">当前会话没有其他可调选项</p> : null}</div> : null}
       {mobile ? <button type="button" data-testid="session-options-trigger" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)} className="min-h-[44px] shrink-0 px-2 text-meta text-tertiary hover:text-primary">设置</button> : null}
-    </div>{handoff.dialog}</>;
+    </div>{handoff.dialog}{confirmation ? <DialogShell title="切换模型" testId="model-switch-confirm" onClose={() => setConfirmation(null)}
+      footer={<><button type="button" className={SECONDARY_BUTTON} onClick={() => setConfirmation(null)}>取消</button>
+        <button type="button" className={PRIMARY_BUTTON} onClick={() => { const choice = confirmation; setConfirmation(null); void modelSwitch.change({ model: choice.model }, choice.original); }}>确认切换</button></>}>
+      <p className="text-sub text-secondary">切换到 <span className="break-all text-primary">{confirmation.model}</span> 将重启运行时，当前对话和草稿会保留。</p>
+    </DialogShell> : null}</>;
 }
 
 /** 与输入区相邻：不阻止发送，但不把未确认的设置说成已生效。 */
-export function OptionFeedbackNotice({ sessionId, options, savedModel }: { sessionId: string; options: readonly RuntimeOptionDto[]; savedModel: string }) {
+export function OptionFeedbackNotice({ sessionId, options, savedModel, agentId, projectId }: { sessionId: string; options: readonly RuntimeOptionDto[]; savedModel: string; agentId: string; projectId: string }) {
   const feedback = useOptionFeedback(sessionId);
+  const modelSwitch = useModelSwitch(sessionId, agentId, projectId);
+  const [confirmRestore, setConfirmRestore] = useState(false);
   const label = (option: RuntimeOptionDto, value: string | boolean) =>
     typeof value === 'boolean' ? (value ? '开启' : '关闭') : (flatChoices(option).find((item) => item.value === value)?.label ?? value);
   const model = options.find((option) => option.category === 'model');
-  return <div className="space-y-1">{savedModel && (!model || model.current !== savedModel) ? <div role="status" data-testid="model-observation" className="text-meta text-secondary">
+  return <div className="space-y-1">{modelSwitch.blocked ? <div role="status" data-testid="model-switch-status" className="flex flex-wrap items-center gap-x-2 text-meta text-warning">
+    <span>{modelSwitch.checking ? '正在查看模型切换状态…' : modelSwitch.state?.state === 'restarting' ? '正在重启运行时，暂不能发送。' : `模型切换结果未确认，暂不能发送。${modelSwitch.state?.error ? ` ${modelSwitch.state.error}` : ''}`}</span>
+    {!modelSwitch.checking && !modelSwitch.state?.writing ? <><button type="button" className="min-h-[44px] text-link underline md:min-h-0" onClick={modelSwitch.recheck}>重新查看状态</button>
+      {modelSwitch.state?.state === 'unknown' && modelSwitch.state.durableUnknown ? <button type="button" className="min-h-[44px] text-link underline md:min-h-0" onClick={() => setConfirmRestore(true)}>恢复上次确认的模型</button> : null}</> : null}
+  </div> : null}{savedModel && (!model || model.current !== savedModel) ? <div role="status" data-testid="model-observation" className="text-meta text-secondary">
     当前运行时报告：{model && model.current !== '' ? label(model, model.current) : '未确认'}；保存的启动模型：{model ? label(model, savedModel) : savedModel}。
   </div> : null}{options.map((option) => {
     const item = feedback[option.id];
@@ -231,7 +251,10 @@ export function OptionFeedbackNotice({ sessionId, options, savedModel }: { sessi
       <span>{text}{item.observed !== undefined ? ` 最近读取到：${label(option, item.observed)}。这不能确认之前发送的消息使用了什么设置。` : ''}</span>
       {item.recheck ? <button type="button" className="min-h-[44px] rounded-sm text-link underline focus-visible:outline-2 focus-visible:outline-ring md:min-h-0" onClick={item.recheck}>重新查看设置</button> : null}
     </div>;
-  })}</div>;
+  })}{confirmRestore ? <DialogShell title="恢复上次确认的模型" testId="model-switch-restore" onClose={() => setConfirmRestore(false)}
+    footer={<><button type="button" className={SECONDARY_BUTTON} onClick={() => setConfirmRestore(false)}>取消</button><button type="button" className={PRIMARY_BUTTON} onClick={() => { const original = modelSwitch.state?.original; setConfirmRestore(false); void modelSwitch.change({ restore: true }, original); }}>确认恢复</button></>}>
+    <p className="text-sub text-secondary">将重启运行时并保留对话和草稿。请确认恢复上次确认的模型。</p>
+  </DialogShell> : null}</div>;
 }
 
 /** agent 报的候选项可能分了组也可能没分：摊平成一列，分组名带上，模型选择器按它分组。 */

@@ -104,25 +104,39 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     if (keyed(command)) managed(command.sessionId, true);
     return { sessionId: command.sessionId, startAttemptId: command.startAttemptId, ...(keyed(command) ? { origin: transport.originOf(command) } : {}), ready: false };
   }
-  function result(generation: Generation, state: 'ready' | 'failed' | 'ended', reason?: 'runtime' | 'configuration'): void {
+  type ReadyProof = { agentSessionRef?: string; options?: ReturnType<typeof sessionStartReadyOptionsSchema.parse>; modelResume?: string };
+  function readyProof(session: RuntimeSession): ReadyProof {
+    let agentSessionRef: string | undefined;
+    let readyOptions: ReadyProof['options'];
+    try {
+      const ref = branchAgentSessionRefSchema.safeParse(session.nativeSessionRef?.());
+      if (ref.success) agentSessionRef = ref.data;
+    } catch { /* Missing or broken accessor is unknown, not proof. */ }
+    try {
+      const snapshot: unknown = session.options();
+      const parsed = sessionStartReadyOptionsSchema.safeParse(snapshot);
+      if (parsed.success) readyOptions = parsed.data;
+      if (Array.isArray(snapshot)) {
+        const models = snapshot.filter((option: unknown) => option !== null && typeof option === 'object' && 'id' in option && option.id === 'model');
+        const model = models[0] as { kind?: unknown; category?: unknown; current?: unknown } | undefined;
+        if (models.length === 1 && model?.kind === 'select' && model.category === 'model'
+          && typeof model.current === 'string' && model.current.length <= 2048) {
+          return { agentSessionRef, options: readyOptions, modelResume: model.current };
+        }
+      }
+    } catch { /* Omit invalid or unavailable snapshots. */ }
+    return { agentSessionRef, options: readyOptions };
+  }
+  function result(generation: Generation, state: 'ready' | 'failed' | 'ended', reason?: 'runtime' | 'configuration', proof?: ReadyProof): void {
     const { sessionId, startAttemptId, origin } = generation;
     if (startAttemptId === undefined || !origin) return;
     if (state === 'ready') {
       const session = generation.session;
       if (!session || !generation.ready || generations.get(sessionId) !== generation || sessions.get(sessionId) !== session) return;
-      let agentSessionRef: string | undefined;
-      let readyOptions: ReturnType<typeof sessionStartReadyOptionsSchema.parse> | undefined;
-      try {
-        const ref = branchAgentSessionRefSchema.safeParse(session.nativeSessionRef?.());
-        if (ref.success) agentSessionRef = ref.data;
-      } catch { /* Missing or broken accessor is unknown, not proof. */ }
-      try {
-        const parsed = sessionStartReadyOptionsSchema.safeParse(session.options());
-        if (parsed.success) readyOptions = parsed.data;
-      } catch { /* Omit invalid or unavailable snapshots. */ }
+      const { agentSessionRef, options: readyOptions, modelResume } = proof ?? readyProof(session);
       // Accessors can invoke arbitrary runtime code; recheck ownership before reporting.
       if (!generation.ready || generations.get(sessionId) !== generation || sessions.get(sessionId) !== session) return;
-      transport.sendOnOrigin(origin, { type: 'session_start_result', sessionId, startAttemptId, state, ...(agentSessionRef === undefined ? {} : { agentSessionRef }), ...(readyOptions === undefined ? {} : { options: readyOptions }), ...(reason ? { reason } : {}) });
+      transport.sendOnOrigin(origin, { type: 'session_start_result', sessionId, startAttemptId, state, ...(agentSessionRef === undefined ? {} : { agentSessionRef }), ...(readyOptions === undefined ? {} : { options: readyOptions }), ...(proof && modelResume !== undefined ? { modelResume } : {}), ...(reason ? { reason } : {}) });
       return;
     }
     transport.sendOnOrigin(origin, { type: 'session_start_result', sessionId, startAttemptId, state, ...(reason ? { reason } : {}) });
@@ -511,6 +525,14 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       return;
     }
     if (command.branchAttemptId !== undefined && (!command.branch || command.resume !== null || !runtime.startBranchAttempt || !allowsFor(runtime.descriptor.capabilities, 'branch_at_turn'))) { fail('configuration'); return; }
+    const strictResume = command.requireModelResume === true;
+    if (strictResume && (command.agentId !== 'opencode' || !keyed(command) || command.branch !== undefined
+      || !branchAgentSessionRefSchema.safeParse(command.resume?.agentSessionRef).success
+      || typeof command.options['model'] !== 'string' || !command.options['model'].trim() || command.options['model'].length > 2048)) {
+      if (keyed(command)) return fail('configuration');
+      send({ type: 'event', sessionId: command.sessionId, event: { kind: 'ended', outcome: 'failed', reason: '严格模型恢复配置无效' } });
+      return;
+    }
 
     const outside = options.files ? await options.files.check(command.workspaceRoot) : null;
     if (outside !== null) {
@@ -535,6 +557,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       resume: command.resume,
       options: command.options,
       ...(keyed(command) ? { requirePromptReady: true } : {}),
+      ...(strictResume ? { requireModelResume: true } : {}),
       ...(command.branch && command.resume === null ? { branch: command.branch } : {}),
       ...(command.tools ? { tools: await toolAccess(command.tools) } : {}),
       ...(command.tools && command.mcp && command.mcp.length > 0 ? { mcp: await mcpAccess(command.mcp) } : {})
@@ -585,7 +608,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       const sameRuntime = sessionAgents.get(command.sessionId) === command.agentId
         && workspaces.get(command.sessionId) === command.workspaceRoot
         && sessionProviders.get(command.sessionId) === providerKey;
-      const reusable = !spec.branch && sameRuntime && !wiringChanged;
+      const reusable = !strictResume && !spec.branch && sameRuntime && !wiringChanged;
       if (reusable) {
         generation.session = previous;
         generation.reused = true;
@@ -621,6 +644,8 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       workspaces.delete(command.sessionId);
       forget(command.sessionId);
       await previous.dispose().catch(() => {});
+      // open() 已替换有 provider 的中继；原生模型才需要撤掉旧中继。
+      if (!command.provider) ctx.providerRelay.close(command.sessionId);
     }
 
     // 每会话视图（#226 P4）：把这次要带的资产钉进 sessions/<sessionId>/，agent 只拿视图里的路径。
@@ -729,6 +754,20 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     }
     if (generations.get(command.sessionId) !== generation) return;
     if (sessions.get(command.sessionId) !== session) return fail('runtime');
+    let proof: ReadyProof | undefined;
+    if (strictResume) {
+      proof = readyProof(session);
+      if (generations.get(command.sessionId) !== generation || sessions.get(command.sessionId) !== session) return;
+      if (proof.agentSessionRef !== command.resume?.agentSessionRef || proof.modelResume !== command.options['model']) {
+        sessions.delete(command.sessionId);
+        workspaces.delete(command.sessionId);
+        forget(command.sessionId);
+        ctx.providerRelay.close(command.sessionId);
+        await session.dispose().catch(() => undefined);
+        void options.assets?.dropSession(command.sessionId).catch(() => {});
+        return fail('configuration');
+      }
+    }
     generation.session = session;
     generation.ready = true;
     send({
@@ -736,7 +775,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       sessionId: command.sessionId,
       status: 'running'
     });
-    if (keyed(command)) result(generation, 'ready');
+    if (keyed(command)) result(generation, 'ready', undefined, proof);
     // 保活上限：新进程起来后如果超了，先收最久没活动的那个（同样报 ended）。
     await trimKeepAlive(command.sessionId);
     // 空闲计时从现在起算；之后每个事件 / 每句 prompt 都刷新。

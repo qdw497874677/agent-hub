@@ -608,9 +608,10 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
         <ScrollToEnd visible={!nearEnd} onClick={() => scrollToEnd()} />
       </div>
 
-      <OptionFeedbackNotice sessionId={session.id} options={session.optionSpec} savedModel={session.model} />
+      <OptionFeedbackNotice sessionId={session.id} options={session.optionSpec} savedModel={session.model} agentId={session.agentId} projectId={projectId} />
       <HandoffGate key={session.id} session={session} projectId={projectId} draft={draft} onDraftChange={onDraftChange}><CardComposer
         session={{ ...session, status }}
+        projectId={projectId}
         awaiting={waitingForReply(live, status)}
         draft={draft}
         onDraftChange={onDraftChange}

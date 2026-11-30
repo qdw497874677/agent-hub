@@ -36,7 +36,7 @@ export interface RewindFiles {
 
 export type RewindDeps = Pick<
   Deps,
-  'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workLog' | 'access' | 'deliveries' | 'workspaceGroups' | 'bots'
+  'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workLog' | 'access' | 'deliveries' | 'workspaceGroups' | 'bots' | 'modelResumes'
 > & { readonly files: RewindFiles; readonly turnRefs: TurnRefStore; readonly branchAttemptWriter?: BranchAttemptStore; readonly supportsNativeBranch?: (workerId: string, agentId: string) => boolean; readonly onBranchBriefReady?: () => void | Promise<void>; readonly plannedWorktreeGuard?: Deps['plannedWorktreeGuard'] };
 
 /** 对话怎么接上（ADR 0028）：native = 原生从这条消息分叉；summary = 新开会话 + 摘要交接；none = 第一条消息，不用交接。 */
@@ -232,6 +232,7 @@ export function createRewindService(deps: RewindDeps) {
     async recordTurnRef(sessionId: string, turnRef: string, workerId?: string, deliveryId?: string): Promise<void> {
       if (!workerId || !deliveryId || !validNativeRef(turnRef) || !deps.deliveries) return;
       await deps.queue.run(asSessionId(sessionId), async () => {
+        try { if (await deps.modelResumes?.byId(sessionId)) return; } catch { return; }
         const session = await deps.sessions.byId(asSessionId(sessionId));
         if (!session || session.workerId !== workerId) return;
         const delivery = await deps.deliveries!.byId(deliveryId);

@@ -12,6 +12,7 @@ import { ActionDot, OfflineNotice } from './composer-parts.tsx';
 import { Icon } from './icons.tsx';
 import { composerKeyAction, currentPlatform, sendKeyHint } from './composer-keys.ts';
 import { useWorkbenchDraft } from './workbench-drafts.tsx';
+import { useModelSwitch } from './model-switch.ts';
 
 /** 输入框长到 200px 就停住、自己滚：再高就开始吃对话区了，窄屏尤其明显。 */
 const AREA_MAX = 200;
@@ -197,7 +198,8 @@ export function Composer({
           : files.map((path) => ({ key: path, label: path, hint: '', pick: () => pickFile(path) }));
 
   const offline = useOfflineNotice(session.workerId);
-  const canSend = (filled || items.length > 0) && !busy && !entry.pending && (allowOfflineSend || offline === null);
+  const modelSwitch = useModelSwitch(session.id, session.agentId, projectId);
+  const canSend = (filled || items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked && (allowOfflineSend || offline === null);
 
   function refreshTrigger(): void {
     const element = area.current;
@@ -286,7 +288,7 @@ export function Composer({
 
   /** 发出去的那一下：清空输入框与附件；没发出去就原样还回去。 */
   async function dispatch(action: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean>): Promise<boolean> {
-    if (busy || (!allowOfflineSend && offline !== null)) return false;
+    if (busy || modelSwitch.blocked || (!allowOfflineSend && offline !== null)) return false;
     const claim = store.claim(session.id);
     if (!claim) return false;
     if (area.current) area.current.value = '';
@@ -330,7 +332,7 @@ export function Composer({
       {error ? <p className="mb-1 text-meta text-rust">{error}</p> : null}
       {entry.recovery.length > 0 ? <p className="mb-1 text-meta text-rust">发送失败的草稿已保留。请先清空当前草稿，<button type="button" className="underline" onClick={() => store.recover(session.id)}>恢复旧草稿</button>（{entry.recovery.length}）</p> : null}
       <OfflineNotice text={allowOfflineSend ? null : offline} />
-      <OptionFeedbackNotice sessionId={session.id} options={session.optionSpec} savedModel={session.model} />
+      <OptionFeedbackNotice sessionId={session.id} options={session.optionSpec} savedModel={session.model} agentId={session.agentId} projectId={projectId} />
       {options.length > 0 ? (
         <ul
           role="listbox"

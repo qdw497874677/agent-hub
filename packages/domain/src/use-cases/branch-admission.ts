@@ -6,11 +6,12 @@ import type { Session } from '../session.ts';
 
 /** Only a durable, exact branch outcome can authorize use of the child session. */
 export async function admitBranchSession(
-  deps: Pick<Deps, 'branchAttempts' | 'sessions'>,
+  deps: Pick<Deps, 'branchAttempts' | 'sessions' | 'modelResumes'>,
   sessionId: string
 ): Promise<Result<Session | null, DomainError>> {
-  if (!deps.branchAttempts) return ok(null);
   try {
+    if (await deps.modelResumes?.byId(sessionId)) return err(conflict('模型重启尚未确认，请先恢复原模型'));
+    if (!deps.branchAttempts) return ok(null);
     const attempt = await deps.branchAttempts.bySession(sessionId);
     if (attempt?.state === 'pending') return err(conflict('会话分支结果尚未确认，暂时不能继续'));
     if (attempt?.state === 'both_failed') return err(conflict('会话分支启动失败，不能继续'));

@@ -22,7 +22,7 @@ import { handoffFirstEnded, handoffRecord } from './handoff-admission.ts';
 export type DeliveryDeps = Pick<
   Deps,
   'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workspaceGroups' | 'bots'
-> & Pick<Deps, 'branchAttempts' | 'agentHandoffs'> & { readonly deliveries: DeliveryQueue; readonly random?: () => number };
+> & Pick<Deps, 'branchAttempts' | 'agentHandoffs' | 'modelResumes'> & { readonly deliveries: DeliveryQueue; readonly random?: () => number };
 
 export interface PromptPayload {
   readonly text: string;

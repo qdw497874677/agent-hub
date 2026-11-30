@@ -7,7 +7,7 @@ import { fail } from './http-error.ts';
  * Install after authentication and access checks, before the matching routes. */
 export function installHandoffMutationGate(app: Hono<any>, deps: Deps, prefix: '/api' | '/openapi/v1', subjectOf: (c: Context) => Subject | null): void {
   app.use(`${prefix}/*`, async (c, next) => {
-    if (!deps.agentHandoffs || ['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) return next();
+    if ((!deps.agentHandoffs && !deps.modelResumes) || ['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) return next();
     const path = c.req.path;
     const root = `${prefix}/sessions`;
     const ids: string[] = [];
@@ -20,7 +20,7 @@ export function installHandoffMutationGate(app: Hono<any>, deps: Deps, prefix: '
       const action = route[1] ?? '';
       // Prompt and external messages have their own first-admission gate. Delivery
       // actions likewise protect the first delivery without blocking later entries.
-      if (!['prompt', 'messages', 'deliveries'].includes(action) && action !== 'agent-handoff') ids.push(decode(route[0]!));
+      if (!['prompt', 'messages', 'deliveries'].includes(action) && action !== 'agent-handoff' && action !== 'model-switch') ids.push(decode(route[0]!));
       if (['links', 'unlink'].includes(action)) inspectBody = true;
     }
     if (prefix === '/api' && /^\/api\/projects\/[^/]+\/session-links(?:\/[^/]+\/[^/]+)?$/.test(path)) {
@@ -36,6 +36,14 @@ export function installHandoffMutationGate(app: Hono<any>, deps: Deps, prefix: '
       if (Array.isArray(body?.linkWith)) for (const id of body.linkWith) if (typeof id === 'string') ids.push(id);
     }
     for (const id of new Set(ids)) {
+      try {
+        if (await deps.modelResumes?.byId(id)) {
+          const session = await deps.sessions.byId(id as Parameters<typeof deps.sessions.byId>[0]);
+          const allowed = await authorizeSession(deps.access, subjectOf(c), session ? await projectOfSessionOrigin(deps, session) : null, session, 'session.read');
+          if (!allowed.ok) return fail(c, allowed.error);
+          return fail(c, conflict('模型重启尚未确认，请先恢复原模型'));
+        }
+      } catch { return fail(c, conflict('无法确认模型重启状态')); }
       const record = await handoffRecord(deps, id);
       if (!record.ok) return fail(c, record.error);
       if (record.value) {
@@ -47,6 +55,19 @@ export function installHandoffMutationGate(app: Hono<any>, deps: Deps, prefix: '
         }
         if (!(await handoffFirstEnded(deps, record.value))) return fail(c, conflict('交接首轮尚未完成，不能修改会话'));
       }
+    }
+    // These routes have their own handoff-specific gates, but none may mutate a
+    // quarantined model resume. The dedicated recovery endpoint is the exception.
+    if (route.length >= 2 && route[1] !== 'model-switch' && !ids.includes(decode(route[0]!))) {
+      const id = decode(route[0]!);
+      try {
+        if (await deps.modelResumes?.byId(id)) {
+          const session = await deps.sessions.byId(id as Parameters<typeof deps.sessions.byId>[0]);
+          const allowed = await authorizeSession(deps.access, subjectOf(c), session ? await projectOfSessionOrigin(deps, session) : null, session, 'session.read');
+          if (!allowed.ok) return fail(c, allowed.error);
+          return fail(c, conflict('模型重启尚未确认，请先恢复原模型'));
+        }
+      } catch { return fail(c, conflict('无法确认模型重启状态')); }
     }
     return next();
   });

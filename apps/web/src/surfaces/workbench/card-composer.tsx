@@ -7,6 +7,7 @@ import { coarsePointer } from '../../shell/device.ts';
 import { useWorkbenchDraft } from '../../atoms/workbench-drafts.tsx';
 import { toInput } from '../../atoms/attachments.ts';
 import { useAccount } from '../../shell/account-context.ts';
+import { useModelSwitch } from '../../atoms/model-switch.ts';
 
 /**
  * 画布卡片里的输入行：不等你进专注对话，就地能说一句。
@@ -16,6 +17,7 @@ import { useAccount } from '../../shell/account-context.ts';
  */
 export function CardComposer({
   session,
+  projectId,
   onDraftChange,
 
   onSend,
@@ -26,6 +28,7 @@ export function CardComposer({
   awaiting
 }: {
   readonly session: SessionDto;
+  readonly projectId: string;
   readonly draft: string;
   readonly onDraftChange: (text: string) => void;
   readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean>;
@@ -71,10 +74,11 @@ export function CardComposer({
 
   const running = awaiting;
   const offline = useOfflineNotice(session.workerId);
-  const canSend = (filled || entry.items.length > 0) && !busy && !entry.pending && offline === null;
+  const modelSwitch = useModelSwitch(session.id, session.agentId, projectId);
+  const canSend = (filled || entry.items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked && offline === null;
 
   async function send(derive = false): Promise<void> {
-    if (busy || offline !== null) return;
+    if (busy || modelSwitch.blocked || offline !== null) return;
     const originHash = window.location.hash;
     const originRouteVersion = routeVersion.current;
     const claim = store.claim(session.id);

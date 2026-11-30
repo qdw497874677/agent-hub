@@ -18,7 +18,7 @@ import { agentToDto, agentFromDto } from '@agent-hub/contract/codec';
 import { agentSchema, workerInfoSchema } from '@agent-hub/contract';
 import type { ProjectGitBundleImportInput, ProjectGitBundleImporter } from './project-git-bundle-import.ts';
 import type { RuntimeJob } from '@agent-hub/domain';
-import { RpcFailure, WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1, managedRuntimeAssetInstall, managedRuntimeAssetStatus } from '@agent-hub/contract';
+import { RpcFailure, WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1, WORKER_CAPABILITY_MODEL_RESUME_V1, managedRuntimeAssetInstall, managedRuntimeAssetStatus } from '@agent-hub/contract';
 
 interface Call {
   readonly method: string;
@@ -968,6 +968,68 @@ test('keyed ready proof is accepted only for current attempt and socket, and nev
     await sync(replacement);
     assert.equal(reports.length, 4);
   } finally { await h.stop(first, other, ...(replacement ? [replacement] : [])); }
+});
+
+test('strict model resume needs negotiated bounded proof and explicit commit before it releases the generation', async () => {
+  const reports: Array<Parameters<NonNullable<GatewayHooks['onSessionStartChanged']>>[2]> = [];
+  let updates = 0;
+  let markers = 0;
+  const h = await harness({
+    gateway: { echoMs: 0 },
+    onSessionStartChanged: (_w, _s, metadata) => reports.push(metadata),
+    onAgentSession: () => { updates++; }, onOptions: () => { updates++; },
+    onTerminalData: () => { markers++; }
+  });
+  const ordinary = [WORKER_CAPABILITY_SESSION_START_READY, WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_SESSION_START_NATIVE_REF];
+  const old = await h.connect('old', { capabilities: ordinary });
+  const current = await h.connect('current', { capabilities: [...ordinary, WORKER_CAPABILITY_MODEL_RESUME_V1] });
+  const { gateway: g } = h.gateway;
+  const sessionId = asSessionId('strict-model-resume');
+  const model = 'native/new';
+  const start = {
+    kind: 'start_session' as const, sessionId, workerId: 'current', taskId: null, agentId: 'opencode', workspaceRoot: '/tmp',
+    origin: { kind: 'derive' as const }, resume: { agentSessionRef: 'native-ref', cursor: 0 }, options: { model },
+    startAttemptId: 'change', requireModelResume: true as const
+  };
+  const send = (frame: object) => current.ws.send(JSON.stringify(frame));
+  const sync = async () => {
+    const target = markers + 1;
+    send({ type: 'terminal_data', terminalId: 'sync', data: 'aGk=' });
+    await until(() => markers >= target);
+  };
+  const ready = { type: 'session_start_result', sessionId, startAttemptId: 'change', state: 'ready', agentSessionRef: 'native-ref', modelResume: model };
+  const option = { kind: 'set_option' as const, sessionId, optionId: 'model', value: 'other', requestId: 'option-2' };
+  try {
+    assert.equal(g.sessionModelResumeConnection!('old'), null);
+    assert.equal((await g.dispatch({ ...start, workerId: 'old', expectedStartConnectionId: g.sessionStartConnection!('old')! })).ok, false);
+    const connectionId = g.sessionModelResumeConnection!('current')!;
+    assert.ok(connectionId);
+    assert.equal((await g.dispatch({ ...start, expectedStartConnectionId: connectionId })).ok, true);
+    await until(() => current.frames.some((frame) => frame.kind === 'start_session' && frame.requireModelResume));
+    assert.equal(g.acceptModelResume!(sessionId, 'current', 'change', connectionId), false);
+    send({ ...ready, startAttemptId: 'old-attempt' });
+    send({ type: 'agent_session', sessionId, agentSessionRef: 'another-native' });
+    send({ type: 'options', sessionId, options: [] });
+    await sync();
+    assert.equal(updates, 0);
+    assert.equal(reports.length, 0);
+    send(ready); // Scope proof is independent of the optional full snapshot.
+    await until(() => reports.length === 1);
+    assert.deepEqual(reports[0]?.ready, { agentSessionRef: 'native-ref', modelResume: model });
+    assert.deepEqual(g.sessionStartReadiness!(sessionId, 'current'), { state: 'starting' });
+    assert.equal((await g.dispatch(option)).ok, false);
+    assert.equal(g.acceptModelResume!(sessionId, 'current', 'change', 'wrong-connection'), false);
+    assert.equal(g.acceptModelResume!(sessionId, 'current', 'change', connectionId), true);
+    assert.deepEqual(g.sessionStartReadiness!(sessionId, 'current'), { state: 'ready', startAttemptId: 'change' });
+    assert.equal((await g.dispatch(option)).ok, true);
+    assert.equal((await g.dispatch({ ...start, startAttemptId: 'next', expectedStartConnectionId: connectionId })).ok, true);
+    send({ ...ready, startAttemptId: 'next', modelResume: 'stale/previous' });
+    await until(() => reports.length === 2);
+    assert.equal(reports[1]?.ready, undefined);
+    assert.deepEqual(g.sessionStartReadiness!(sessionId, 'current'), { state: 'failed', reason: 'configuration' });
+    assert.equal(g.acceptModelResume!(sessionId, 'current', 'next', connectionId), false);
+    assert.equal((await g.dispatch({ ...start, requireModelResume: undefined, startAttemptId: 'ordinary' })).ok, false);
+  } finally { await h.stop(old, current); }
 });
 
 test('real negotiated worker reports exact runtime proof for fresh, reused and replaced starts', async () => {

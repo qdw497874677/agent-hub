@@ -26,3 +26,5 @@ export { createTaskArchiveBlockers } from './task-archive-blockers.ts';
 export { createSqlitePlannedWorktrees } from './planned-worktrees.ts';
 export { createSqliteExactTurn, EXACT_TURN_ROW_LIMIT, EXACT_TURN_PAYLOAD_LIMIT } from './exact-turn.ts';
 export type { ExactTurnReader, ExactTurnStatus } from './exact-turn.ts';
+export { createSqliteModelResumes } from './model-resumes.ts';
+export type { ModelResumeClaim, ModelResumeRecord } from './model-resumes.ts';

@@ -26,6 +26,8 @@ export interface StartSpec {
   readonly options: Readonly<Record<string, string | boolean>>;
   /** Require a prompt-readiness barrier for managed startup; does not prove inference will succeed. */
   readonly requirePromptReady?: boolean;
+  /** Resume the existing native session and require an actual model-change response, not a local guess. */
+  readonly requireModelResume?: true;
   /** hub 能力层（MCP）。运行时按自己的方式注入：ACP 走 session/new.mcpServers，Pi 走环境变量。 */
   readonly tools?: ToolAccess;
   /** hub 下发到这台 Worker 的技能与指令（专属目录里的绝对路径）。运行时按自己的启动参数指过去，不碰全局目录。 */

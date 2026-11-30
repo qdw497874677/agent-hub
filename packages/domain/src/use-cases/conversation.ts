@@ -159,7 +159,7 @@ async function peerBriefingFor(
 type PromptSessionDeps = Pick<
   Deps,
   'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workspaceGroups' | 'bots'
-> & Partial<Pick<Deps, 'workLog' | 'memoryGuidance' | 'sessionInstructions' | 'deliveries' | 'links' | 'peerBriefing' | 'branchAttempts' | 'agentHandoffs' | 'plannedWorktreeGuard'>>;
+> & Partial<Pick<Deps, 'workLog' | 'memoryGuidance' | 'sessionInstructions' | 'deliveries' | 'links' | 'peerBriefing' | 'branchAttempts' | 'agentHandoffs' | 'plannedWorktreeGuard' | 'modelResumes'>>;
 
 export async function promptSessionUseCase(
   deps: PromptSessionDeps,
@@ -444,13 +444,14 @@ async function withBytes(
  * 直接调用或未启用队列（没有 `deliveries`）仍走原来的无闸门路径。
  */
 export function ingestWorkerEvent(
-  deps: Pick<Deps, 'artifacts' | 'deliveries' | 'fs' | 'gateway' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'workspaces' | 'workspaceGroups' | 'bots' | 'agentHandoffs'>,
+  deps: Pick<Deps, 'artifacts' | 'deliveries' | 'fs' | 'gateway' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'workspaces' | 'workspaceGroups' | 'bots' | 'agentHandoffs' | 'modelResumes'>,
   sessionId: SessionId,
   event: SessionEvent
 ): Promise<Result<Session, DomainError>> {
   return deps.queue.run(sessionId, async () => {
     const session = await deps.sessions.byId(sessionId);
     if (!session) return err(notFound('会话不存在'));
+    if (await deps.modelResumes?.byId(sessionId)) return ok(session);
     if (!(await handoffWorkerEventsAllowed(deps, sessionId))) return ok(session);
 
     const deliveries = deps.deliveries;
@@ -517,11 +518,15 @@ export function ingestWorkerEvent(
  * 走同一条串行队列，这样「改动请求」和「agent 的回报」不会互相覆盖。
  */
 export function ingestWorkerOptions(
-  deps: Pick<Deps, 'now' | 'queue' | 'sessions' | 'agentHandoffs' | 'deliveries'>,
+  deps: Pick<Deps, 'now' | 'queue' | 'sessions' | 'agentHandoffs' | 'deliveries' | 'modelResumes'>,
   sessionId: SessionId,
   options: readonly RuntimeOption[]
 ): Promise<Result<Session, DomainError>> {
   return deps.queue.run(sessionId, async () => {
+    if (await deps.modelResumes?.byId(sessionId)) {
+      const session = await deps.sessions.byId(sessionId);
+      return session ? ok(session) : err(notFound('会话不存在'));
+    }
     if (!(await handoffWorkerEventsAllowed(deps, sessionId))) {
       const session = await deps.sessions.byId(sessionId);
       return session ? ok(session) : err(notFound('会话不存在'));
@@ -532,13 +537,14 @@ export function ingestWorkerOptions(
 
 /** agent 自己的会话号：resume 时要原样还给它。 */
 export function ingestAgentSessionRef(
-  deps: Pick<Deps, 'sessions' | 'queue' | 'now' | 'branchAttempts' | 'agentHandoffs' | 'deliveries'>,
+  deps: Pick<Deps, 'sessions' | 'queue' | 'now' | 'branchAttempts' | 'agentHandoffs' | 'deliveries' | 'modelResumes'>,
   sessionId: SessionId,
   agentSessionRef: string
 ): Promise<Result<Session, DomainError>> {
   return deps.queue.run(sessionId, async () => {
     const session = await deps.sessions.byId(sessionId);
     if (!session) return err(notFound('会话不存在'));
+    if (await deps.modelResumes?.byId(sessionId)) return ok(session);
     if (!(await handoffWorkerEventsAllowed(deps, sessionId))) return ok(session);
     // 新分叉的原生引用只由带凭据的结果确定；普通帧不能取代它或替未决分叉确认。
     if (await deps.branchAttempts?.bySession(sessionId)) return ok(session);

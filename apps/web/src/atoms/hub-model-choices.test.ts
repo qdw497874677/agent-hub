@@ -63,6 +63,14 @@ test('合并：去重（原生清单里已有的 hub id 不重复追加，hub �
   );
 });
 
+test('合并：目录不填当前值，也不覆盖运行时禁用的同 ID 模型', () => {
+  const disabled = { kind: 'value' as const, value: { value: 'hub-team-1/glm-5', label: '不可用', metadata: { selectable: false } } };
+  const merged = mergeHubModelChoices([option([disabled], '')], hub, ['openai-chat']);
+  assert.equal(merged[0]?.current, '');
+  assert.equal(merged[0]?.choices.filter((choice) => choice.kind === 'value' && choice.value.value === 'hub-team-1/glm-5').length, 1);
+  assert.deepEqual(merged[0]?.choices[0], disabled);
+});
+
 test('合并：拿不到协议信息（null / undefined）时不过滤，宁可多列', () => {
   const spec = [option([value('my-codex/glm-5')])];
   for (const protocols of [null, undefined]) {

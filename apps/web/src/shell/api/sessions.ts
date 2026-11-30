@@ -15,6 +15,13 @@ export const sessionStartupApi = {
   get: (sessionId: string) => call<SessionStartupDto>(`${sq(sessionId)}/startup`, { cache: 'no-store' })
 };
 
+export type ModelSwitchStatus = { readonly state: 'available' | 'unavailable' | 'restarting' | 'unknown'; readonly target?: string };
+export const modelSwitchApi = {
+  get: (sessionId: string) => call<ModelSwitchStatus>(`${sq(sessionId)}/model-switch`, { cache: 'no-store' }),
+  set: (sessionId: string, body: { model: string } | { restore: true }) =>
+    post<ModelSwitchStatus | { readonly state: 'applied' }>(`${sq(sessionId)}/model-switch`, body)
+};
+
 /** 会话详情里的「谁做了什么」。 */
 export interface SessionActivityDto {
   readonly action: 'session.start' | 'session.fork' | 'session.interrupt' | 'session.continue';

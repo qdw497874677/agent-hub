@@ -51,7 +51,7 @@ function validOptionValue(v: unknown): boolean {
     && optionalText(m.defaultThinking) && (m.aliases === undefined || stringList(m.aliases))
     && (m.tags === undefined || stringList(m.tags)) && (m.selectable === undefined || typeof m.selectable === 'boolean');
 }
-function serializeOptions(value: unknown): string | null {
+export function serializeOptions(value: unknown): string | null {
   try {
     if (!Array.isArray(value) || value.length > 128) return null;
     const ids = new Set<string>();

@@ -473,7 +473,7 @@ class AcpSession implements RuntimeSession {
     return { cwd, mcpServers: mcpServersFor(this.tools, this.mcpCaps, this.toolShim, this.mcp), ...(meta ? { _meta: meta } : {}) };
   }
 
-  async open(cwd: string, agentSessionRef: string | null, branch: BranchSpec | null = null): Promise<void> {
+  async open(cwd: string, agentSessionRef: string | null, branch: BranchSpec | null = null, requireModelResume = false): Promise<void> {
     await this.handshake();
     // resync 的 session/load 要原样带上同一个 cwd，这里记一次，调用方不用再传。
     this.cwd = cwd;
@@ -505,6 +505,9 @@ class AcpSession implements RuntimeSession {
     this.beginReplay(null, agentSessionRef);
     try {
       const session = await this.request('session/load', { sessionId: agentSessionRef, ...this.sessionParams(cwd) });
+      if (requireModelResume && session['sessionId'] !== undefined && session['sessionId'] !== agentSessionRef) {
+        throw new Error('session/load returned a different native session');
+      }
       this.setReported(session);
     } finally {
       this.finishReplay();
@@ -612,8 +615,11 @@ class AcpSession implements RuntimeSession {
     return this.current;
   }
 
-  async changeOption(id: string, value: string | boolean): Promise<Result<readonly RuntimeOption[], DomainError>> {
+  async changeOption(id: string, value: string | boolean, requireExactModel = false): Promise<Result<readonly RuntimeOption[], DomainError>> {
     const agentValue = this.config.optionValue ? this.config.optionValue(id, value) : value;
+    if (requireExactModel && (this.legacy || agentValue !== value)) {
+      return { ok: false, error: unavailable('ACP cannot attest the exact resumed model') };
+    }
     if (typeof value === 'string' && typeof agentValue === 'string' && agentValue !== value) this.aliases.set(agentValue, value);
     if (this.legacy) return this.changeLegacy(id, agentValue);
     value = agentValue;
@@ -624,6 +630,16 @@ class AcpSession implements RuntimeSession {
         type: typeof value === 'boolean' ? 'boolean' : 'id',
         value
       });
+      if (requireExactModel) {
+        // Compare the actual response, before the codec or retained snapshot can supply a value.
+        const models = Array.isArray(result['configOptions']) ? (result['configOptions'] as unknown[]).filter((option): option is Json =>
+          !!option && typeof option === 'object' && ((option as Json)['category'] === 'model' || ((option as Json)['id'] ?? (option as Json)['configId']) === 'model')) : [];
+        const model = models[0];
+        if (models.length !== 1 || !model || (model['id'] ?? model['configId']) !== 'model' || model['category'] !== 'model'
+          || model['type'] !== 'select' || model['currentValue'] !== value) {
+          return { ok: false, error: unavailable('ACP did not confirm the requested model') };
+        }
+      }
       // 响应是全量状态：换模型会连带改变别的项的可选值，所以整份换掉。
       this.setOptions(result['configOptions']);
       if (this.current.length === 0) return { ok: false, error: unavailable(`${this.config.label} 没有回报配置项`) };
@@ -807,6 +823,12 @@ export function createAcpRuntime(config: AcpAgentConfig, options: AcpRuntimeOpti
     } : {}),
 
     async start(spec: StartSpec): Promise<Result<RuntimeSession, DomainError>> {
+      const ref = spec.resume?.agentSessionRef ?? null;
+      const requestedModel = spec.options['model'];
+      if (spec.requireModelResume && (config.id !== 'opencode' || spec.branch || !ref || !validAgentRef(ref)
+        || typeof requestedModel !== 'string' || !requestedModel.trim() || requestedModel.length > 2048)) {
+        return { ok: false, error: unavailable('Exact OpenCode native session and model are required') };
+      }
       let child: ChildProcessWithoutNullStreams;
       let launch: AcpLaunch = {};
       try {
@@ -837,9 +859,8 @@ export function createAcpRuntime(config: AcpAgentConfig, options: AcpRuntimeOpti
         await session.dispose();
         return { ok: false, error: unavailable(`${config.label} 不能从某条消息原生分叉`) };
       }
-      const ref = spec.resume?.agentSessionRef ?? null;
       try {
-        await session.open(spec.workspaceRoot, ref, spec.resume ? null : (spec.branch ?? null));
+        await session.open(spec.workspaceRoot, ref, spec.resume ? null : (spec.branch ?? null), spec.requireModelResume);
       } catch (error) {
         await session.dispose();
         return { ok: false, error: unavailable(`${config.label} 握手失败：${(error as Error).message}`) };
@@ -851,11 +872,12 @@ export function createAcpRuntime(config: AcpAgentConfig, options: AcpRuntimeOpti
       const entries = Object.entries(spec.options).sort(([left], [right]) => Number(right === 'model') - Number(left === 'model'));
       for (const [id, raw] of entries) {
         const known = session.options().some((option) => option.id === id);
-        const changed = await session.changeOption(id, raw);
+        const exactModel = spec.requireModelResume === true && id === 'model';
+        const changed = await session.changeOption(id, raw, exactModel);
         if (changed.ok) continue;
         // agent 没上报过这个键：多半是 bot / 配置里留下的多余默认值，跳过并记一笔，
         // 别为一个不生效的默认值把整条会话杀掉。值不合法（键认得）仍然失败。
-        if (!known) {
+        if (!known && !exactModel) {
           console.warn(`[${config.label}] 跳过未知配置项 ${id}：agent 没有上报它`);
           continue;
         }
@@ -863,6 +885,11 @@ export function createAcpRuntime(config: AcpAgentConfig, options: AcpRuntimeOpti
         return changed;
       }
 
+      if (spec.requireModelResume && (!session.options().some((option) => option.id === 'model' && option.current === requestedModel)
+        || session.nativeSessionRef() !== ref)) {
+        await session.dispose();
+        return { ok: false, error: unavailable('ACP resumed state does not match the requested model and session') };
+      }
       options.onAgentSessionRef?.(spec.sessionId, session.agentRef || ref || 'pending');
       return { ok: true, value: session };
     }

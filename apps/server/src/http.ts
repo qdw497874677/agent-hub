@@ -1,6 +1,7 @@
 import { installConnectorRoutes, type ConnectorRouteDeps } from './connector-routes.ts';
 import { installAgentHandoffRoutes } from './agent-handoff-routes.ts';
 import type { AgentHandoffService } from './agent-handoff.ts';
+import type { createModelResume } from './model-resume.ts';
 import { installHandoffMutationGate } from './handoff-mutation-gate.ts';
 import { installObserveRoutes, type ObserveRouteOptions } from './observe-routes.ts';
 import { installGroupRoutes, type GroupRouteDeps } from './group-routes.ts';
@@ -232,6 +233,7 @@ export interface AppOptions {
   readonly workdirTerminalAdmin?: WorkdirTerminalAdminOptions;
   readonly worktreePlans?: ReturnType<typeof createWorktreePlans>;
   readonly agentHandoff?: AgentHandoffService;
+  readonly modelResume?: ReturnType<typeof createModelResume>;
   readonly taskArchiveBlockers?: TaskArchiveBlockers;
   readonly projectGitProbe?: ProjectGitProbeRouteOptions;
   readonly hubCredentials?: { readonly broker: Parameters<typeof installHubCredentialRoutes>[1]; readonly authorize: Parameters<typeof installHubCredentialRoutes>[3] };
@@ -1259,11 +1261,29 @@ export function createApp(options: AppOptions): Hono {
    * 选项清单来自 agent，所以这里不校验 id 是否眼熟——只校验形状，
    * 真正认不认由 agent 说了算，它不认就会报错，然后我们什么都不写。
    */
+  app.get('/api/sessions/:sessionId/model-switch', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    if (!options.modelResume) return c.json({ state: 'unavailable' as const });
+    const result = await options.modelResume.get(subjectOf(c), c.req.param('sessionId'));
+    return result.ok ? c.json(result.value) : fail(c, result.error);
+  });
+  app.post('/api/sessions/:sessionId/model-switch', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    if (!options.modelResume) return fail(c, invalid('模型重启不可用'));
+    const input = await body(c, z.union([z.object({ model: z.string().min(1).max(2048) }).strict(), z.object({ restore: z.literal(true) }).strict()]));
+    if (!input.ok) return input.response;
+    const result = await options.modelResume.start(subjectOf(c), c.req.param('sessionId'), input.value);
+    return result.ok ? c.json(result.value) : fail(c, result.error);
+  });
   app.post('/api/sessions/:sessionId/options', async (c) => {
     const input = await body(c, changeOptionRequest.extend({ confirm: z.boolean().optional() }));
     if (!input.ok) return input.response;
     const sessionId = c.req.param('sessionId');
     const current = await deps.sessions.byId(asSessionId(sessionId));
+    if (current?.agentId === 'opencode' && input.value.optionId === 'model' && typeof input.value.value === 'string' &&
+        (parseHubModel(current.model)?.slug ?? null) !== (parseHubModel(input.value.value)?.slug ?? null)) {
+      return fail(c, invalid('请通过模型重启入口切换提供商'));
+    }
     if (input.value.confirm === true && input.value.optionId === 'model') {
       c.header('Cache-Control', 'no-store');
       if (typeof input.value.value !== 'string') return fail(c, invalid('模型必须是字符串'));
@@ -1302,7 +1322,7 @@ export function createApp(options: AppOptions): Hono {
           }
           const pending = options.optionConfirmations?.register(sessionId, 'model', model, session.model);
           let saved = false;
-          const result = await changeSessionOption(deps, {
+          const result = await changeSessionOption({ ...deps, queue: undefined }, {
             sessionId, id: 'model', value: model, exactModel: true,
             ...(pending ? { requestId: pending.requestId } : {}),
             onSaved: () => { saved = true; }

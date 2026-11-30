@@ -28,6 +28,7 @@ export const PROTOCOL_MISMATCH_CLOSE = 4426;
 export const WORKER_CAPABILITY_SESSION_START_READY = 'session_start_ready';
 /** Ready reports can carry a native ref from the exact runtime object (not every runtime supplies one). */
 export const WORKER_CAPABILITY_SESSION_START_NATIVE_REF = 'session_start_native_ref';
+export const WORKER_CAPABILITY_MODEL_RESUME_V1 = 'model_resume_v1';
 export const WORKER_CAPABILITY_OPTION_RECEIPT = 'option_receipt';
 export const WORKER_CAPABILITY_WORKDIR_TERMINAL_V1 = 'workdir_terminal_v1';
 export const WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1 = 'workdir_terminal_managed_v1';
@@ -148,7 +149,7 @@ export const sessionStartReadyOptionsSchema = z.array(z.object({
 
 const startResultBase = { type: z.literal('session_start_result'), sessionId: id, startAttemptId: startAttemptIdSchema, reason: z.enum(['runtime', 'configuration']).optional() };
 export const workerSessionStartResultSchema = z.discriminatedUnion('state', [
-  z.object({ ...startResultBase, state: z.literal('ready'), agentSessionRef: branchAgentSessionRefSchema.optional(), options: sessionStartReadyOptionsSchema.optional() }),
+  z.object({ ...startResultBase, state: z.literal('ready'), agentSessionRef: branchAgentSessionRefSchema.optional(), options: sessionStartReadyOptionsSchema.optional(), modelResume: z.string().min(1).max(2048).optional() }),
   z.object({ ...startResultBase, state: z.literal('failed') }),
   z.object({ ...startResultBase, state: z.literal('ended') })
 ]);
@@ -462,6 +463,7 @@ export const startSessionCommandSchema = z.object({
     .optional(),
   branchAttemptId: branchAttemptIdSchema.optional(),
   startAttemptId: startAttemptIdSchema.optional(),
+  requireModelResume: z.literal(true).optional(),
   /** 能力层（可选）：旧 worker 收不到就当没有工具。token 不许进日志。 */
   tools: toolAccessSchema.optional(),
   /** MCP 资产（旧 worker 忽略）。stdio 的 env 含密钥明文：只进 agent 进程，不落盘、不进日志。 */

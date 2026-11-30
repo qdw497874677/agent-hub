@@ -12,6 +12,15 @@ const MARKS = {
 
 /** The containing control names the actual Agent; the mark is decorative. */
 export function SessionAgentMark({ agentId, size = 16 }: { agentId: string; size?: number }) {
+  // Official transparent OpenCode marks: https://opencode.ai/brand
+  // Keep the original 4:5 proportions, minimum size and ink for each Hub theme.
+  if (agentId === 'opencode') return (
+    <svg aria-hidden="true" data-agent-mark={agentId} width={16} height={20} viewBox="0 0 240 300"
+      className="fill-[#EEEEEE] [[data-theme=light]_&]:fill-[#1F1F1F]">
+      <path d="M180 240H60V120H180V240Z" fillOpacity={0.28} className="[[data-theme=light]_&]:[fill-opacity:0.2]" />
+      <path d="M180 60H60V240H180V60ZM240 300H0V0H240V300Z" />
+    </svg>
+  );
   const mark = agentId === 'pi' || agentId === 'codex' ? MARKS[agentId] : undefined;
   return mark ? <svg aria-hidden="true" data-agent-mark={agentId} width={size} height={size} viewBox={mark[0]} fill="currentColor">
     <path fillRule="evenodd" d={mark[1]} />

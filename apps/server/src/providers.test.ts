@@ -34,7 +34,7 @@ async function fakeUpstream() {
   return { url: `http://127.0.0.1:${address.port}/v1`, seen, close: () => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }) };
 }
 
-async function setup(routing: 'direct' | 'hub', upstream: string) {
+async function setup(routing: 'direct' | 'hub', upstream: string, pushes: string[] = []) {
   const providers = createSqliteProviders(new DatabaseSync(':memory:'), randomBytes(32));
   const deps = { providers, audit: null, now: () => Date.now() };
   const created = await createProvider(deps, systemSubject('test'), { scope: 'hub', slug: 'gw', name: 'GW', protocol: 'openai-chat', baseUrl: upstream, models: [{ id: 'm-1' }], routing, enabled: true, apiKey: SECRET });
@@ -48,6 +48,7 @@ async function setup(routing: 'direct' | 'hub', upstream: string) {
     userTeam: async () => null,
     hostOf: (sessionId) => host.get(sessionId) ?? null,
     testFromWorker: async () => ok({ ok: true, status: 200, message: 'ok', models: [] }),
+    updateProvider: (sessionId) => { pushes.push(sessionId); return true; },
     log: () => undefined
   });
   const app = new Hono();
@@ -88,6 +89,57 @@ test('没有的提供商 / 停用：启动失败，不静默换模型', async ()
   assert.equal((await wiring.grantFor(start('hub-nope/m-1'))).ok, false);
   await providers.save({ ...provider, enabled: false });
   assert.equal((await wiring.grantFor(start('hub-gw/m-1'))).ok, false);
+});
+
+test('模型来源替换只保留所选授权；校验失败保留原授权', async () => {
+  const upstream = await fakeUpstream();
+  try {
+    const pushes: string[] = [];
+    const { wiring, app, providers, provider } = await setup('hub', upstream.url, pushes);
+    const grant = async () => {
+      const result = await wiring.grantFor(start('hub-gw/m-1'));
+      assert.ok(result.ok && result.value.kind === 'start_session' && result.value.provider);
+      return result.value.provider;
+    };
+    const call = async (g: Awaited<ReturnType<typeof grant>>) => {
+      const response = await app.request(`${g.baseUrl}/models`, { headers: { authorization: `Bearer ${g.apiKey}` } });
+      await response.text();
+      return response.status;
+    };
+    const first = await grant();
+    assert.equal(await call(first), 200);
+    assert.equal((await wiring.grantFor(start('hub-missing/m'))).ok, false);
+    const noKey = await createProvider(wiring.deps, systemSubject('test'), { scope: 'hub', slug: 'nokey', name: 'No key', protocol: 'openai-chat', baseUrl: upstream.url, models: [{ id: 'm' }], routing: 'direct', enabled: true });
+    assert.ok(noKey.ok);
+    assert.equal((await wiring.grantFor(start('hub-nokey/m'))).ok, false);
+    assert.equal(await call(first), 200);
+    const second = await grant();
+    assert.equal(await call(first), 404);
+    assert.equal(await call(second), 200);
+    assert.ok((await wiring.grantFor(start('native/model'))).ok);
+    assert.equal(await call(second), 404);
+
+    const third = await grant();
+    await providers.save({ ...provider, routing: 'direct' });
+    assert.equal((await grant()).via, 'direct');
+    assert.equal(await call(third), 404);
+    assert.ok((await wiring.updateManaged(systemSubject('test'), provider.id, { ...provider, routing: 'direct' })).ok);
+    assert.deepEqual(pushes, ['s1']);
+    assert.equal((await wiring.grantFor(start('hub-missing/m'))).ok, false);
+    assert.ok((await wiring.updateManaged(systemSubject('test'), provider.id, { ...provider, routing: 'direct' })).ok);
+    assert.deepEqual(pushes, ['s1', 's1']);
+    await providers.save({ ...provider, routing: 'hub' });
+    const fourth = await grant();
+    assert.ok((await wiring.updateManaged(systemSubject('test'), provider.id, { ...provider, routing: 'hub' })).ok);
+    assert.deepEqual(pushes, ['s1', 's1']);
+    assert.ok((await wiring.grantFor(start('native/model'))).ok);
+    assert.equal(await call(fourth), 404);
+    assert.ok((await wiring.updateManaged(systemSubject('test'), provider.id, { ...provider, routing: 'direct' })).ok);
+    assert.deepEqual(pushes, ['s1', 's1']);
+    assert.equal(wiring.activeHandles(), 0);
+  } finally {
+    await upstream.close();
+  }
 });
 
 test('via hub：真 key 不下发；中转剥掉来路凭据、注入真 key、SSE 透传、记用量', async () => {

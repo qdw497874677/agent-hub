@@ -1,6 +1,6 @@
 // 最小的 ACP agent（ndjson over stdio），只给 acp-runtime 的测试用。
 import { createInterface } from 'node:readline';
-import { appendFileSync, existsSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -39,6 +39,16 @@ const STARTUP_GATE = startupGateFlag >= 0 ? process.argv[startupGateFlag + 1] : 
 const sessionRefFlag = process.argv.indexOf('--session-ref');
 const SESSION_REF = sessionRefFlag >= 0 ? process.argv[sessionRefFlag + 1] : 's1';
 
+// Model-resume integration test only. The injected provider exists only in
+// processes that actually received its grant. Never record the token itself.
+const resumeGateFlag = process.argv.indexOf('--model-resume-gate');
+const RESUME_GATE = resumeGateFlag >= 0 ? process.argv[resumeGateFlag + 1] : null;
+const resumeConfig = RESUME_GATE ? JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}') : {};
+const injected = Object.entries({ ...resumeConfig.provider, ...resumeConfig.providers })
+  .flatMap(([id, provider]) => id.startsWith('hub-') ? Object.keys(provider.models ?? {}).map((model) => `${id}/${model}`) : []);
+const resumeOptions = ['fake/m1', 'fake/m2', ...injected];
+let resumeLoad = 0;
+
 let model = 'a';
 let mode = 'default';
 // --legacy：像 Hermes 0.22.5 那样只报老式 models/modes，不报 configOptions
@@ -48,7 +58,7 @@ const reported = () =>
     ? { models: { availableModels: [{ modelId: 'custom:a', name: 'A' }], currentModelId: model }, modes: { availableModes: [{ id: 'default', name: 'Default' }, { id: 'accept_edits', name: 'Accept' }], currentModeId: mode } }
     : { configOptions: options() };
 const options = () => [
-  { id: 'model', name: 'Model', type: 'select', category: 'model', currentValue: model, options: [{ value: 'a', name: 'A' }, { value: 'b', name: 'B' }] }
+  { id: 'model', name: 'Model', type: 'select', category: 'model', currentValue: model, options: RESUME_GATE ? resumeOptions.map((value) => ({ value, name: value })) : [{ value: 'a', name: 'A' }, { value: 'b', name: 'B' }] }
 ];
 const seen = [];
 let pendingPrompt;
@@ -114,9 +124,19 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       if (typeof msg.params?.cwd === 'string') cwd = msg.params.cwd;
       if (Array.isArray(msg.params?.mcpServers)) mcpServers = msg.params.mcpServers;
       if (LEGACY) model = 'custom:a';
+      if (RESUME_GATE) {
+        model = resumeOptions[0];
+        appendFileSync(`${RESUME_GATE}.new`, `${SESSION_REF}\n`);
+      }
       return send({ id: msg.id, result: { sessionId: SESSION_REF, ...reported() } });
     case 'session/load': {
       const sid = msg.params.sessionId;
+      if (RESUME_GATE) {
+        const path = `${RESUME_GATE}.loads`;
+        resumeLoad = existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').length + 1 : 1;
+        appendFileSync(path, JSON.stringify({ ref: sid, injected, grant: !!process.env.HUB_PROVIDER_TOKEN }) + '\n');
+        model = resumeOptions[0];
+      }
       if (STARTUP_GATE && sessionRefFlag >= 0) appendFileSync(`${STARTUP_GATE}.loaded`, `${sid}\n`);
       // 重新托管走 session/load；真实 ACP 会在 load 时重新注入 MCP server 清单，
       // fake 也要跟着换，否则还拿旧 token 的 URL 调工具。
@@ -152,7 +172,22 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       }
       if (msg.params.configId === 'mode') mode = msg.params.value;
       else if (msg.params.configId !== 'model') return send({ id: msg.id, result: { configOptions: options() } });
-      else model = msg.params.value;
+      else {
+        if (RESUME_GATE) {
+          if (!resumeOptions.includes(msg.params.value)) {
+            return send({ id: msg.id, error: { code: -32602, message: 'model not in the current process' } });
+          }
+          if (resumeLoad) {
+            appendFileSync(`${RESUME_GATE}.requested`, `${msg.params.value}\n`);
+            for (;;) {
+              if (existsSync(`${RESUME_GATE}.reject-${resumeLoad}`)) return send({ id: msg.id, result: { configOptions: [] } });
+              if (existsSync(`${RESUME_GATE}.allow-${resumeLoad}`)) break;
+              await new Promise((resolve) => setTimeout(resolve, 15));
+            }
+          }
+        }
+        model = msg.params.value;
+      }
       return send({ id: msg.id, result: { configOptions: options() } });
     }
     case 'session/set_model':

@@ -32,6 +32,7 @@ export interface SessionModelPickerProps {
   readonly pending: boolean;
   readonly className?: string;
   readonly disabled?: boolean;
+  readonly onOpen?: () => void;
 }
 
 const FOCUS = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring';
@@ -74,7 +75,7 @@ function fallbackFocus(scope?: Element | null) {
     .find(visible);
 }
 
-export function SessionModelPicker({ current, currentModel, next, alternatives, catalogNotice, pending, className = '', disabled }: SessionModelPickerProps) {
+export function SessionModelPicker({ current, currentModel, next, alternatives, catalogNotice, pending, className = '', disabled, onOpen }: SessionModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [touch, setTouch] = useState(false);
   const [module, setModule] = useState(loadedPanel);
@@ -152,6 +153,7 @@ export function SessionModelPicker({ current, currentModel, next, alternatives, 
   return <BasePopover.Root actionsRef={actions} open={open} onOpenChange={(nextOpen, details) => {
     if (nextOpen) {
       if (selection.current) { details.cancel(); return; }
+      onOpen?.();
       anchorVisible.current = true;
       origin.current = trigger.current?.closest('[data-model-picker-focus-scope]') ?? null;
       setTouch('pointerType' in details.event && details.event.pointerType === 'touch');
@@ -166,7 +168,7 @@ export function SessionModelPicker({ current, currentModel, next, alternatives, 
     if (!row) return;
     // Present confirmation only after the picker releases focus. The existing dialog captures
     // this target so cancelling it returns to the same composer, not to an unmounted list item.
-    if (row.newSession) focusTarget()?.focus({ preventScroll: true });
+    focusTarget()?.focus({ preventScroll: true });
     row.select();
   }}>
     <BasePopover.Trigger ref={trigger} type="button" className={`flex min-w-0 items-center gap-1.5 text-left max-md:min-h-[44px] max-md:min-w-[44px] [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] ${FOCUS} ${className}`}

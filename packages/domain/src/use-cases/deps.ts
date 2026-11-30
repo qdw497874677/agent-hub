@@ -79,6 +79,8 @@ export interface Deps {
   readonly sessions: SessionRepository;
   /** Durable native-branch admission evidence, when native branching is enabled. */
   readonly branchAttempts?: Pick<BranchAttemptStore, 'bySession'>;
+  /** Durable quarantine while an exact same-session model resume is unresolved. */
+  readonly modelResumes?: { byId(sessionId: string): unknown | null | Promise<unknown | null> };
   readonly agentHandoffs?: Pick<AgentHandoffStore, 'byTarget'> & Partial<Pick<AgentHandoffStore, 'firstEnded'>>;
   /** 工作空间登记（workspaces.md）。 */
   readonly workspaces: WorkspaceRepository;

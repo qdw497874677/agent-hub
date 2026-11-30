@@ -301,6 +301,31 @@ test('invalid native turn refs never acquire delivery proof; 512 UTF-8 bytes are
   assert.ok(preview.ok && preview.value.mode === 'native');
 });
 
+test('a model resume claimed while a turn ref waits in the session queue fences the write', async () => {
+  const w = await world({ native: true });
+  const seq = w.seqs[1]!;
+  const worker = (await w.deps.sessions.byId(w.sid))!.workerId!;
+  w.proofs.get(w.sid)!.delete(seq);
+  w.refs.get(w.sid)!.delete(seq);
+  let claimed = false;
+  let tail: Promise<unknown> = Promise.resolve();
+  const queue = { run<T>(_id: string, fn: () => Promise<T>): Promise<T> { const next = tail.then(fn); tail = next.catch(() => undefined); return next; } };
+  const service = createRewindService({ ...w.deps, queue, deliveries: w.deliveries, files: w.files, turnRefs: w.turnRefs, modelResumes: { byId: () => claimed ? {} : null } });
+  let release!: () => void;
+  let entered!: () => void;
+  const inside = new Promise<void>((resolve) => { entered = resolve; });
+  const blocked = new Promise<void>((resolve) => { release = resolve; });
+  const holder = queue.run(w.sid, async () => { entered(); await blocked; claimed = true; });
+  await inside;
+  const pending = service.recordTurnRef(w.sid, 'late-ref', worker, `delivery-${seq}`);
+  release();
+  await Promise.all([holder, pending]);
+  assert.equal(w.proofs.get(w.sid)!.has(seq), false);
+  claimed = false;
+  await service.recordTurnRef(w.sid, 'valid-ref', worker, `delivery-${seq}`);
+  assert.equal(w.proofs.get(w.sid)!.get(seq)?.turnRef, 'valid-ref');
+});
+
 test('native refs require exact worker, prompt delivery and ended evidence; delayed B never lands on C', async () => {
   const w = await world({ native: true });
   const [a, b] = w.seqs as [number, number];

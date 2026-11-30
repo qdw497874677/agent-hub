@@ -11,7 +11,7 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { PREVIEW_WS_PATH, STALL_NOTICE_MARKER } from '@agent-hub/contract';
 import { createServerGateway } from '@agent-hub/node-gateway';
 import { createAssetReader } from '@agent-hub/adapter-assets';
-import { createSecretVault, createSqliteAgentObserve, createSqliteApiTokens, createSqliteComponents, createSqliteExactTurn, createSqliteMachineObserve, createSqliteMessageObserve, createSqlitePlannedWorktrees, createSqliteProviders, createSqliteWorkObserve, createSqliteWorkspaceSweeps, createTaskArchiveBlockers, loadSecretKey, openSqliteStore } from '@agent-hub/storage-sqlite';
+import { createSecretVault, createSqliteAgentObserve, createSqliteApiTokens, createSqliteComponents, createSqliteExactTurn, createSqliteMachineObserve, createSqliteMessageObserve, createSqliteModelResumes, createSqlitePlannedWorktrees, createSqliteProviders, createSqliteWorkObserve, createSqliteWorkspaceSweeps, createTaskArchiveBlockers, loadSecretKey, openSqliteStore } from '@agent-hub/storage-sqlite';
 import type { AssetReviewDeps, Deps, EnrollmentDeps, EnvironmentPlanner, ProjectId, RuntimeJob, ServiceGateway, SessionId, SessionStartReadiness, TaskId, ToolGateway, UserId, WorkerMetrics, WorkspaceGroupGit } from '@agent-hub/domain';
 import { authenticateWorker, withToolAccess,
   createBotUseCase,
@@ -113,6 +113,7 @@ import { createWorkerEnroll } from './worker-enroll.ts';
 import { loadActor } from './role-session.ts';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
+import { createModelResume } from './model-resume.ts';
 import { createSessionEnvironment } from './session-environment.ts';
 import { createGitTextWriter } from './git-text-writer.ts';
 import { createGitHubApi } from './github-api.ts';
@@ -212,6 +213,7 @@ await mkdir(dataDir, { recursive: true });
 console.log(`[hub] 数据目录：${dataDir}`);
 
 const store = openSqliteStore(join(dataDir, 'hub.db'));
+const modelResumes = createSqliteModelResumes(store.db);
 const observeEnabled = readEnv('OBSERVE') !== '0';
 const machineObserve = observeEnabled ? createSqliteMachineObserve(store.db) : null;
 // 运行时套件 P2（ADR 0021）：组件目录 + 每台机器钉住的组件（漂移检测的期望状态）
@@ -225,6 +227,9 @@ let workdirTerminals: ReturnType<typeof createWorkdirTerminalService> | null = n
 let sessionEnvironment: EnvironmentPlanner | null = null;
 const optionWaiters = createOptionWaiters();
 const preparingStarts = new Map<SessionId, symbol>();
+// A legacy turn-finish fallback runs outside the session queue (its hooks may
+// reacquire it). Keep model rehost out until all such fallbacks have completed.
+const finishingStatuses = new Map<SessionId, number>();
 const failedStartPreparations = new Map<SessionId, string | null>();
 
 function startReadiness(sessionId: SessionId, workerId?: string | null): SessionStartReadiness {
@@ -314,6 +319,8 @@ const deps: Deps = {
     probe: async (workerId) => serverGateway?.gateway.probe?.(workerId) ?? false,
     sessionStartReadiness: startReadiness,
     sessionStartConnection: (workerId) => serverGateway?.gateway.sessionStartConnection?.(workerId) ?? null,
+    sessionModelResumeConnection: (workerId) => serverGateway?.gateway.sessionModelResumeConnection?.(workerId) ?? null,
+    acceptModelResume: (sessionId, workerId, attemptId, connectionId) => serverGateway?.gateway.acceptModelResume?.(sessionId, workerId, attemptId, connectionId) ?? false,
     retrySessionStart: (sessionId, workerId) => {
       failedStartPreparations.delete(sessionId);
       serverGateway?.gateway.retrySessionStart?.(sessionId, workerId);
@@ -322,6 +329,9 @@ const deps: Deps = {
     dispatch: async (command) => {
       const gateway = serverGateway?.gateway;
       if (!gateway) return err(unavailable('worker 通道尚未就绪'));
+      const guard = modelResumes.byId(command.sessionId);
+      if (guard && !(command.kind === 'start_session' && command.requireModelResume === true && guard.state === 'claimed' && command.startAttemptId === guard.attemptId && command.expectedStartConnectionId === guard.connectionId && command.workerId === guard.workerId && command.resume?.agentSessionRef === guard.ref && command.options.model === guard.target)) return err(unavailable('模型重启尚未确认'));
+      if (command.kind === 'set_option' && command.optionId === 'model') modelResume.invalidate(command.sessionId);
       const start = command.kind === 'start_session' ? command : null;
       const preparation = start ? Symbol() : undefined;
       if (preparation) {
@@ -333,6 +343,8 @@ const deps: Deps = {
       }
       let gatewayInvoked = false;
       const send = async () => {
+      const currentGuard = modelResumes.byId(command.sessionId);
+      if (currentGuard && !(command.kind === 'start_session' && command.requireModelResume === true && currentGuard.state === 'claimed' && command.startAttemptId === currentGuard.attemptId && command.expectedStartConnectionId === currentGuard.connectionId)) return err(unavailable('模型重启尚未确认'));
       if (command.kind === 'dispose') providerWiring.revoke(command.sessionId);
       // hub 模型提供商：只给选中的那一个（ADR 0013 D3）；不能用就让这次启动失败，不静默换模型
       // 回合检查点（ADR 0027 D2）：问话发给 agent 之前先给工作区拍一张；最多等 5 秒，拍不成也照发
@@ -378,6 +390,8 @@ const deps: Deps = {
         effective = prepared.command;
         environmentRevision = prepared.revision;
       }
+      const finalGuard = modelResumes.byId(command.sessionId);
+      if (finalGuard && !(command.kind === 'start_session' && command.requireModelResume === true && finalGuard.state === 'claimed' && command.startAttemptId === finalGuard.attemptId && command.expectedStartConnectionId === finalGuard.connectionId)) return err(unavailable('模型重启尚未确认'));
       if (preparation && preparingStarts.get(command.sessionId) !== preparation) return err(unavailable('启动请求已被替换'));
       if (command.kind === 'prompt' && command.startAttemptId !== undefined) {
         const ready = startReadiness(command.sessionId);
@@ -449,6 +463,7 @@ const deps: Deps = {
   deliveries: store.deliveries,
   branchAttempts: store.branchAttempts,
   agentHandoffs: store.agentHandoffs,
+  modelResumes,
   // 授权（ADR 0011）：can() 要的团队 / 本机授权从这里拿；机器状态延迟到调用时再读 deps.gateway。
   access: createAccessPolicy({
     users: store.users,
@@ -702,9 +717,10 @@ if (testAccount !== 'off') {
  * 核对是异步的（要查库），串成一条链才能保证 ingest 的调用顺序和帧到达的顺序一致。
  */
 let inbound: Promise<unknown> = Promise.resolve();
-function fromWorker(workerId: string, sessionId: SessionId, ingest: () => void | Promise<void>): void {
+function fromWorker(workerId: string, sessionId: SessionId, ingest: () => void | Promise<void>, allowResume = false): void {
   inbound = inbound
     .then(async () => {
+      if (!allowResume && modelResumes.byId(sessionId)) return;
       if (await frameAccepted(deps, workerId, sessionId)) await ingest();
       else log(`忽略 ${workerId} 发来的会话帧：会话 ${sessionId} 不在它身上`);
     })
@@ -1000,6 +1016,7 @@ const syncAssets = (workerId: string) =>
     })
     .catch((failure: unknown) => log(`资产同步失败（${workerId}）：${(failure as Error).message}`));
 
+const modelResume = createModelResume(deps, modelResumes, providerWiring, (id) => preparingStarts.has(asSessionId(id)) || finishingStatuses.has(asSessionId(id)));
 const handoffStartup = createAgentHandoffStartup({
   store: store.agentHandoffs,
   gateway: {
@@ -1096,7 +1113,7 @@ serverGateway = createServerGateway({
     void store.deliveries.wakeAll(Date.now()).then((n) => n > 0 && log(`送达队列：${n} 条因 ${worker.label} 上线提前重试`));
     if (sessions.length > 0) {
       void workerTurn(worker.workerId, async () => {
-        const ids = await workerAttached(deps, worker.workerId, sessions);
+        const ids = await workerAttached(deps, worker.workerId, sessions.filter((session) => !modelResumes.byId(session)));
         serverGateway?.adopt(worker.workerId, ids);
         log(`接回 ${ids.length} 个还在跑的会话`);
       }).catch((failure: unknown) => log(`接回会话失败：${(failure as Error).message}`));
@@ -1141,6 +1158,7 @@ serverGateway = createServerGateway({
     // This hook is emitted only after gateway acceptance on the exact socket/start.
     // Startup is not a completed turn: wake a queued head without releasing in-flight work.
     fromWorker(workerId, sessionId, async () => {
+      if (await deps.queue.run(sessionId, () => modelResume.changed(workerId, sessionId, sessionStart))) return;
       const handoff = await handoffRecord(deps, sessionId);
       if (!handoff.ok) return;
       if (handoff.value && !(await handoffFirstEnded(deps, handoff.value))) {
@@ -1149,11 +1167,12 @@ serverGateway = createServerGateway({
       }
       if (serverGateway?.gateway.sessionStartReadiness?.(sessionId, workerId).state !== 'ready') return;
       void releaseAfterTurn({ ...deps, deliveries: store.deliveries }, sessionId).catch(() => log('运行时就绪后检查送达队列失败'));
-    });
+    }, true);
   },
   onSessionStartEnded(workerId, sessionId, _startAttemptId, isCurrent) {
     fromWorker(workerId, sessionId, () => {
       void deps.queue.run(sessionId, async () => {
+        if (modelResumes.byId(sessionId)) return;
         const valid = () => isCurrent() && !preparingStarts.has(sessionId);
         const session = await store.sessions.byId(sessionId);
         if (!session || !valid() || (session.workerId !== null && session.workerId !== workerId)) return;
@@ -1175,25 +1194,49 @@ serverGateway = createServerGateway({
   onAgentSession(workerId, sessionId, agentSessionRef) {
     fromWorker(workerId, sessionId, () => void ingestAgentSessionRef(deps, sessionId, agentSessionRef));
   },
-  onStatus(workerId, sessionId, status) {
-    fromWorker(workerId, sessionId, () => {
-      void (async () => {
-        await ingestRuntimeStatus(deps, sessionId, status);
+  onStatus(workerId, sessionId, status, _reason, sessionStart) {
+    const observed = serverGateway?.gateway.sessionStartReadiness?.(sessionId, workerId);
+    const sameStart = () => {
+      if (sessionStart) return sessionStart.isCurrent();
+      const current = serverGateway?.gateway.sessionStartReadiness?.(sessionId, workerId);
+      return current?.state === observed?.state && (current?.state !== 'ready' || (observed?.state === 'ready' && current.startAttemptId === observed.startAttemptId));
+    };
+    fromWorker(workerId, sessionId, async () => {
+      const finishing = status === 'idle' || status === 'ended';
+      const release = () => {
+        const remaining = (finishingStatuses.get(sessionId) ?? 1) - 1;
+        if (remaining) finishingStatuses.set(sessionId, remaining); else finishingStatuses.delete(sessionId);
+      };
+      const allowed = await deps.queue.run(sessionId, async () => {
+          if (modelResumes.byId(sessionId) || !sameStart()) return false;
+          if (finishing) finishingStatuses.set(sessionId, (finishingStatuses.get(sessionId) ?? 0) + 1);
+          try {
+            await ingestRuntimeStatus(deps, sessionId, status);
+            // A replacement start may be preparing while status ingestion waits.
+            // Never revoke its resources; otherwise revoke before leaving the queue,
+            // so an ensuing model-resume claim cannot race this terminal cleanup.
+            if (status === 'ended' && !preparingStarts.has(sessionId) && sameStart()) {
+              providerWiring.revoke(sessionId);
+              terminalBridge?.closeSession(sessionId);
+            }
+          } catch (error) {
+            if (finishing) release();
+            throw error;
+          }
+          return true;
+        });
+        if (!allowed) return;
         // idle / ended 只当作「可能结束了」的提示：等已经到达的 ended 事件落盘后看 journal 末尾，
         // 只有末尾真的是 ended 才收尾（outcome / reason / seq 取自那条落盘事件，不从 session.status 推断）。
         // idle 时进程还活着、托管不撤；ended 才是真结束，额外撤 provider 句柄与终端。
-        if (status === 'idle' || status === 'ended') {
-          await finishFromJournalTail(deps, turnFinished, sessionId).catch((error: unknown) =>
-            log(`回合收尾失败：${String(error)}`)
-          );
-        }
-        if (status === 'ended') {
-          providerWiring.revoke(sessionId);
-          terminalBridge?.closeSession(sessionId);
+        if (finishing) {
+          // Hold the reservation, not the shared inbound frame chain.
+          void finishFromJournalTail(deps, turnFinished, sessionId)
+            .catch((error: unknown) => log(`回合收尾失败：${String(error)}`))
+            .finally(release);
         }
         // 一轮结束/进程消失都不回收工具令牌：ACP 进程只在 session/new|load 时拿到
         // MCP Authorization，后续 prompt 无法热换 token。授权随会话保留，dispose 时再作废。
-      })();
     });
   },
   onWorkerGone(workerId, reason) {
@@ -1465,6 +1508,7 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
     }
   } } : {}),
   agentHandoff,
+  modelResume,
   ...(projectGitProbe ? { projectGitProbe: {
     projects: deps.projects, secrets: projectGitProbe.vault, access: deps.access, probe: projectGitProbe.probe, now: deps.now,
     allows: projectGitProbe.allows

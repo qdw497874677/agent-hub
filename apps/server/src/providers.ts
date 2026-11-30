@@ -270,7 +270,10 @@ export function createProviderWiring(wiring: ProviderWiring) {
     if (command.kind !== 'start_session') return ok(command);
     const model = typeof command.options['model'] === 'string' ? (command.options['model'] as string) : '';
     const parsed = parseHubModel(model);
-    if (!parsed) return ok(command);
+    if (!parsed) {
+      revoke(command.sessionId);
+      return ok(command);
+    }
     const provider = await deps.providers.bySlug(parsed.slug);
     if (!provider) return err(invalid(`没有模型提供商「${parsed.slug}」`));
     // command 是 WorkerCommand，不是 Session：容器判据仍是 taskId === null。
@@ -280,12 +283,13 @@ export function createProviderWiring(wiring: ProviderWiring) {
     const via = await routingFor(deps, provider, command.workerId);
     let grant: ProviderGrant;
     if (via === 'hub') {
-      directSessions.delete(command.sessionId);
+      revoke(command.sessionId);
       const issued = issue({ sessionId: command.sessionId, workerId: command.workerId, providerId: provider.id, projectTeam, expiresAt: null });
       grant = { slug: provider.slug, name: provider.name, protocol: provider.protocol, models: provider.models, via, baseUrl: `${relayPath}/${issued.handle}`, apiKey: issued.token };
     } else {
       const apiKey = await deps.providers.revealKey(provider.id);
       if (!apiKey) return err(invalid('这个模型提供商还没有配置密钥'));
+      revoke(command.sessionId);
       directSessions.set(command.sessionId, { providerId: provider.id, workerId: command.workerId });
       grant = { slug: provider.slug, name: provider.name, protocol: provider.protocol, models: provider.models, via, baseUrl: provider.baseUrl, apiKey };
     }

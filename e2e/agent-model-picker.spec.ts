@@ -92,7 +92,8 @@ for (const width of [1280, 390]) {
         { id: 'effort', label: '思考强度', category: 'thought_level', kind: 'select', current: effort, choices: (current === 'local/b' ? ['low', 'high', 'max'] : ['low', 'high']).map((value) => ({ kind: 'value', value: { value, label: value } })) },
         { id: 'agent', label: '模式 Agent', category: 'agent', kind: 'select', current: 'build', choices: ['build', 'plan'].map((value) => ({ kind: 'value', value: { value, label: value } })) }
       ];
-      const inject = (s: any) => ({ ...s, updatedAt: revision, model: saved, options: { ...s.options, model: saved, effort, agent: 'build' }, optionSpec: spec() });
+      // Render an OpenCode session without starting a real OpenCode runtime.
+      const inject = (s: any) => ({ ...s, agentId: 'opencode', updatedAt: revision, model: saved, options: { ...s.options, model: saved, effort, agent: 'build' }, optionSpec: spec() });
       await page.route(`**/api/projects/${project.id}/canvas`, async (route) => {
         const result = await route.fetch();
         const body = await result.json();
@@ -150,6 +151,7 @@ for (const width of [1280, 390]) {
       const draft = page.getByLabel('发送消息');
       await draft.fill('保留草稿');
       const picker = page.getByTestId('session-model-trigger');
+      const openCodeMark = 'svg[data-agent-mark="opencode"]';
       const compact = width < 640;
       const showOptions = async () => { if (compact) await showSessionOptions(page); };
       const hideOptions = async () => { if (compact) await hideSessionOptions(page); };
@@ -387,6 +389,8 @@ for (const width of [1280, 390]) {
       await expect(dialog.getByTestId('session-model-status')).toContainText('切换未确认：local/a');
       await expect(row('local/a')).toBeDisabled();
       await showSessionAgent(page, 'another-acp');
+      await expect(picker.locator(openCodeMark)).toBeVisible();
+      await expect(dialog.getByRole('button', { name: 'another-acp · 不可用', pressed: true }).locator('[data-agent-mark="generic"]')).toBeVisible();
       const other = row('other/model');
       await expect(other).toBeDisabled();
       await expect(dialog.getByTestId('session-model-status')).toContainText('当前模型切换结果未确认');
@@ -445,6 +449,11 @@ for (const width of [1280, 390]) {
             await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
             await (compact ? anchor.tap() : anchor.click());
             await settled(dialog);
+            const ink = theme === 'light' ? 'rgb(31, 31, 31)' : 'rgb(238, 238, 238)';
+            await expect(anchor.locator(openCodeMark)).toHaveCSS('fill', ink);
+            const railMark = dialog.locator('[data-current-agent="true"]').locator(openCodeMark);
+            await expect(railMark.locator('path').last()).toHaveCSS('fill', ink);
+            await expect(railMark.locator('path').first()).toHaveCSS('fill-opacity', theme === 'light' ? '0.2' : '0.28');
             const bounds = (await dialog.boundingBox())!;
             expect(bounds.x).toBeGreaterThanOrEqual(7);
             expect(bounds.x + bounds.width).toBeLessThanOrEqual(testWidth - 7);
