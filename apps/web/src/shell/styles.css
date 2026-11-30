@@ -166,6 +166,11 @@ body {
   }
 }
 
+/* 把手要接管触摸拖拽，不能让通用按钮规则把手势交回给浏览器滚动。 */
+.sheet-grabber {
+  touch-action: none;
+}
+
 /*
  * 更高对比度的一组值只写这一份：系统要求（prefers-contrast: more）和
  * 「显示设置 › 对比度」里的手开关（<html data-contrast="more">）共用。
@@ -433,6 +438,52 @@ body {
   to {
     opacity: 1;
     translate: -50% 0;
+  }
+}
+
+/* 遮罩独立淡入淡出；面板停稳后不留 transform，避免改变 fixed 浮层的定位参照。 */
+@media (prefers-reduced-motion: no-preference) {
+  .desktop-dialog {
+    --dialog-duration: var(--dur-base);
+    --dialog-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  .desktop-dialog[data-closing] {
+    --dialog-duration: var(--dialog-out);
+    --dialog-ease: ease-in;
+  }
+
+  .desktop-dialog-scrim {
+    transition: opacity var(--dialog-duration) var(--dialog-ease);
+  }
+
+  /* 桌面目录选择器直接嵌在面板内，是 fixed 例外；它打开时不对外层面板做动画。 */
+  .desktop-dialog-panel {
+    transition: opacity var(--dialog-duration) var(--dialog-ease), transform var(--dialog-duration) var(--dialog-ease);
+  }
+
+  .desktop-dialog-panel:has([aria-modal="true"]) {
+    transition: none;
+  }
+
+  .desktop-dialog[data-closing] > .desktop-dialog-scrim {
+    opacity: 0;
+  }
+
+  .desktop-dialog[data-closing] > .desktop-dialog-panel:not(:has([aria-modal="true"])) {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+
+  @starting-style {
+    .desktop-dialog-scrim,
+    .desktop-dialog-panel:not(:has([aria-modal="true"])) {
+      opacity: 0;
+    }
+
+    .desktop-dialog-panel:not(:has([aria-modal="true"])) {
+      transform: translateY(6px) scale(0.985);
+    }
   }
 }
 

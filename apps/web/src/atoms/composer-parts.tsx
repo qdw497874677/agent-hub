@@ -1,9 +1,7 @@
 import { Icon } from './icons.tsx';
 
-
 /**
- * 能发时是 ↑；在跑时是 ■ 中断。在跑时写了字，旁边多一个「排队发送」：
- * 消息进队列，这一轮结束后自动发出（服务端本来就排队，这里只是把键盘之外的入口补上）。
+ * 右侧同一个按钮在发送和中断间切换。排队发送是独立操作，只在这一轮还在跑且能发送时显示。
  */
 export function ActionDot({
   running,
@@ -20,41 +18,38 @@ export function ActionDot({
 }) {
   const box = size === 'sm' ? 'size-[44px] md:size-6' : 'size-[44px] md:size-7';
   const icon = size === 'sm' ? 13 : 15;
-  if (running) {
-    return (
-      <span className="flex shrink-0 items-center gap-1.5">
-        {/* 在跑时也能接着说：消息排进队列，这一轮结束后自动发出 */}
-        {canSend ? (
-          <button
-            aria-label="排队发送"
-            className={`grid ${box} shrink-0 place-items-center rounded-full border border-strong text-primary hover:bg-hover`}
-            title="排队发送：先交给服务器等待投递（⌘↵）"
-            onClick={onSend}
-          >
-            <Icon name="queue" size={icon} />
-          </button>
-        ) : null}
-        <button
-          aria-label="中断"
-          className={`grid ${box} shrink-0 place-items-center rounded-full border border-danger/70 text-danger hover:bg-danger/15`}
-          title="中断"
-          onClick={onInterrupt}
-        >
-          <Icon name="stop" size={icon - 2} />
-        </button>
-      </span>
-    );
-  }
+  const label = running ? '中断' : '发送';
+  const iconSlot = 'col-start-1 row-start-1 motion-safe:transition-opacity motion-safe:duration-[var(--dur-fast)]';
   return (
-    <button
-      aria-label="发送"
-      className={`grid ${box} shrink-0 place-items-center rounded-full bg-action text-action-fg hover:bg-action/90 disabled:bg-hair disabled:text-tertiary`}
-      title="发送（⌘↵）"
-      disabled={!canSend}
-      onClick={onSend}
-    >
-      <Icon name="arrow-up" size={icon} />
-    </button>
+    <span className="flex shrink-0 items-center gap-1.5">
+      {running && canSend ? (
+        <button
+          type="button"
+          aria-label="排队发送"
+          className={`grid ${box} shrink-0 place-items-center rounded-full border border-strong text-primary hover:bg-hover`}
+          title="排队发送：先交给服务器等待投递（⌘↵）"
+          onClick={onSend}
+        >
+          <Icon name="queue" size={icon} />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        data-testid="composer-primary-action"
+        aria-label={label}
+        className={`grid ${box} shrink-0 place-items-center rounded-full border motion-safe:transition-colors motion-safe:duration-[var(--dur-fast)] ${
+          running
+            ? 'border-danger/70 text-danger hover:bg-danger/15'
+            : 'border-transparent bg-action text-action-fg hover:bg-action/90 disabled:bg-hair disabled:text-tertiary'
+        }`}
+        title={running ? label : `${label}（⌘↵）`}
+        disabled={!running && !canSend}
+        onClick={running ? onInterrupt : onSend}
+      >
+        <Icon name="arrow-up" size={icon} className={`${iconSlot} ${running ? 'opacity-0' : 'opacity-100'}`} />
+        <Icon name="stop" size={icon - 2} className={`${iconSlot} ${running ? 'opacity-100' : 'opacity-0'}`} />
+      </button>
+    </span>
   );
 }
 

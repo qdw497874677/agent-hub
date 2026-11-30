@@ -122,6 +122,23 @@ function MenuGroup({ label, className = '', children }: { readonly label: string
   );
 }
 
+function SessionHistoryPlaceholder() {
+  const [visible, setVisible] = useState(false);
+  useEffect(() => {
+    // 状态文字立即可见；快速请求完成时不用闪一下骨架。
+    const timer = window.setTimeout(() => setVisible(true), 180);
+    return () => window.clearTimeout(timer);
+  }, []);
+  if (!visible) return null;
+  return (
+    <div data-testid="session-history-placeholder" aria-hidden="true" className="flex flex-col gap-4 motion-safe:animate-pulse motion-safe:[animation-iteration-count:2]">
+      <span className="h-10 w-3/5 max-w-56 self-end rounded-overlay bg-card" />
+      <span className="h-3 w-4/5 max-w-80 rounded-sm bg-card" />
+      <span className="-mt-2 h-3 w-1/2 max-w-48 rounded-sm bg-card" />
+    </div>
+  );
+}
+
 /**
  * 专注对话：一条会话，整屏看。
  *
@@ -557,7 +574,7 @@ export function FocusView({
     }
   }
   const turnRunning = waitingForReply(live, status);
-  // 窄屏：进度收成对话末尾一条、工作区收成一个入口。桌面布局一点不动。
+  // 窄屏把工作区收成一个入口；两端的对话进度都在对话末尾。
   const deviceNarrow = useNarrow();
   const narrow = deviceNarrow || (viewWidth > 0 && viewWidth < 768);
   // 只有这一轮已经结束、会话也不在跑时，才把待答项当成「现在可以回」；
@@ -647,16 +664,16 @@ export function FocusView({
   // 两端共用同一条有证据的进度；其他消息的独立状态和操作仍留在原位。
   const newestPending = delivery.pending[delivery.pending.length - 1];
   const hint = turnHint({
-        pending: delivery.pending,
-        delivery: newestPending?.seq !== undefined && deliveriesBySeq.has(newestPending.seq)
-          ? deliveriesBySeq.get(newestPending.seq)
-          : lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt),
-        deliveries: deliveriesBySeq.values(),
-        progress,
-        uncertainDeliveryIds: live?.uncertainDeliveryIds,
-        queueReason,
-        withdrawQueued: true
-      });
+    pending: delivery.pending,
+    delivery: newestPending?.seq !== undefined && deliveriesBySeq.has(newestPending.seq)
+      ? deliveriesBySeq.get(newestPending.seq)
+      : lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt),
+    deliveries: deliveriesBySeq.values(),
+    progress,
+    uncertainDeliveryIds: live?.uncertainDeliveryIds,
+    queueReason,
+    withdrawQueued: true
+  });
   // 断线后的旧输出不能证明此刻仍在运行；送达层的独立反馈则仍然显示。
   const visibleHint = syncState && hint?.stage === 'runtime' ? null : hint;
   // 记录不完整时，隐藏运行时提示不应让气泡重新冒出被动的「发送中」。
@@ -668,15 +685,7 @@ export function FocusView({
   // 批准卡仍然保留原有回合和停止行为；只让动画为尚未处理的批准让位。
   const currentTurn = lastPrompt === undefined ? blocks : blocks.filter((block) => block.seq > lastPrompt);
   const hasPendingApproval = currentTurn.some((block) => block.kind === 'approval' && block.resolved === null);
-  // 只有最后一项确为尚在运行的工具组时，才把同一条工具进度挪到组头。
-  // 送达、断线、待批准和工具结束后等待模型的提示都不能被这个摘要替代。
-  const lastTimelineItem = timelineItems[timelineItems.length - 1];
-  const inlineWorkProgress = !syncState && !hasPendingApproval && delivery.pending.length === 0 && visibleHint?.stage === 'runtime' && visibleHint.phase === 'tool' && lastTimelineItem?.type === 'work' && lastTimelineItem.live && lastTimelineItem.summary.running && timelineBlocks[timelineBlocks.length - 1]?.kind === 'tool'
-    ? visibleHint : null;
-  /**
-   * 输入框上方那条：桌面是「正在做什么 / 分支」，窄屏不重复进度（已移到对话末尾），
-   * 只留一个「工作区」入口——分支、路径、加仓库都在里面。
-   */
+  // 输入框上方保留上下文用量和桌面分支；窄屏通过工作区入口查看分支。
   const showStatusRow = Boolean(live?.contextUsage || (!narrow && (gitState?.isGit || repo.isCombo)));
   const openTurn = (turn: number) => showChanges({ base: `turn:${turn}` });
   // 任务上的 PR（打开任务时服务端顺手同步状态）；主会话没有任务，就不问
@@ -706,6 +715,9 @@ export function FocusView({
   const forkSource = origin.kind === 'fork' ? canvas.sessions.find((candidate) => candidate.id === origin.fromSessionId) ?? null : null;
   const sourceName = forkSource ? sessionName(canvas, forkSource) : '来源会话';
   const [inherited, setInherited] = useState<readonly Block[]>([]);
+  const hasMessages = blocks.length > 0 || delivery.pending.length > 0;
+  // 首次完整读取也会被 LiveSync 标为同步中，判断应以读取状态和有无已有消息为准。
+  const showHistoryPlaceholder = historyState === 'loading' && !hasMessages && inherited.length === 0;
   const showAuthor = multipleAuthors([...inherited, ...blocks]);
   useEffect(() => {
     setInherited([]);
@@ -1229,7 +1241,7 @@ export function FocusView({
               </div>
             ) : null}
             {/* 有记录时保留状态行；空会话加载完成后不留空栏。 */}
-            {blocks.length > 0 || delivery.pending.length > 0 || historyState !== 'loaded' || syncState ? <div className="min-h-11">
+            {hasMessages || historyState !== 'loaded' || syncState ? <div className="min-h-11">
               {historyState !== 'loaded' ? (
                 <div data-testid="session-history-state" role={historyState === 'error' ? 'alert' : 'status'} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-tertiary">
                   <span>{historyState === 'error' ? '会话记录读取失败' : '正在读取会话记录…'}</span>
@@ -1254,7 +1266,8 @@ export function FocusView({
               {startupState === 'failed' ? <span>· 有排队消息时，可在队首重试或撤回</span> : null}
               {startupState === 'upgrade_required' ? <a className="min-h-11 content-center underline underline-offset-2" href={session.workerId ? `#/machines/${encodeURIComponent(session.workerId)}` : '#/machines'}>查看机器并更新</a> : null}
             </div>
-            {blocks.length === 0 && delivery.pending.length === 0 ? historyState === 'loaded' && !syncState ? (
+            {showHistoryPlaceholder ? <SessionHistoryPlaceholder key={session.id} /> : null}
+            {!hasMessages ? historyState === 'loaded' && !syncState ? (
               <p className="text-meta text-tertiary">这条会话还没有说话。在下面写一句，交给 {agentLabel}。</p>
             ) : null : (
               <FileLinksContext.Provider value={fileLinks}>
@@ -1279,7 +1292,7 @@ export function FocusView({
                     );
                     if (item.type === 'work') {
                       return (
-                        <WorkGroup key={`${session.id}:${item.key}`} summary={item.summary} defaultOpen={item.open} live={item.live} stale={Boolean(syncState)} forceOpen={findOpen} progress={item === lastTimelineItem ? inlineWorkProgress ?? undefined : undefined}>
+                        <WorkGroup key={`${session.id}:${item.key}`} summary={item.summary} defaultOpen={item.open} live={item.live} stale={Boolean(syncState)} forceOpen={findOpen}>
                           {(open, mounted) => item.items.map((entry) => (
                             <div key={entry.index} data-testid="work-group-entry" hidden={!open}>{mounted ? renderBlock(entry, true) : null}</div>
                           ))}
@@ -1322,28 +1335,28 @@ export function FocusView({
                   {reason && !['error', 'stopped'].includes(timelineBlocks[timelineBlocks.length - 1]?.kind ?? '') ? (
                     <p role="alert" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">{reason}</p>
                   ) : null}
-                  {/* 两端唯一的当前进度：贴在对话末尾，不再在输入框上方重复。 */}
+                  {/* 两端都只在对话末尾显示当前进度；空槽保留位置，避免同步时挪动原有消息。 */}
                   <div className="min-h-8">
-                    {visibleHint && !inlineWorkProgress ? (
-                    <p
-                      className="flex min-h-8 min-w-0 items-center gap-2 self-start text-meta text-tertiary"
-                      data-testid="turn-hint"
-                      data-stage={visibleHint.stage}
-                      data-phase={visibleHint.phase}
-                      title={visibleHint.detail}
-                      aria-label={visibleHint.detail}
-                      role="status"
-                    >
-                      {visibleHint.text === '暂未确认这一轮的结果' || hasPendingApproval || syncState ? null : (
-                        <span data-testid="turn-active-spinner" aria-hidden="true" className="relative size-[15px] shrink-0">
-                          <span className="absolute inset-0 animate-spin rounded-full border-[1.5px] border-current/25 border-t-current motion-reduce:hidden" />
-                          <svg viewBox="0 0 16 16" fill="none" className="hidden size-full motion-reduce:block" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M4 2h8M4 14h8M5 2c0 3 1 4 3 6-2 2-3 3-3 6m6-12c0 3-1 4-3 6 2 2 3 3 3 6" />
-                          </svg>
-                        </span>
-                      )}
-                      <span className="min-w-0 break-words">{visibleHint.text}</span>
-                    </p>
+                    {visibleHint ? (
+                      <p
+                        className="flex min-h-8 min-w-0 items-center gap-2 self-start text-meta text-tertiary"
+                        data-testid="turn-hint"
+                        data-stage={visibleHint.stage}
+                        data-phase={visibleHint.phase}
+                        title={visibleHint.detail}
+                        aria-label={visibleHint.detail}
+                        role="status"
+                      >
+                        {visibleHint.text === '暂未确认这一轮的结果' || hasPendingApproval || syncState ? null : (
+                          <span data-testid="turn-active-spinner" aria-hidden="true" className="relative size-[15px] shrink-0">
+                            <span className="absolute inset-0 animate-spin rounded-full border-[1.5px] border-current/25 border-t-current motion-reduce:hidden" />
+                            <svg viewBox="0 0 16 16" fill="none" className="hidden size-full motion-reduce:block" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
+                              <path d="M4 2h8M4 14h8M5 2c0 3 1 4 3 6-2 2-3 3-3 6m6-12c0 3-1 4-3 6 2 2 3 3 3 6" />
+                            </svg>
+                          </span>
+                        )}
+                        <span className="min-w-0 break-words">{visibleHint.text}</span>
+                      </p>
                     ) : null}
                   </div>
                 </DeliveryContext.Provider>

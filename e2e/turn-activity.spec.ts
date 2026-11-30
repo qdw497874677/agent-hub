@@ -32,7 +32,33 @@ for (const width of [1280, 390]) {
         const log = page.getByRole('log', { name: '会话记录' });
         await expect(log).toBeVisible();
 
-        await prompt('please-turn-activity');
+        const composer = page.getByRole('textbox', { name: '发送消息' });
+        const send = page.getByRole('button', { name: '发送', exact: true });
+        const stop = page.getByRole('button', { name: '中断', exact: true });
+        const primary = page.getByTestId('composer-primary-action');
+        const queue = page.getByRole('button', { name: '排队发送', exact: true });
+        const horizontalBox = (button: typeof send) =>
+          button.evaluate((node) => {
+            const { x, width } = node.getBoundingClientRect();
+            return { x, width };
+          });
+        await composer.fill('please-turn-activity');
+        await expect(send).toBeEnabled();
+        const sendBox = await horizontalBox(send);
+        const sendButton = await primary.elementHandle();
+        if (width < 600) await send.tap();
+        else await send.click();
+        await expect(stop).toBeVisible();
+        expect(await primary.evaluate((node, original) => node === original, sendButton)).toBe(true);
+        await expect(queue).toHaveCount(0);
+        expect(await horizontalBox(stop)).toEqual(sendBox);
+        await composer.fill('下一句草稿');
+        await expect(queue).toBeEnabled();
+        expect((await horizontalBox(queue)).x).toBeLessThan(sendBox.x);
+        expect(await horizontalBox(stop)).toEqual(sendBox);
+        await composer.fill('');
+        await expect(queue).toHaveCount(0);
+
         const group = log.getByTestId('work-group');
         const first = group.nth(0);
         const second = group.nth(1);
@@ -56,15 +82,23 @@ for (const width of [1280, 390]) {
         const textY = (await middle.boundingBox())!.y;
         expect((await first.boundingBox())!.y).toBeLessThan(textY);
         expect((await second.boundingBox())!.y).toBeGreaterThan(textY);
-        await expect(first.getByTestId('work-group-progress')).toHaveCount(0);
-        await expect(second.getByTestId('work-group-progress')).toBeVisible();
+        const progress = log.getByTestId('turn-hint');
+        await expect(log.getByTestId('work-group-progress')).toHaveCount(0);
+        await expect(progress).toHaveCount(1);
+        await expect(progress).toHaveAttribute('data-phase', 'tool');
+        await expect(progress).toBeVisible();
+        expect(await second.evaluate((node) =>
+          Boolean(node.compareDocumentPosition(document.querySelector('[data-testid="turn-hint"]')!) & Node.DOCUMENT_POSITION_FOLLOWING)
+        )).toBe(true);
         writeFileSync(join(dir, 'activity-shell.go'), 'go');
         await expect(log.getByText('这一轮正常结束', { exact: true })).toBeVisible();
+        await expect(progress).toHaveCount(0);
+        await expect(send).toBeDisabled();
+        expect(await horizontalBox(send)).toEqual(sendBox);
         await expect(group).toHaveCount(2);
         await expect(toggle).toHaveAttribute('aria-expanded', 'true');
         await expect(first.getByTestId('tool-card')).toHaveCount(1);
         await expect(second.getByTestId('tool-card')).toBeHidden();
-        await expect(second.getByTestId('work-group-progress')).toHaveCount(0);
         if (SHOTS) await page.screenshot({ path: join(SHOTS, `turn-activity-open-${width}.png`) });
 
         await page.reload();
