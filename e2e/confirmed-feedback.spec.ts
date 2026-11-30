@@ -180,8 +180,8 @@ test('配置、归档和停止都在回执后立刻反馈，不被旧画布或�
     await expect(page.getByLabel('发送消息')).toBeVisible();
 
     const modelButton = page.getByTestId('session-model-trigger');
-    await expect(modelButton).toHaveAttribute('aria-label', /^模型：.+ · A$/);
-    const sheet = page.getByRole('dialog');
+    await expect(modelButton).toHaveAttribute('aria-label', /^Agent 与模型：.+ · A$/);
+    const sheet = page.getByTestId('session-model-picker');
 
     let optionGate: Deferred | null = null;
     await page.route('**/api/sessions/*/options', async (route) => {
@@ -191,7 +191,7 @@ test('配置、归档和停止都在回执后立刻反馈，不被旧画布或�
     });
     await modelButton.click();
     await expect(sheet).toBeVisible();
-    await sheet.getByRole('option').filter({ hasText: 'B' }).first().click();
+    await sheet.getByTestId('session-model-row').filter({ hasText: /^B/ }).click();
     await expect(modelButton).toContainText('切换中…');
     await expect(modelButton).toHaveAttribute('aria-busy', 'true');
     await expect(modelButton).toHaveAttribute('aria-label', /切换中…/);
@@ -217,7 +217,7 @@ test('配置、归档和停止都在回执后立刻反馈，不被旧画布或�
     );
     await modelButton.click();
     await expect(sheet).toBeVisible();
-    await sheet.getByRole('option').filter({ hasText: 'A' }).first().click();
+    await sheet.getByTestId('session-model-row').filter({ hasText: /^A/ }).click();
     await staleAck;
     await expect(modelButton).toHaveAttribute('aria-label', / · B$/);
     await expect(modelButton).not.toContainText('切换中…');

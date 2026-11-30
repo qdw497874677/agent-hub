@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, RequestFailed, type SessionDto } from '../shell/api.ts';
+import { api, RequestFailed, type CanvasDto, type SessionDto, type WorkerInfoDto } from '../shell/api.ts';
 import { useAccount } from '../shell/account-context.ts';
 import { DialogShell, PRIMARY_BUTTON, SECONDARY_BUTTON } from '../shell/dialog-shell.tsx';
 import { projectKeys } from '../shell/query-keys.ts';
 import { resolveWorker, useWorkers } from '../shell/workers.tsx';
 import { newClientMessageId } from './pending-prompt.ts';
-import type { ModelItem } from './model-list.ts';
+import { modelScope } from './model-scope.ts';
+import type { SessionModelScope } from './session-model-picker.tsx';
 
 // A failed write must block submission: otherwise a reload can silently lose the
 // only idempotency key. Values are scoped to the signed-in account and tab.
@@ -34,12 +35,29 @@ const refusalAdvice = {
   conflict: '请检查目标 Agent、模型和会话状态，或返回来源会话。'
 } as const;
 
-export function useHandoffCandidates(session: SessionDto, projectId: string): { items: ModelItem[]; note: string; choose: (value: string) => void; dialog: ReactNode } {
+type Target = { agentId: string; model: string; requestId: string };
+type AgentOffer = NonNullable<WorkerInfoDto['agentModels']>[number];
+const HANDOFF_ACTION = '新建会话，带上下文继续';
+
+function agentBlock(worker: WorkerInfoDto | undefined, agent: AgentOffer | undefined): string | undefined {
+  if (worker?.state !== 'online') return '当前机器离线或不可用';
+  if (worker.capabilities && !worker.capabilities.includes('sessions')) return '当前机器未获准运行会话';
+  if (!agent) return '此 Agent 已不在当前机器的清单中';
+  if (!agent.nativeHandoff) return '此 Agent 暂不支持交接，或需要更新 Worker';
+  if (agent.readiness?.state !== 'ready' || agent.readiness.check?.ok === false) return '这台机器尚未确认此 Agent 可用';
+  if (!agent.models.some((model) => model && modelScope(model).kind === 'native')) return '此 Agent 尚无可交接的本机模型；Hub 提供商模型不支持跨 Agent 交接';
+  return undefined;
+}
+
+export function useHandoffCandidates(session: SessionDto, projectId: string, conflict?: string): { alternatives: SessionModelScope[]; note: string; dialog: ReactNode } {
   const workers = useWorkers();
   const account = useAccount();
   const worker = resolveWorker(workers.list, session.workerId);
   const queryClient = useQueryClient();
-  const [target, setTarget] = useState<{ agentId: string; model: string; requestId: string } | null>(null);
+  const canvas = queryClient.getQueryData<CanvasDto>(projectKeys.canvas(projectId));
+  const task = canvas?.tasks.find((item) => item.id === session.taskId);
+  const workspace = canvas?.workspaces.find((item) => item.id === session.workspaceId);
+  const [target, setTarget] = useState<Target | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const lock = useRef(false);
@@ -49,35 +67,50 @@ export function useHandoffCandidates(session: SessionDto, projectId: string): { 
   if (activeScope.current !== scope) { activeScope.current = scope; scopeVersion.current += 1; }
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  const candidates = (worker?.agentModels ?? []).filter((agent) => agent.agentId !== session.agentId);
-  const items = candidates.flatMap((agent) => agent.models.map((model) => ({
-    value: `handoff:${encodeURIComponent(agent.agentId)}:${encodeURIComponent(model)}`,
-    label: `${agent.agentId} · ${model}`,
-    group: `换 Agent · ${agent.agentId}`,
-    keywords: [agent.agentId, model],
-    description: worker?.state !== 'online' ? '当前机器离线' : agent.nativeHandoff !== true ? '此 Agent 暂不支持交接，或需要更新 Worker' : agent.readiness?.state !== 'ready' ? '这台机器尚未确认此 Agent 可用' : session.taskId === null || !session.workerId || !session.workspaceId || session.groupId || session.parentSessionId || session.kind === 'side' ? '仅支持有明确机器和单工作区的普通任务会话' : '新建会话，带上下文继续',
-    disabled: worker?.state !== 'online' || agent.nativeHandoff !== true || agent.readiness?.state !== 'ready' || session.taskId === null || !session.workerId || !session.workspaceId || !!session.groupId || !!session.parentSessionId || session.kind === 'side'
-  })));
-  const choose = (value: string) => {
-    const candidate = items.find((item) => item.value === value && !item.disabled);
-    if (!candidate) return;
-    const [, agent, model] = value.split(':');
-    if (!agent || !model) return;
-    const agentId = decodeURIComponent(agent), modelId = decodeURIComponent(model);
-    const key = account && storageKey(account.id, 'reservation', session.id, agentId, modelId);
+  const sourceBlock = !account ? '无法确认当前账号的访问权限' : workers.failed ? '无法读取当前机器的 Agent 和模型'
+    : !session.taskId || !session.workerId || !session.workspaceId || session.groupId || session.parentSessionId || session.kind === 'side'
+      || task?.archivedAt != null || task?.status === 'abandoned' || workspace?.groupId
+      ? '仅支持有明确机器和单工作区的普通任务会话'
+      : workspace && !['ready', 'kept'].includes(workspace.state) ? '工作空间尚未准备好' : conflict;
+  const latestSourceBlock = useRef(sourceBlock);
+  latestSourceBlock.current = sourceBlock;
+  const choose = (agentId: string, model: string) => {
+    const key = account && storageKey(account.id, 'reservation', session.id, agentId, model);
     const previous = key ? stored<{ requestId?: unknown }>(key) : undefined;
-    const next = { agentId, model: modelId, requestId: typeof previous?.requestId === 'string' ? previous.requestId : newClientMessageId() };
-    setTarget(next);
+    setTarget({ agentId, model, requestId: typeof previous?.requestId === 'string' ? previous.requestId : newClientMessageId() });
     setError(null);
   };
+  const candidates = (worker?.agentModels ?? []).filter((agent) => agent.agentId !== session.agentId);
+  const alternatives: SessionModelScope[] = candidates.map((agent) => {
+    const unavailable = agentBlock(worker, agent) ?? sourceBlock;
+    return {
+      id: agent.agentId,
+      label: canvas?.agents.find((item) => item.id === agent.agentId)?.label ?? agent.agentId,
+      note: unavailable ?? `当前会话不能更换 Agent；${HANDOFF_ACTION}。`,
+      unavailable: !!unavailable,
+      rows: [...new Set(agent.models)].filter((model) => model && modelScope(model).kind === 'native').map((model) => ({
+        id: model, label: model, source: '本机', detail: HANDOFF_ACTION, unavailable,
+        newSession: !unavailable, select: () => { if (!unavailable) choose(agent.agentId, model); }
+      }))
+    };
+  }).sort((left, right) => Number(left.unavailable) - Number(right.unavailable));
+  const blocked = target ? agentBlock(worker, candidates.find((agent) => agent.agentId === target.agentId && agent.models.includes(target.model))) ?? sourceBlock : undefined;
   const confirm = async () => {
-    if (!target || lock.current) return;
+    if (!target || blocked || lock.current) return;
     const version = scopeVersion.current;
     const isCurrent = () => mounted.current && scopeVersion.current === version;
     lock.current = true;
     setBusy(true);
     setError(null);
     try {
+      // A recent catalog result is only browse evidence: recheck before the
+      // write, and leave authorization and reservation to the existing route.
+      const refreshed = await api.workers().catch(() => null);
+      if (!isCurrent()) return;
+      const freshWorker = refreshed && resolveWorker(refreshed, session.workerId);
+      const matches = freshWorker ? (freshWorker.agentModels ?? []).filter((agent) => agent.agentId === target.agentId && agent.models.includes(target.model)) : [];
+      const unavailable = latestSourceBlock.current ?? (refreshed === null ? '无法重新核对当前机器，请稍后再次确认。' : agentBlock(freshWorker || undefined, matches.length === 1 ? matches[0] : undefined));
+      if (unavailable) { setError(unavailable); return; }
       const key = account && storageKey(account.id, 'reservation', session.id, target.agentId, target.model);
       if (!key || !save(key, { requestId: target.requestId })) {
         setError('无法在此标签页保存请求编号，暂不能创建会话。请检查浏览器存储设置。');
@@ -105,12 +138,12 @@ export function useHandoffCandidates(session: SessionDto, projectId: string): { 
       <p>来源 Agent：{session.agentId}。保留原会话和草稿，在同一台机器、同一工作区新建会话；不会中断原会话或自动发送。</p>
       <p>机器：{worker?.label ?? '未知'} · 工作区：{session.workspaceId ?? '未知'}</p>
       <p>首条消息可携带可确认出处的部分对话。旧附件、工具状态、审批、原生会话和选项不会迁移；不会增加访问权限。工作目录相同不代表文件隔离。</p>
-      {error ? <p role="alert" className="text-rust">{error}</p> : null}
-      <div className="flex flex-wrap justify-end gap-2"><button className={SECONDARY_BUTTON} disabled={busy} onClick={() => setTarget(null)}>取消</button><button className={PRIMARY_BUTTON} disabled={busy} onClick={() => void confirm()}>{busy ? '正在确认…' : error ? '再次确认' : '确认新建会话'}</button></div>
+      {error || blocked ? <p role="alert" className="text-rust">{blocked ?? error}</p> : null}
+      <div className="flex flex-wrap justify-end gap-2"><button className={SECONDARY_BUTTON} disabled={busy} onClick={() => setTarget(null)}>取消</button><button className={PRIMARY_BUTTON} disabled={busy || !!blocked} onClick={() => void confirm()}>{busy ? '正在确认…' : error ? '再次确认' : '确认新建会话'}</button></div>
     </div>
   </DialogShell> : null;
-  const note = workers.loading ? '正在读取当前机器的 Agent 和模型…' : workers.failed ? '无法读取当前机器的 Agent 和模型' : !worker ? '无法确认当前会话所在机器' : !worker.agentModels ? '当前机器尚未提供 Agent 模型清单' : '换 Agent 会新建会话，需另行确认。';
-  return { items, note, choose, dialog };
+  const note = workers.loading ? '正在读取当前机器的 Agent 和模型…' : workers.failed ? '无法读取当前机器的 Agent 和模型' : !worker ? '无法确认当前会话所在机器' : worker.state !== 'online' ? '当前机器离线' : !worker.agentModels ? '当前机器尚未提供 Agent 模型清单' : sourceBlock ?? (alternatives.length === 0 ? '这台机器没有其他可浏览的 Agent' : '换 Agent 会新建会话，需另行确认。');
+  return { alternatives, note, dialog };
 }
 
 type FirstAttempt = { clientMessageId: string; withHistory: boolean; salt: string; digest: string | null };

@@ -100,8 +100,9 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`/#/p/${project.id}/focus/${session.id}`);
     await page.getByTestId('session-model-trigger').click();
-    await expect(page.getByRole('dialog', { name: '选择模型' }).getByTestId('new-session-with-model')).toHaveCount(0);
-    await page.getByRole('button', { name: '取消' }).click();
+    const picker = page.getByTestId('session-model-picker');
+    await expect(picker.getByTestId('new-session-with-model')).toHaveCount(0);
+    await picker.getByRole('button', { name: '关闭', exact: true }).click();
 
     // Hub 模型与本机模型并存时，把不能原地切换的原因留在选择器里。
     const seeded = await page.request.post('/api/providers', {
@@ -238,7 +239,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     const crossSource = page.getByTestId('new-session-with-model').filter({ hasText: 'scope1' });
     await expect(crossSource).toContainText('不同来源，不能在当前会话切换');
     if (SHOTS) await page.screenshot({ path: join(SHOTS, 'mobile-model-note.png') });
-    await page.getByRole('button', { name: '取消' }).click();
+    await picker.getByRole('button', { name: '关闭', exact: true }).click();
     await expect(crossSource).toHaveCount(0);
 
     // —— 320：一格也不横向溢出，入口还在
@@ -263,7 +264,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     await expect(page.getByTestId('hub-switch-note')).toHaveCount(0);
     await page.getByTestId('session-model-trigger').click();
     await expect(crossSource).toBeVisible();
-    await page.getByRole('button', { name: '取消' }).click();
+    await picker.getByRole('button', { name: '关闭', exact: true }).click();
     await page.setViewportSize({ width: 1440, height: 900 });
     await expect(hint).toHaveAttribute('data-stage', 'runtime');
     if (SHOTS) await page.screenshot({ path: join(SHOTS, 'mobile-signal-1280.png') });

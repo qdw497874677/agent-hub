@@ -58,7 +58,7 @@ async function expectAligned(row: Locator, label: string, touch: boolean, compac
     expect(b.left + b.width, `${label}：${b.name} 没超出底栏右边`).toBeLessThanOrEqual(rowBox.right + 1);
   }
   if (touch) for (const b of options) expect(Math.abs(b.height - 44), `${label}：${b.name} 是 44px 触屏目标`).toBeLessThanOrEqual(0.5);
-  const model = boxes.find((b) => b.name.startsWith('模型：'));
+  const model = boxes.find((b) => b.name.startsWith('Agent 与模型：'));
   const effort = boxes.find((b) => b.name === '思考强度');
   const agent = boxes.find((b) => b.name === 'Agent');
   expect(model, `${label}：当前会话的模型选择器存在`).toBeDefined();
@@ -80,7 +80,7 @@ async function exercise(page: Page, scope: Locator, label: string, touch: boolea
   if (SHOTS) await page.screenshot({ path: join(SHOTS, `${label.replace(/\s+/g, '-')}.png`) });
   const compact = (page.viewportSize()?.width ?? 0) < 768;
   await expectAligned(row, label, touch, compact);
-  await expect(row.getByRole('button', { name: /^模型：.+ · .+$/ })).toBeVisible();
+  await expect(row.getByRole('button', { name: /^Agent 与模型：.+ · .+$/ })).toBeVisible();
   if (compact) {
     await expect(row.getByTestId('session-model-trigger')).toContainText('glm-5.3-flash');
     await expect(row.getByRole('combobox', { name: 'Agent', exact: true })).toHaveCount(0);
@@ -155,7 +155,8 @@ for (const mode of [{ name: '320px 触屏', w: 320, h: 700, touch: true }, { nam
           await expect(details).toBeFocused();
 
           await actions.click();
-          await expect(menu.getByTestId('agent-handoff-trigger')).toBeVisible();
+          await expect(menu.getByTestId('session-side-open')).toBeVisible();
+          await expect(menu.getByTestId('agent-handoff-trigger')).toHaveCount(0);
           await page.keyboard.press('Escape');
           await expect(actions).toBeFocused();
           await page.keyboard.press('Escape');

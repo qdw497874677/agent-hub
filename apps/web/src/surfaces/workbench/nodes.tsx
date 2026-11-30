@@ -353,7 +353,8 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
   const queueReason = startupState === 'offline' ? 'offline' : startupState === 'starting' ? 'starting' : startupState === 'failed' || startupState === 'upgrade_required' ? 'blocked' : undefined;
   // 排队 / 发送中 / 未送达的用户消息只在原处淡一点、多一个圆点，不搬家：
   // 以前它们被抽到 composer 上方的独立区块，一条消息会来回跳三次。
-  const timeline = cardBlocks(markQueued(blocks, heldPromptSeqs(deliveriesBySeq)));
+  const held = heldPromptSeqs(deliveriesBySeq);
+  const timeline = cardBlocks(markQueued(blocks, held));
   const uncertainSeqs = new Set([...deliveriesBySeq.values()]
     .filter((item) => uncertainSending(item, live?.uncertainDeliveryIds ?? []))
     .map((item) => item.seq));
@@ -545,6 +546,9 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
             projectId={projectId}
             sessionId={session.id}
             agentLabel={agentLabel}
+            handoffConflict={live?.uncertainDeliveryIds?.length || delivery.pending.some((item) => item.state === 'unknown')
+              ? '有消息送达结果待核对，暂不能交接'
+              : waitingForReply(live, status) || delivery.pending.length || held.size ? '有进行中或待送达的消息，暂不能交接' : undefined}
             options={sessionOptions.options}
             values={session.options}
             onChange={(optionId, value) => session.optionSpec.find((option) => option.id === optionId)?.category === 'model'

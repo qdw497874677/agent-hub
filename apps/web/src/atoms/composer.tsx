@@ -39,6 +39,7 @@ interface Props {
   readonly allowOfflineSend?: boolean;
   /** agent 自己报上来的可调项（模型、思考强度、模式…），原样渲染。 */
   readonly onChangeOption: (optionId: string, value: string | boolean) => void | Promise<unknown>;
+  readonly handoffConflict?: string;
   /** 这个 agent 收不收附件：denied 时按钮灰掉并说原因，limited 时提示怎么降级。 */
   readonly capability: CapabilityDto;
   /** `/` 命令面板里能选的动作。 */
@@ -75,6 +76,7 @@ export function Composer({
   large = false,
   allowOfflineSend = false,
   onChangeOption,
+  handoffConflict,
   capability,
   commands,
   projectId,
@@ -508,6 +510,7 @@ export function Composer({
               options={sessionOptions.options}
               values={session.options}
               onChange={onChangeOption}
+              handoffConflict={handoffConflict}
               compact
               mobileLayout
             />

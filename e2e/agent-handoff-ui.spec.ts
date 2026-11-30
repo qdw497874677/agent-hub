@@ -4,12 +4,14 @@ import { join } from 'node:path';
 import { test, expect } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
-import { showSessionHandoff } from './session-composer-controls.ts';
+import { showSessionAgent } from './session-composer-controls.ts';
 
 test.afterAll(() => stopFakeWorker());
 
 for (const width of [1280, 390]) {
-  test(`交接确认、首条与来源 ${width}px`, async ({ page, baseURL }) => {
+  test.describe(`${width}px`, () => {
+  if (width < 640) test.use({ isMobile: true, hasTouch: true, deviceScaleFactor: 2 });
+  test(`交接确认、首条与来源 ${width}px`, async ({ page, baseURL }, testInfo) => {
     test.setTimeout(120_000);
     await page.setViewportSize({ width, height: 844 });
     await loginByApi(page);
@@ -24,19 +26,26 @@ for (const width of [1280, 390]) {
       expect(response.ok(), await response.text()).toBeTruthy();
       const source = await response.json() as { id: string };
       const target = `${source.id}-handoff`;
-      let made = false, accepted = false, completed = false;
+      let made = false, accepted = false, completed = false, historyAvailable = false;
       let startup: 'pending' | 'claimed' | 'ready' | 'failed' | 'unknown' = 'pending';
-      let holdMetadata = false, historyAvailable = false;
-      let releaseMetadata: (() => void) | undefined;
+      let unavailableWorkerReads: Promise<void> | undefined;
+      let holdMetadata: Promise<void> | undefined;
+      let heldMetadataReads = 0;
       const creates: any[] = [], firsts: any[] = [], ordinary: string[] = [];
       await page.route('**/api/workers', async (route) => {
+        const unavailable = unavailableWorkerReads;
         const result = await route.fetch();
         const workers = await result.json();
         const worker = workers.find((w: any) => w.workerId === workerId);
-        worker.agentModels = [...(worker.agentModels ?? []), { agentId: 'other-agent', models: ['other/model'], defaultModel: 'other/model', readiness: { state: 'ready' }, nativeHandoff: true }, { agentId: 'old-agent', models: ['old/model'], readiness: { state: 'ready' } }];
+        if (unavailable) await unavailable;
+        worker.agentModels = [...(worker.agentModels ?? []), { agentId: 'other-agent', models: ['other/model', 'other/fast', 'hub-nova/not-native'], defaultModel: 'other/model', readiness: unavailable ? { state: 'unavailable', reason: 'fixture' } : { state: 'ready' }, nativeHandoff: true }, { agentId: 'old-agent', models: ['old/model'], defaultModel: 'old/model', readiness: { state: 'ready' } }];
         await route.fulfill({ response: result, json: workers });
       });
-      const patchSource = (session: any) => ({ ...session, optionSpec: [{ id: 'model', label: '模型', category: 'model', kind: 'select', current: 'native/a', choices: [{ kind: 'value', value: { value: 'native/a', label: 'native/a' } }] }] });
+      const patchSource = (session: any) => ({ ...session, optionSpec: [{ id: 'model', label: '模型', category: 'model', kind: 'select', current: 'native/a', choices: [
+        { kind: 'value', value: { value: 'native/a', label: 'Lumen R2' } },
+        { kind: 'value', value: { value: 'native/fast', label: 'Lumen Fast' } },
+        { kind: 'value', value: { value: 'hub-nova/lumen-2', label: 'Lumen R2' } }
+      ] }] });
       await page.route(`**/api/projects/${project.id}/canvas`, async (route) => {
         const result = await route.fetch();
         const body = await result.json();
@@ -56,7 +65,10 @@ for (const width of [1280, 390]) {
           await route.fulfill({ json: { sessionId: target } });
           return;
         }
-        if (id === target && holdMetadata) await new Promise<void>((resolve) => { releaseMetadata = resolve; });
+        if (id === target && holdMetadata) {
+          heldMetadataReads += 1;
+          await holdMetadata;
+        }
         await route.fulfill({ json: { handoff: id === target ? { sourceSessionId: source.id, firstAccepted: accepted, ...(completed ? { firstCompleted: true } : {}), startup, historyAvailable } : null } }).catch(() => {});
       });
       await page.route(`**/api/sessions/${target}/agent-handoff/first`, async (route) => {
@@ -71,33 +83,111 @@ for (const width of [1280, 390]) {
       await page.goto(`/#/p/${project.id}/focus/${source.id}`);
       const draft = page.getByLabel('发送消息');
       await draft.fill('原会话草稿');
-      const openPicker = async () => (await showSessionHandoff(page, width < 640)).click();
-      await openPicker();
-      const pickerDialog = page.getByRole('dialog', { name: '选择要换的 Agent' });
-      const unsupported = pickerDialog.getByRole('option', { name: /old-agent.*old\/model/ }).last();
-      await expect(unsupported).toHaveAttribute('aria-disabled', 'true');
+      const trigger = page.getByTestId('session-model-trigger');
+      const pickerDialog = page.getByRole('dialog', { name: '选择 Agent 与模型' });
+      const search = pickerDialog.getByRole('searchbox');
+      await trigger.click();
+      if (width < 640) {
+        await expect(pickerDialog).toHaveAttribute('aria-modal', 'true');
+        await expect(search).not.toBeFocused();
+      } else {
+        await expect(pickerDialog).not.toHaveAttribute('aria-modal');
+        await expect(search).toBeFocused();
+      }
+      await expect(pickerDialog.getByRole('button', { name: /Lumen R2.*本机 · native.*native\/a.*当前/ })).toBeVisible();
+      await expect(pickerDialog.getByRole('button', { name: /Lumen R2.*Hub · hub-nova.*hub-nova\/lumen-2/ })).toBeVisible();
+      await search.fill('hub · hub-nova');
+      await expect(pickerDialog.getByRole('list').getByRole('button')).toHaveCount(1);
+      await pickerDialog.getByRole('button', { name: '清空', exact: true }).click();
+      await search.fill('native/fast');
+      await expect(pickerDialog.getByRole('list').getByRole('button')).toHaveCount(1);
+      await search.fill('other/model');
+      await expect(pickerDialog.getByRole('status').filter({ hasText: '没有匹配的模型' })).toBeVisible();
+      await pickerDialog.getByRole('button', { name: '清空搜索' }).click();
+      await expect(search).toBeFocused();
+      await page.screenshot({ path: testInfo.outputPath(`picker-${width}.png`) });
+      await search.fill('native');
+      await showSessionAgent(page, 'old-agent');
+      await expect(search).toHaveValue('');
+      await expect(search).toHaveAccessibleName('搜索 old-agent 的模型');
+      const unsupported = pickerDialog.getByRole('button', { name: /old\/model/ });
+      await expect(unsupported).toBeDisabled();
       await expect(unsupported).toContainText('暂不支持交接');
-      await pickerDialog.getByRole('option', { name: /other-agent.*other\/model/ }).last().click();
+      await unsupported.focus();
+      await page.keyboard.press('Enter');
+      await expect(pickerDialog).toBeVisible();
+      const openPicker = () => showSessionAgent(page, 'other-agent');
+      const model = pickerDialog.getByRole('button', { name: /other\/model.*新建会话，带上下文继续/ });
+      await openPicker();
+      await expect(pickerDialog.getByTestId('session-model-current')).toContainText('Lumen R2');
+      await expect(pickerDialog.getByText('hub-nova/not-native')).toHaveCount(0);
+      await page.screenshot({ path: testInfo.outputPath(`picker-cross-agent-${width}.png`) });
+      const shortHeight = width < 640 ? 340 : 360;
+      await page.setViewportSize({ width, height: shortHeight });
+      await search.fill('other/model');
+      await expect(model).toBeVisible();
+      await pickerDialog.getByRole('button', { name: '清空', exact: true }).focus();
+      await page.keyboard.press('Tab');
+      await expect(model).toBeFocused(); // The scrollable list keeps keyboard focus in sight.
+      const panelBounds = (await pickerDialog.boundingBox())!;
+      const closeBounds = (await pickerDialog.getByRole('button', { name: '关闭', exact: true }).boundingBox())!;
+      expect(panelBounds.x).toBeGreaterThanOrEqual(0);
+      expect(panelBounds.x + panelBounds.width).toBeLessThanOrEqual(width + 1);
+      expect(panelBounds.y).toBeGreaterThanOrEqual(0);
+      expect(panelBounds.y + panelBounds.height).toBeLessThanOrEqual(shortHeight + 1);
+      expect(closeBounds.height).toBeGreaterThanOrEqual(44);
+      expect((await model.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await expect(model).toBeInViewport();
+      await page.screenshot({ path: testInfo.outputPath(`picker-short-${width}.png`) });
+      await page.keyboard.press('Escape');
+      await expect(trigger).toBeFocused();
+      await expect(pickerDialog).toBeHidden();
+      await page.setViewportSize({ width, height: 844 });
+      expect(creates).toHaveLength(0);
+      expect(firsts).toHaveLength(0);
+      await expect(draft).toHaveValue('原会话草稿');
+      await openPicker();
+      await model.click();
       await expect(page.getByTestId('handoff-confirm')).toContainText('同一台机器、同一工作区');
+      expect(creates).toHaveLength(0);
       await page.getByTestId('handoff-confirm').getByRole('button', { name: '取消' }).click();
+      await expect(trigger).toBeFocused();
       expect(creates).toHaveLength(0);
       await expect(draft).toHaveValue('原会话草稿');
       await openPicker();
-      await pickerDialog.getByRole('option', { name: /other-agent.*other\/model/ }).last().click();
+      await model.click();
+      // Keep polling from changing the rendered offer before confirmation starts.
+      const workerReads = Promise.withResolvers<void>();
+      unavailableWorkerReads = workerReads.promise;
+      const confirmation = page.getByTestId('handoff-confirm');
+      try {
+        await confirmation.getByRole('button', { name: '确认新建会话' }).click();
+        await expect(confirmation.getByRole('button', { name: '正在确认…' })).toBeDisabled();
+      } finally {
+        workerReads.resolve();
+      }
+      await expect(confirmation.getByRole('button', { name: '再次确认' })).toBeVisible();
+      await expect(confirmation).toContainText('尚未确认此 Agent 可用');
+      expect(creates).toHaveLength(0);
+      unavailableWorkerReads = undefined;
+      await confirmation.getByRole('button', { name: '取消' }).click();
+      await openPicker();
+      await model.click();
       await page.getByRole('button', { name: '确认新建会话' }).click();
       await expect(page.getByTestId('handoff-confirm')).toContainText('未能确认是否创建成功');
       await expect(page.getByTestId('handoff-confirm')).not.toContainText('secret network detail');
       await page.reload();
       await openPicker();
-      await pickerDialog.getByRole('option', { name: /other-agent.*other\/model/ }).last().click();
+      await model.click();
       await page.getByRole('button', { name: '确认新建会话' }).click();
       await expect(page.getByTestId('handoff-confirm')).toContainText('未能确认是否创建成功');
       expect(creates[0]).toEqual(creates[1]);
       await page.getByTestId('handoff-confirm').getByRole('button', { name: '取消' }).click();
       await draft.fill('原会话草稿');
       await openPicker();
-      await pickerDialog.getByRole('option', { name: /other-agent.*other\/model/ }).last().click();
-      holdMetadata = true;
+      await model.click();
+      const focusMetadata = Promise.withResolvers<void>();
+      holdMetadata = focusMetadata.promise;
       await page.getByRole('button', { name: '确认新建会话' }).click();
       await expect(page.getByTestId('handoff-confirm')).toContainText('本次创建请求被拒绝');
       await expect(page.getByTestId('handoff-confirm')).not.toContainText('secret backend detail');
@@ -106,8 +196,11 @@ for (const width of [1280, 390]) {
       await expect.poll(() => creates.length).toBe(4);
       expect(creates[0]).toEqual(creates[3]);
       await expect(page.getByText('正在核对会话来源，暂不能发送…')).toBeVisible();
+      await expect.poll(() => heldMetadataReads).toBeGreaterThan(0);
+      expect(firsts).toHaveLength(0);
       expect(ordinary).toHaveLength(0);
-      releaseMetadata?.();
+      holdMetadata = undefined;
+      focusMetadata.resolve();
       const gate = page.getByTestId('handoff-gate');
       await expect(gate).toContainText('没有可用历史');
       await gate.getByLabel('交接后的首条消息').fill('目标首条');
@@ -117,7 +210,6 @@ for (const width of [1280, 390]) {
       await expect(gate).toContainText('不会自动重发');
       const storage = await page.evaluate(() => JSON.stringify(sessionStorage));
       expect(storage).not.toContain('目标首条');
-      holdMetadata = false;
       await page.reload();
       await expect(gate).toContainText('刷新后请重新输入');
       await gate.getByLabel('交接后的首条消息').fill('不同内容');
@@ -160,14 +252,15 @@ for (const width of [1280, 390]) {
       completed = false;
       startup = 'pending';
       historyAvailable = true;
-      holdMetadata = true;
-      releaseMetadata = undefined;
+      const canvasMetadata = Promise.withResolvers<void>();
+      holdMetadata = canvasMetadata.promise;
+      heldMetadataReads = 0;
       await page.goto(`/#/p/${project.id}/canvas`);
       await page.reload();
       await expect(page.getByText('正在核对会话来源，暂不能发送…').first()).toBeVisible();
-      await expect.poll(() => releaseMetadata !== undefined).toBe(true);
-      holdMetadata = false;
-      releaseMetadata?.();
+      await expect.poll(() => heldMetadataReads).toBeGreaterThan(0);
+      holdMetadata = undefined;
+      canvasMetadata.resolve();
       const cardGate = page.getByTestId('handoff-gate');
       await expect(cardGate.getByLabel('携带可用历史')).toBeChecked();
       await expect(cardGate).toContainText('历史可能截短或省略');
@@ -184,5 +277,6 @@ for (const width of [1280, 390]) {
       expect(firsts).toHaveLength(4);
       expect(creates).toHaveLength(4);
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   });
 }

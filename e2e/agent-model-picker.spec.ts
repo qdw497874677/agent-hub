@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect } from '@playwright/test';
 import { loginByApi } from './login.ts';
-import { hideSessionOptions, showSessionHandoff, showSessionOptions } from './session-composer-controls.ts';
+import { hideSessionOptions, showSessionAgent, showSessionOptions } from './session-composer-controls.ts';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
 
 test.afterAll(() => stopFakeWorker());
@@ -19,13 +19,26 @@ for (const width of [1280, 390]) {
     const headers = { origin: baseURL!, 'x-hub-csrf': csrf };
     const workerId = await ensureFakeWorker(page, baseURL!);
     const dir = mkdtempSync(join(tmpdir(), 'agent-model-'));
+    let releaseRead: (() => void) | undefined;
+    let release: (() => void) | undefined;
     try {
       const project = await (await page.request.post('/api/projects', { data: { name: `Agent 模型 ${width} ${Date.now()}`, rootPath: dir, workerId }, headers })).json() as { id: string };
       const task = await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '模型选择' }, headers })).json() as { id: string };
       const created = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId: 'fakeacp', model: '' }, headers });
       expect(created.ok(), await created.text()).toBeTruthy();
       const session = await created.json() as { id: string };
-      await page.route('**/api/sessions/*/agent-handoff', async (route) => route.fulfill({ json: { handoff: null } }));
+      const writes: string[] = [];
+      page.on('request', (request) => {
+        const path = new URL(request.url()).pathname;
+        if (request.method() === 'POST' && /\/api\/sessions\/(derive|[^/]+\/(options|prompt|agent-handoff))$/.test(path)) writes.push(path);
+      });
+      await page.route('**/api/workers', async (route) => {
+        const result = await route.fetch();
+        const workers = await result.json();
+        const worker = workers.find((candidate: { workerId: string }) => candidate.workerId === workerId);
+        worker.agentModels = [...(worker.agentModels ?? []), { agentId: 'another-acp', models: ['other/model'], defaultModel: 'other/model', readiness: { state: 'ready' }, nativeHandoff: true }];
+        await route.fulfill({ response: result, json: workers });
+      });
       let current = 'local/a';
       let saved = 'local/a';
       let effort = 'low';
@@ -45,7 +58,6 @@ for (const width of [1280, 390]) {
       });
       let reads = 0;
       let holdRead = false;
-      let releaseRead: (() => void) | undefined;
       await page.route(new RegExp(`/api/sessions/${session.id}$`), async (route) => {
         reads++;
         const result = await route.fetch();
@@ -57,7 +69,6 @@ for (const width of [1280, 390]) {
         await route.fulfill({ response: result, json: body }).catch(() => {});
       });
       let mode: 'delayed' | 'saved' | 'unconfirmed' | 'rejected' | 'mismatch' | 'stale' = 'delayed';
-      let release: (() => void) | undefined;
       let posts = 0;
       await page.route(`**/api/sessions/${session.id}/options`, async (route) => {
         const request = route.request().postDataJSON();
@@ -103,28 +114,36 @@ for (const width of [1280, 390]) {
       await expect(page.getByRole('combobox', { name: '模式 Agent' })).toBeVisible();
       await hideOptions();
       await picker.click();
-      const dialog = page.getByRole('dialog', { name: '选择模型' });
+      const dialog = page.getByRole('dialog', { name: '选择 Agent 与模型' });
       await expect(dialog.getByTestId('session-model-current')).toContainText('当前会话：');
       await expect(dialog).toContainText('本机 · local');
       await expect(dialog).toContainText('Hub · hub-demo');
-      await expect(dialog.getByRole('option', { name: /hub-demo\/c.*用此模型新开会话/ })).toBeVisible();
-      await expect(dialog.getByRole('button', { name: '换 Agent', exact: true })).toHaveCount(0);
-      await dialog.getByRole('button', { name: '取消' }).click();
+      await expect(dialog.getByRole('button', { name: /hub-demo\/c.*用此模型新开会话/ })).toBeVisible();
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
       await expect(picker).toBeFocused();
-      await expect(await showSessionHandoff(page, compact)).toBeVisible();
+      await picker.click();
+      await dialog.getByRole('button', { name: /local\/a.*当前/ }).click();
+      await expect(picker).toBeFocused();
+      await picker.click();
       await page.keyboard.press('Escape');
-      expect(posts).toBe(0);
+      await expect(picker).toBeFocused();
+      expect(writes).toEqual([]);
       await expect(draft).toHaveValue('保留草稿');
       await picker.click();
-      const search = dialog.getByPlaceholder('搜索模型或提供方…');
+      const search = dialog.getByRole('searchbox');
       if (width < 640) await expect(search).not.toBeFocused();
       else await expect(search).toBeFocused();
       await search.fill('local/b');
-      await dialog.getByRole('option', { name: /local\/b/ }).click();
+      await dialog.getByRole('button', { name: /local\/b/ }).click();
       const notice = page.getByTestId('option-feedback').filter({ hasText: '模型：' });
       await expect(notice).toHaveAttribute('data-state', 'pending');
       await expect(picker).toContainText('a');
       await expect(draft).toHaveValue('保留草稿');
+      await picker.click();
+      await expect(dialog.getByTestId('session-model-current')).toContainText('local/a');
+      await expect(dialog).toContainText('正在切换：local/b');
+      await expect(dialog.getByRole('button', { name: /local\/b/ })).toBeDisabled();
+      await page.keyboard.press('Escape');
       holdRead = true;
       release?.();
       await expect(notice).toHaveAttribute('data-state', 'confirmed');
@@ -139,7 +158,7 @@ for (const width of [1280, 390]) {
       await hideOptions();
       mode = 'saved';
       await picker.click();
-      await dialog.getByRole('option', { name: /local\/a/ }).last().click();
+      await dialog.getByRole('button', { name: /local\/a/ }).click();
       await expect(notice).toHaveAttribute('data-state', 'saved');
       await expect(notice).toContainText('供下次启动使用');
       await expect(picker).toContainText('b');
@@ -162,13 +181,13 @@ for (const width of [1280, 390]) {
       await expect(picker).toContainText('b');
       mode = 'rejected';
       await picker.click();
-      await dialog.getByRole('option', { name: /local\/a/ }).last().click();
+      await dialog.getByRole('button', { name: /local\/a/ }).click();
       await expect(notice).toHaveAttribute('data-state', 'rejected');
       await expect(picker).toContainText('b');
       mode = 'stale';
       release = undefined;
       await picker.click();
-      await dialog.getByRole('option', { name: /local\/a/ }).last().click();
+      await dialog.getByRole('button', { name: /local\/a/ }).click();
       await expect.poll(() => release !== undefined).toBe(true);
       await page.goto(`/#/p/${project.id}/canvas`);
       await page.goto(`/#/p/${project.id}/focus/${session.id}`);
@@ -181,8 +200,18 @@ for (const width of [1280, 390]) {
       await hideOptions();
       mode = 'mismatch';
       await picker.click();
-      await dialog.getByRole('option', { name: /local\/a/ }).last().click();
+      await dialog.getByRole('button', { name: /local\/a/ }).click();
       await expect(notice).toHaveAttribute('data-state', 'unconfirmed');
+      await picker.click();
+      await expect(dialog.getByTestId('session-model-current')).toContainText('local/b');
+      await expect(dialog).toContainText('未确认的切换：local/a');
+      await expect(dialog.getByRole('button', { name: /local\/a/ })).toBeDisabled();
+      await showSessionAgent(page, 'another-acp');
+      const other = dialog.getByRole('button', { name: /other\/model/ });
+      await expect(other).toBeDisabled();
+      await expect(other).toContainText('当前模型切换结果未确认');
+      expect(writes.some((path) => path.endsWith('/agent-handoff'))).toBe(false);
+      await page.keyboard.press('Escape');
       const beforeReads = reads;
       const beforePosts = posts;
       await page.getByRole('button', { name: '重新查看设置' }).click();
@@ -195,13 +224,16 @@ for (const width of [1280, 390]) {
       const cardPicker = page.getByTestId('session-model-trigger').first();
       await expect(cardPicker).toContainText('b');
       await cardPicker.click();
-      await expect(dialog.getByRole('option', { name: /local\/a/ }).last()).not.toHaveAttribute('aria-disabled', 'true');
-      await dialog.getByRole('button', { name: '取消' }).click();
+      await expect(dialog.getByRole('button', { name: /local\/a/ })).toBeEnabled();
+      await dialog.getByRole('button', { name: '关闭', exact: true }).click();
       includeModel = false;
       await page.reload();
       await expect(page.getByTestId('session-model-trigger').first()).toContainText('当前模型未确认');
       // An unknown current model cannot be switched in place, but other advertised Agents may still be offered.
     } finally {
+      releaseRead?.();
+      release?.();
+      await page.unrouteAll({ behavior: 'wait' });
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -246,7 +278,7 @@ for (const width of [1280, 390]) {
       await page.getByLabel('发送消息').fill('原会话草稿');
       const openConfirmation = async () => {
         await page.getByTestId('session-model-trigger').click();
-        const dialog = page.getByRole('dialog', { name: '选择模型' });
+        const dialog = page.getByRole('dialog', { name: '选择 Agent 与模型' });
         await expect(dialog.getByTestId('session-model-current')).toContainText('hub-demo/e2e');
         await expect(dialog.getByTestId('new-session-with-model')).toContainText('用此模型新开会话');
         await dialog.getByTestId('new-session-with-model').click();
@@ -256,6 +288,7 @@ for (const width of [1280, 390]) {
       const confirmation = page.getByTestId('new-model-session-confirm');
       await expect(confirmation).toContainText('原会话和草稿会保留');
       await confirmation.getByRole('button', { name: '取消', exact: true }).click();
+      await expect(page.getByTestId('session-model-trigger')).toBeFocused();
       await expect(page.getByLabel('发送消息')).toHaveValue('原会话草稿');
       expect(writes).toEqual([]);
       await openConfirmation();

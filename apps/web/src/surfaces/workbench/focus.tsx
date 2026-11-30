@@ -6,7 +6,7 @@ import { useDelegations } from '../../shell/delegations.ts';
 import { DelegationOriginBanner, DelegationPanel } from './delegation-panel.tsx';
 import { DelegateDialog } from './delegate-dialog.tsx';
 import { AttentionAutoAck } from '../../atoms/attention.tsx';
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ArtifactDto, AttachmentInputDto, CanvasDto, SessionDto } from '../../shell/api.ts';
 import { api, sessionGroupId, sessionStartupApi } from '../../shell/api.ts';
 import { ChatBlock, Dropdown, MenuItem, WorkGroup, questionOf } from '../../atoms/chat-blocks.tsx';
@@ -67,12 +67,9 @@ import { SessionGroupLine } from './session-group.tsx';
 import { FindInSession } from '../../atoms/find-in-session.tsx';
 import { isTypingTarget } from '../../atoms/find-in-text.ts';
 import { Sheet } from '../../shell/dialog-shell.tsx';
-import { useHandoffCandidates } from '../../atoms/agent-handoff.tsx';
-import { ModelPicker } from '../../atoms/model-picker.tsx';
 import { SessionSwitcher } from './session-switcher.tsx';
 import { useAccount } from '../../shell/account-context.ts';
 import { useScrollPositionStore } from '../../atoms/scroll-position-context.tsx';
-import { HandoffEntryInSessionMenu } from '../../atoms/handoff-entry-context.ts';
 import { workspaceSetup } from './worktree-config.ts';
 
 interface Props {
@@ -178,7 +175,6 @@ export function FocusView({
   const [subagentPath, setSubagentPath] = useState<readonly string[]>([]);
   const subagentTrackRef = useRef<HTMLButtonElement | null>(null);
   const moreRef = useRef<HTMLButtonElement | null>(null);
-  const [mobileHandoffSession, setMobileHandoffSession] = useState<string | null>(null);
   // 这棵会话视图的根：⌘F 只归焦点所在的那一个（画布上可能同时开着几条会话窗口）。
   const viewRef = useRef<HTMLDivElement | null>(null);
   // 会话内搜索条开着没有；查询本身和命中由 FindInSession 自己管。
@@ -938,7 +934,6 @@ export function FocusView({
                   />
                 </MenuGroup> : null}
                 {!narrow || page === 'actions' ? <>
-                {<MenuGroup label="继续会话"><MenuItem title="交给其他 Agent 继续" hint="新建会话，带上下文继续" testId="agent-handoff-trigger" onClick={() => { close(); moreRef.current?.focus(); setMobileHandoffSession(session.id); }} /></MenuGroup>}
                 {!narrow ? <MenuGroup label="会话与显示"><MenuItem title="会话来历" onClick={() => { close(); setProvenanceOpen(true); }} /><MenuItem title="连接会话…" onClick={() => { close(); setLinksOpen(true); }} /><MenuItem title="显示设置…" onClick={() => { close(); setDisplayOpen(true); }} /><MenuItem title="重命名" onClick={() => { close(); startRename(); }} /></MenuGroup> : null}
                 <MenuGroup label="这次会话" className="border-t border-hair md:border-t-0">
                   <MenuItem
@@ -1061,7 +1056,6 @@ export function FocusView({
         </span>
       </header>
       {!narrow && !independentWorkdir && !documentTabs ? <SessionSwitcher canvas={canvas} session={session} compact={false} status={status} lastSeq={live?.lastSeq ?? session.lastSeq} onOpen={onOpenSession} /> : null}
-      {<MobileHandoff key={session.id} session={session} projectId={canvas.project.id} open={mobileHandoffSession === session.id} onClose={() => setMobileHandoffSession(null)} restoreFocusRef={moreRef} />}
       {session.kind === 'side' ? (
         <button
           type="button"
@@ -1459,7 +1453,7 @@ export function FocusView({
               <span className="min-w-0">{envNotice.text}</span>
             </p>
           ) : null}
-          <HandoffEntryInSessionMenu.Provider value><HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
+          <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
             large
             allowOfflineSend
             session={{ ...session, status }}
@@ -1472,6 +1466,9 @@ export function FocusView({
             busy={busy}
             error={error}
             awaiting={turnRunning}
+            handoffConflict={live?.uncertainDeliveryIds?.length || delivery.pending.some((item) => item.state === 'unknown')
+              ? '有消息送达结果待核对，暂不能交接'
+              : turnRunning || delivery.pending.length || held.size ? '有进行中或待送达的消息，暂不能交接' : undefined}
             onChangeOption={(optionId, value) => session.optionSpec.find((option) => option.id === optionId)?.category === 'model'
               ? run(() => onChangeOption(optionId, value), false)
               : onChangeOption(optionId, value)}
@@ -1479,7 +1476,7 @@ export function FocusView({
             commands={sessionCommands(session, runtimeCommands, forkHint)}
             projectId={canvas.project.id}
             quote={quote}
-          /></HandoffGate></HandoffEntryInSessionMenu.Provider>
+          /></HandoffGate>
         </div>
       </div>
       </div>
@@ -1546,12 +1543,6 @@ function SessionMenuPages({ narrow, children }: { narrow: boolean; children: (pa
     {narrow && page !== 'home' ? <button type="button" role="menuitem" data-testid="session-more-back" className="sticky top-0 z-10 flex min-h-[44px] w-full items-center gap-2 border-b border-hair bg-overlay px-3 text-left text-sub text-secondary hover:text-primary" onClick={() => navigate('home')}>← 返回</button> : null}
     {children(page, navigate)}
   </div>;
-}
-
-/** 手机交接的确认状态跟随来源会话销毁，不覆盖新会话。 */
-function MobileHandoff({ session, projectId, open, onClose, restoreFocusRef }: { session: SessionDto; projectId: string; open: boolean; onClose: () => void; restoreFocusRef: RefObject<HTMLButtonElement | null> }) {
-  const handoff = useHandoffCandidates(session, projectId);
-  return <><ModelPicker label="换 Agent" dialogTitle="选择要换的 Agent" controlledOpen={open} onOpenChange={(next) => { if (!next) onClose(); }} restoreFocusRef={restoreFocusRef} deferPick sessionPicker scope={`handoff:${session.id}`} items={handoff.items} value="" note={handoff.note} onChange={handoff.choose} />{handoff.dialog}</>;
 }
 
 /** 会话在界面上的名字：任务标题 · agent；没有任务的会话只用 agent（不拼出 null）。 */

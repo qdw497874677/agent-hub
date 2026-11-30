@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
-import { showSessionHandoff } from './session-composer-controls.ts';
+import { showSessionAgent } from './session-composer-controls.ts';
 
 // Both aliases are actual ACP descriptors on the same real remote Worker. The
 // startup and prompt files count invocations in the fake ACP process itself.
@@ -57,11 +57,17 @@ for (const width of [1280, 390]) {
         else if (/\/api\/sessions\/[^/]+\/agent-handoff\/first$/.test(url)) firsts.push(request.postDataJSON());
       });
       await page.goto(`/#/p/${project.id}/focus/${source.id}`);
-      const picker = await showSessionHandoff(page, width < 640);
-      await expect(picker).toBeVisible();
-      await picker.click();
-      const dialog = page.getByRole('dialog', { name: '选择要换的 Agent' });
-      await dialog.getByRole('option', { name: /handoffacp.*fake\/m1/ }).last().click();
+      const running = await post<{ deliveryId: string }>(`${sourceApi}/prompt`, { text: 'source busy please-hold:source-busy' });
+      await expect.poll(() => count(join(root, 'hold-source-busy.started'))).toBe(1);
+      const dialog = await showSessionAgent(page, 'handoffacp');
+      const unavailable = dialog.getByRole('button', { name: /fake\/m1/ });
+      await expect(unavailable).toBeDisabled();
+      await expect(unavailable).toContainText('有进行中或待送达的消息');
+      expect(reservations).toHaveLength(0);
+      writeFileSync(join(root, 'hold-source-busy.go'), 'go\n');
+      await expect.poll(async () => (await get<Entry[]>(`${sourceApi}/events`)).some(({ event }) => event.kind === 'ended' && event.deliveryId === running.deliveryId && event.outcome === 'done')).toBe(true);
+      await expect(unavailable).toBeEnabled();
+      await unavailable.click();
       await expect(page.getByTestId('handoff-confirm')).toContainText('同一台机器、同一工作区');
       await page.getByRole('button', { name: '确认新建会话' }).click();
       const gate = page.getByTestId('handoff-gate');

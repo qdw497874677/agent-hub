@@ -11,8 +11,12 @@ export async function hideSessionOptions(scope: Page | Locator): Promise<void> {
   if (await trigger.getAttribute('aria-expanded') === 'true') await trigger.click();
 }
 
-export async function showSessionHandoff(page: Page, compact: boolean): Promise<Locator> {
-  await page.getByTestId('session-more-trigger').click();
-  if (compact) await page.getByTestId('session-more-actions').click();
-  return page.getByTestId('agent-handoff-trigger');
+export async function showSessionAgent(page: Page, agent: string): Promise<Locator> {
+  const picker = page.getByTestId('session-model-trigger');
+  const dialog = page.getByRole('dialog', { name: '选择 Agent 与模型' });
+  if (await picker.getAttribute('aria-expanded') !== 'true') await picker.click();
+  const scope = dialog.getByRole('group', { name: '浏览 Agent' }).getByRole('button', { name: agent, exact: true });
+  await scope.click();
+  await expect(scope).toHaveAttribute('aria-pressed', 'true');
+  return dialog;
 }

@@ -51,9 +51,11 @@ interface ProviderAssignment { providerId; scope: 'team' | 'project' | 'worker';
 - 不支持该 protocol 的 runtime 置灰并给原因（能力矩阵新增 `hub_providers` 能力：pi/opencode `available`，grok `limited: 私有 GROK_HOME，看不到本机规则/插件`）。
 - 选了 hub 模型 ⇒ `StartSpec.options.model = 'hub-cliproxy/grok-3-mini-fast'` + `StartSpec.providers = [grant]`。按 §8 D3 只下发选中的提供商；换提供商需要重新启动运行时，不是普通模型选项更新。
 
-### 会话模型与换 Agent 分开选择
+### 从会话输入区选择 Agent 与模型
 
-会话里的模型选择器只列当前运行时的模型，明确标出运行时报告的当前值；**换 Agent** 有独立入口。目标由 `(agentId, model)` 表示：OpenCode、Codex 是运行时；本机和 Hub 提供商是各运行时下的模型来源，不能用提供商名称推断运行时。候选以当前机器、模型及权限为准；选择另一运行时不自动换机器或工作目录。参考 [Orca 的模型控件](https://github.com/stablyai/orca/blob/46aae50d7748d7d0f9bf6e4df311a2074636b14a/src/renderer/src/components/native-chat/session/options/controls/NativeChatModelCombobox.tsx#L25-L36) 的搜索、当前值和切换反馈，以及它[单独确认跨 Agent 交接](https://github.com/stablyai/orca/blob/46aae50d7748d7d0f9bf6e4df311a2074636b14a/src/renderer/src/lib/agent-session/launch/continuation/launch-agent-session-continuation.ts#L100-L138) 的做法。Orca 后者新开标签页，不是模型下拉框直接替换原会话。
+会话输入区只有一个 Agent 与模型入口：桌面面板贴近入口，手机从底部打开。默认浏览当前 Agent；搜索只匹配当前浏览的 Agent，按模型名称、来源或完整 ID 查找，换 Agent 时清空搜索。当前运行时的报告与待生效、未确认的目标分开标示。浏览、搜索、重新选择当前模型或关闭都不写入会话。新建会话的选项会在列表里说明是否带旧对话，并单独请求确认。
+
+目标由 `(agentId, model)` 表示：OpenCode、Codex 是运行时；本机和 Hub 提供商是各运行时下的模型来源，不能用提供商名称推断运行时。候选以当前机器、模型及权限为准；选择另一运行时不自动换机器或工作目录。新建任务与 Bot 设置不使用本入口。
 
 | 选择 | 执行动作 |
 |---|---|

@@ -1,6 +1,6 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { RuntimeOptionDto } from '../shell/api.ts';
-import { ModelPicker } from './model-picker.tsx';
+import { SessionModelPicker } from './session-model-picker.tsx';
 import type { ModelItem } from './model-list.ts';
 import { modelScope, sameModelScope } from './model-scope.ts';
 import { providerOf } from './model-list.ts';
@@ -9,7 +9,6 @@ import { useHandoffCandidates } from './agent-handoff.tsx';
 import type { SessionDto } from '../shell/api.ts';
 import { useNewSessionWithModel } from '../shell/new-session-with-model.ts';
 import { useNarrow } from '../shell/device.ts';
-import { HandoffEntryInSessionMenu } from './handoff-entry-context.ts';
 
 interface Props {
   readonly options: readonly RuntimeOptionDto[];
@@ -23,6 +22,8 @@ interface Props {
   readonly agentLabel: string;
   readonly session: SessionDto;
   readonly projectId: string;
+  /** 已知存在发送、排队、进行中或未核对的回合。只限制跨 Agent，不改变已存在的模型与发送行为。 */
+  readonly handoffConflict?: string;
 }
 
 const COMPACT_CATEGORIES: readonly string[] = ['model', 'agent', 'mode', 'thought_level'];
@@ -47,10 +48,12 @@ export function currentOf(
 /** 输入框底栏里的可调项画成小胶囊：透明底、细边、悬停才加深（参照 t3code 的 composer chips）。 */
 const CHIP = 'rounded-full border border-hair bg-transparent px-2.5 hover:bg-hover';
 
-export function OptionControls({ options, values, onChange, sessionId, agentLabel, session, projectId, compact = false, mobileLayout = false, disabled = false }: Props) {
-  const handoffInMenu = useContext(HandoffEntryInSessionMenu);
+export function OptionControls({ options, values, onChange, sessionId, agentLabel, session, projectId, compact = false, mobileLayout = false, disabled = false, handoffConflict }: Props) {
   const feedback = useOptionFeedback(sessionId);
-  const handoff = useHandoffCandidates(session, projectId);
+  const modelFeedback = feedback[options.find((option) => option.category === 'model')?.id ?? 'model'];
+  const handoff = useHandoffCandidates(session, projectId, handoffConflict
+    ?? (modelFeedback?.state === 'pending' ? '正在等待模型切换回执，暂不能交接'
+      : modelFeedback?.state === 'unconfirmed' && modelFeedback.observed === undefined ? '当前模型切换结果未确认，请重新查看设置后再交接' : undefined));
   const openNewSession = useNewSessionWithModel();
   const narrow = useNarrow();
   const mobile = compact && mobileLayout && narrow;
@@ -118,35 +121,42 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
           );
         }
         const items = flatChoices(option);
-        // 本轮只支持原地切换；来源不同时不能走旧的隐式重启路径。
-        const newSessionModels = new Set<string>();
-        const scoped = option.category === 'model' ? items.map((item) => {
-          const restart = String(current) !== '' && !sameModelScope(item.value, String(current));
-          const unknown = String(current) === '' && item.value !== '';
+        if (option.category === 'model') {
+          const currentModel = String(current);
           const uncertain = status?.state === 'unconfirmed' && status.observed === undefined;
-          const source = modelScope(item.value).kind === 'hub' ? 'Hub' : '本机';
-          const canStartNew = restart && !item.disabled && !disabled && !waiting && openNewSession !== null && session.taskId !== null && session.kind !== 'side' && !session.parentSessionId && !!session.workerId && (!!session.workspaceId || !!session.groupId);
-          if (canStartNew) newSessionModels.add(item.value);
-          return { ...item, group: `${source} · ${providerOf(item)}`, keywords: [...(item.keywords ?? []), agentLabel],
-            ...(item.disabled ? {} : canStartNew ? { description: '不同来源，不能在当前会话切换' } : restart || unknown || uncertain ? { disabled: true, description: uncertain ? '当前切换结果未确认，暂不能切换' : restart ? '不同来源，当前会话不能切换；此处暂不能新建会话' : '当前模型未确认，暂不能切换' } : {}) };
-        }) : null;
-        // 模型一律走同一个选择器（按提供方分组、可搜索），和派生对话框、Bot 设置一致
-        if (scoped !== null) {
+          const canStartNew = openNewSession !== null && session.taskId !== null && session.kind !== 'side' && !session.parentSessionId && !!session.workerId && (!!session.workspaceId || !!session.groupId);
+          const rows = [...new Map(items.map((item) => [item.value, item])).values()].filter((item) => item.value !== '').map((item) => {
+            const restart = currentModel !== '' && !sameModelScope(item.value, currentModel);
+            const provider = providerOf(item);
+            const source = `${modelScope(item.value).kind === 'hub' ? 'Hub' : '本机'}${provider === '其它' ? '' : ` · ${provider}`}`;
+            const unavailable = item.disabled ? item.description ?? '运行时不允许选择此模型'
+              : waiting ? '正在等待模型切换回执'
+              : uncertain ? '当前切换结果未确认，请重新查看设置'
+              : !currentModel ? '当前模型未确认，暂不能切换'
+              : restart && !canStartNew ? '不同来源，当前会话不能切换；此处暂不能新建会话'
+              : undefined;
+            return {
+              id: item.value, label: item.label, keywords: item.keywords, source, unavailable,
+              newSession: restart && !unavailable,
+              detail: restart ? '不同来源，不能在当前会话切换。用此模型新开会话，不带旧对话。' : item.description ?? item.meta,
+              select: () => {
+                if (unavailable) return;
+                if (restart) openNewSession?.(session, item.value);
+                else runChange(option.id, item.value);
+              }
+            };
+          });
+          const targetRow = status && rows.find((row) => row.id === status.target);
+          const target = targetRow ? `${targetRow.label} · ${targetRow.source}` : status && String(status.target);
+          const next = status?.state === 'pending' ? `正在切换：${target}（等待运行时确认）`
+            : status?.state === 'saved' && status.target !== currentModel ? `待下次启动生效：${target}`
+            : status?.state === 'unconfirmed' ? `未确认的切换：${target}` : undefined;
           return (
-            <ModelPicker
-              key={option.id}
-              label="模型"
-              agentLabel={agentLabel}
-              sessionPicker
-              scope={option.id}
-              items={scoped}
-              newSessionModels={newSessionModels}
-              onNewSession={(value) => openNewSession?.(session, value)}
-              value={String(current)}
-              disabled={disabled || waiting || !hasModel}
-              pending={waiting}
-              onChange={(value) => runChange(option.id, value)}
-              short
+            <SessionModelPicker
+              key={`${sessionId}:${option.id}`}
+              current={{ id: session.agentId, label: agentLabel, rows, note: !hasModel ? '运行时尚未报告模型清单，或不支持在会话中换模型' : undefined }}
+              currentModel={currentModel} alternatives={handoff.alternatives} catalogNote={handoff.note}
+              next={next} disabled={disabled} pending={waiting}
               className={`${compact ? `min-w-[44px] ${mobile ? 'min-h-[44px] flex-1 basis-0' : 'shrink basis-auto option-control'} ${CHIP}` : 'rounded-sm border border-hair bg-card px-1 py-0.5'} max-w-[180px] text-meta text-secondary outline-none hover:border-strong focus:border-ring`}
             />
           );
@@ -195,20 +205,6 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
       onKeyDown={(event) => { if (event.key === 'Escape' && settingsOpen) { event.stopPropagation(); setSettingsOpen(false); root.current?.querySelector<HTMLButtonElement>('[data-testid="session-options-trigger"]')?.focus(); } }}>
       {mobile ? controls.filter((_, index) => visible[index]?.category === 'model') : controls}
       {mobile && settingsOpen ? <div data-testid="session-options-panel" className="absolute bottom-full right-0 z-20 mb-2 flex w-64 max-w-[80vw] flex-col gap-1 rounded-lg border border-strong bg-overlay p-3 shadow-overlay">{controls.filter((_, index) => visible[index]?.category !== 'model')}{visible.every((option) => option.category === 'model') ? <p className="text-meta text-tertiary">当前会话没有其他可调选项</p> : null}</div> : null}
-      {!mobile && !handoffInMenu ? <ModelPicker
-        label="换 Agent"
-        dialogTitle="选择要换的 Agent"
-        deferPick
-        triggerText="交给其他 Agent 继续"
-        sessionPicker
-        scope={`handoff:${sessionId}`}
-        items={handoff.items}
-        value=""
-        note={handoff.note}
-        disabled={disabled}
-        onChange={handoff.choose}
-        className={`${compact ? `shrink-0 option-control ${CHIP}` : 'rounded-sm border border-hair bg-card px-1 py-0.5'} min-h-[44px] text-meta text-secondary outline-none hover:border-strong focus:border-ring md:min-h-0`}
-      /> : null}
       {mobile ? <button type="button" data-testid="session-options-trigger" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)} className="min-h-[44px] shrink-0 px-2 text-meta text-tertiary hover:text-primary">设置</button> : null}
     </div>{handoff.dialog}</>;
 }
