@@ -27,7 +27,8 @@ export function StatusPill({
   status,
   reason,
   lastSeq,
-  attention
+  attention,
+  uncertain = false
 }: {
   status: SessionDto['status'];
   reason?: string | null;
@@ -37,7 +38,9 @@ export function StatusPill({
    * 标题里说明上一轮已结束。运行状态本身不变，也不表示 runtime 正在等协议回复。
    */
   attention?: { possible: boolean } | null;
+  uncertain?: boolean;
 }) {
+  if (uncertain) return <span role="status" className="flex shrink-0 items-center gap-1.5 text-meta text-ochre"><span aria-hidden className="block size-[7px] rounded-full border border-current" />结果待确认</span>;
   if (attention) {
     const label = attention.possible ? '可能在等你' : '等你回答';
     return (

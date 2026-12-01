@@ -1,4 +1,5 @@
 import { DeliveryNote } from './delivery-note.tsx';
+import { stallNoticeText } from './turn-hint.ts';
 import { AuthorTag } from './author.tsx';
 import { ProvenanceView } from './message-provenance-view.tsx';
 import { projectMessage } from './message-provenance.ts';
@@ -1087,7 +1088,7 @@ export function ChatBlock({
     return (
       <p role="status" className="flex items-center gap-1.5 text-meta text-warning">
         <Icon name="warning" size={13} />
-        {block.text}
+        {stallNoticeText(block.text)}
       </p>
     );
   }

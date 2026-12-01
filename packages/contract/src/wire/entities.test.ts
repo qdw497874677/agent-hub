@@ -1,6 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { journalEntrySchema, lineageEdgeSchema, sessionEventSchema, sessionOriginSchema } from './entities.ts';
+
+test('stall attribution round-trips separately from user-visible diagnostic text', () => {
+  const warning = { kind: 'diagnostic', level: 'warn', text: '长时间无输出' } as const;
+  for (const event of [warning, { ...warning, stallTurn: { deliveryId: 'delivery-a' } }, { ...warning, stallTurn: { promptSeq: 3 } }]) {
+    assert.deepEqual(sessionEventSchema.parse(event), event);
+  }
+  for (const stallTurn of [{ deliveryId: '' }, { promptSeq: 0 }, { deliveryId: 'delivery-a', promptSeq: 3 }]) {
+    assert.equal(sessionEventSchema.safeParse({ ...warning, stallTurn }).success, false);
+  }
+});
+
+test('journal preserves the Hub-only queued prompt observation', () => {
+  const prompt = { kind: 'prompt', text: 'still queued', queuedBehindInterrupted: true };
+  assert.deepEqual(sessionEventSchema.parse(prompt), prompt);
+  assert.equal(sessionEventSchema.safeParse({ ...prompt, queuedBehindInterrupted: false }).success, false);
+  assert.deepEqual(sessionEventSchema.parse({ kind: 'prompt', text: 'older entry' }), { kind: 'prompt', text: 'older entry' });
+});
 import { forkSessionRequest } from './http.ts';
 import { serverToWorkerSchema } from './worker.ts';
 

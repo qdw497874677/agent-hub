@@ -42,6 +42,8 @@ export type SessionEvent =
   | {
       readonly kind: 'prompt';
       readonly text: string;
+      /** Hub-only: admitted behind an exact unresolved sending turn, not a running turn. */
+      readonly queuedBehindInterrupted?: true;
       /** 附件只留元数据；没带附件的老事件没有这个字段。 */
       readonly attachments?: readonly StoredAttachment[];
       /** 谁说的（登录态下才有；老事件没有 = 不知道）。 */
@@ -104,7 +106,7 @@ export type SessionEvent =
        */
       readonly deliveryId?: string;
     }
-  | { readonly kind: 'diagnostic'; readonly level: 'info' | 'warn' | 'error'; readonly text: string; /** Exact still-open delivery; never terminal proof. */ readonly uncertainDeliveryId?: string }
+  | { readonly kind: 'diagnostic'; readonly level: 'info' | 'warn' | 'error'; readonly text: string; /** Exact still-open delivery; never terminal proof. */ readonly uncertainDeliveryId?: string; /** Hub-only attribution for a stall warning; never terminal proof. */ readonly stallTurn?: { readonly deliveryId: string } | { readonly promptSeq: Seq } }
   /**
    * 运行时报上来的上下文用量（ADR 0020 L1）。旁路状态：不进卡片、不改会话状态。
    * `usedTokens` / `percent` 为 null = 刚压缩完、运行时还没有新数。

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { DeliveryDto } from '@agent-hub/contract';
 import type { PendingPrompt } from './pending-prompt.ts';
 import type { TurnProgress } from './turn-progress.ts';
-import { deliveryNeedsAction, queuedBehind, queuedDeliveryText, turnHint } from './turn-hint.ts';
+import { deliveryNeedsAction, queuedBehind, queuedDeliveryText, turnHint, uncertainTurnDeliveryIds, neutralizeUncertainStops, stallNoticeText } from './turn-hint.ts';
 
 const T0 = 1_700_000_000_000;
 
@@ -31,6 +31,32 @@ const writing: TurnProgress = { phase: 'writing', label: '正在输出…', seco
 const starting: TurnProgress = { phase: 'starting', label: '等 Codex 的第一条输出…', seconds: 6, detail: 'Codex 正在回复：等 Codex 的第一条输出…' };
 const waiting: TurnProgress = { phase: 'waiting', label: '等待模型回应…', seconds: 8, detail: 'Codex 正在回复：等待模型回应…' };
 const toolWait: TurnProgress = { phase: 'tool-wait', label: '工具已结束 · 等待模型回应…', seconds: 8, detail: 'Codex 正在回复：工具已结束 · 等待模型回应…' };
+
+test('刷新后以 interrupted 和精确 sending 推导不确定，不把状态或其他回执当作证据', () => {
+  const sending = delivery(4, 'sending');
+  const queued = delivery(5, 'queued');
+  assert.deepEqual(uncertainTurnDeliveryIds('interrupted', [sending, queued]), ['d4']);
+  assert.deepEqual(uncertainTurnDeliveryIds('interrupted', [queued]), []);
+  assert.deepEqual(uncertainTurnDeliveryIds('running', [sending], ['other']), []);
+  assert.deepEqual(uncertainTurnDeliveryIds('running', [sending], ['d4']), ['d4']);
+  assert.deepEqual(uncertainTurnDeliveryIds('running', [sending]), []);
+  assert.equal(queuedDeliveryText(5, [sending, queued], ['d4']), '已排队 · 等待上一轮状态确认');
+});
+
+test('只中性化不确定回合的结束标记，历史卡顿提示不指向无效中断', () => {
+  const blocks = [
+    { kind: 'prompt', seq: 1, text: 'old' }, { kind: 'stopped', seq: 2, text: '已中断' },
+    { kind: 'prompt', seq: 4, text: 'current' }, { kind: 'stopped', seq: 6, text: '已中断' },
+    { kind: 'prompt', seq: 7, text: 'next' }, { kind: 'stopped', seq: 8, text: '已中断' }
+  ];
+  const shown = neutralizeUncertainStops(blocks, new Set([4]));
+  assert.deepEqual(shown.map((block) => block.text), ['old', '已中断', 'current', '这一轮结果待确认', 'next', '已中断']);
+  assert.equal(blocks[3]?.text, '已中断');
+  assert.equal(neutralizeUncertainStops([
+    { kind: 'prompt', seq: 4, text: 'current' }, { kind: 'prompt', seq: 5, text: 'queued' }, { kind: 'stopped', seq: 6, text: '已中断' }
+  ], new Set([4]), new Set([4, 5]))[2]?.text, '这一轮结果待确认');
+  assert.doesNotMatch(stallNoticeText('可以点「中断」'), /中断/);
+});
 
 test('什么都没有：不显示（回合没在跑、也没有待送的消息）', () => {
   assert.equal(turnHint({ pending: [], delivery: undefined, deliveries: [], progress: null }), null);

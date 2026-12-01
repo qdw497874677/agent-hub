@@ -9,8 +9,9 @@ import { createProjectUseCase } from './projects.ts';
 import { createTaskUseCase } from './tasks.ts';
 import { deriveSessionUseCase } from './sessions.ts';
 import { ingestWorkerEvent, promptSessionUseCase } from './conversation.ts';
-import { cancelDelivery, attemptDelivery, findDeliveryEnded, pumpDeliveries, reconcileInFlightDelivery, reconcileSendingDeliveries, recoverOrphanedTurns, releaseAfterTurn, requeueRefusedPrompt, resolveOrphanTurnMs, retryDeliveryNow, turnInProgress, ORPHAN_TURN_MARKER, ORPHAN_TURN_MS, TURN_STALE_MS, TURN_WAIT_MS } from './delivery.ts';
+import { cancelDelivery, attemptDelivery, findDeliveryEnded, pumpDeliveries, reconcileInFlightDelivery, reconcileSendingDeliveries, recoverOrphanedTurns, releaseAfterTurn, requeueRefusedPrompt, resolveOrphanTurnMs, retryDeliveryNow, turnInProgress, ORPHAN_TURN_MS, TURN_STALE_MS, TURN_WAIT_MS } from './delivery.ts';
 import { recordEvent } from './sessions.ts';
+import { flagStalledSessions } from './stall.ts';
 import type { SessionStartReadiness, WorkerCommand } from '../ports/node-gateway.ts';
 import type { SessionQueue } from '../ports/session-queue.ts';
 import { applyEvent } from '../session.ts';
@@ -125,11 +126,12 @@ test('atomic admission owns replay, publishes only a new event, and leaves dispa
     assert.deepEqual(payload.parts, []);
     const session = await deps.sessions.byId(w.sid);
     assert.ok(session);
-    const next = applyEvent(session, event, now);
-    await deps.sessions.append(next, event, now);
+    const persistedEvent = { ...event, queuedBehindInterrupted: true as const };
+    const next = applyEvent(session, persistedEvent, now);
+    await deps.sessions.append(next, persistedEvent, now);
     await w.deliveries.save({ id: 'atomic', sessionId: w.sid, seq: next.lastSeq, kind: 'prompt', payload, state: 'queued', attempt: 0, nextAt: now, lastError: null, createdAt: now, updatedAt: now });
     receipt = { seq: next.lastSeq, deliveryId: 'atomic', state: 'queued', turn: next.turn };
-    return ok({ ack: receipt, publishedSession: next });
+    return ok({ ack: receipt, publishedSession: next, publishedEvent: persistedEvent });
   };
   const first = await promptSessionUseCase(deps, command, admission);
   const replay = await promptSessionUseCase(deps, command, admission);
@@ -137,7 +139,7 @@ test('atomic admission owns replay, publishes only a new event, and leaves dispa
   assert.deepEqual(replay.value, first.value);
   assert.equal(calls, 2); // journal idempotency must not bypass admission
   assert.equal(published.length, 1);
-  assert.deepEqual(published[0], { sessionId: w.sid, seq: first.value.seq, event: { kind: 'prompt', text: 'hello', clientMessageId: 'same', author: command.author, promptActor: 'account' }, status: 'running' });
+  assert.deepEqual(published[0], { sessionId: w.sid, seq: first.value.seq, event: { kind: 'prompt', text: 'hello', clientMessageId: 'same', author: command.author, promptActor: 'account', queuedBehindInterrupted: true }, status: 'running' });
   assert.equal(injections, 1);
   assert.equal(w.sent.length, 0);
   assert.equal((await w.deliveries.pendingFor(w.sid)).length, 1);
@@ -464,6 +466,79 @@ async function endTurn(
   return id;
 }
 
+test('冷断线后 A 仍在途：B 入队不抹掉 interrupted，真实结束后按序继续', async () => {
+  const w = await world();
+  w.online();
+  const a = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'A' });
+  assert.ok(a.ok);
+  await settle();
+  assert.equal((await w.deliveries.inFlight(w.sid))?.id, a.value.deliveryId);
+  const current = await w.deps.sessions.byId(w.sid);
+  assert.ok(current);
+  await w.deps.sessions.save({ ...current, status: 'interrupted' });
+  const published: string[] = [];
+  const publishedPrompts: unknown[] = [];
+  const deps = { ...w.deps, stream: { ...w.deps.stream, publish: (frame: Parameters<typeof w.deps.stream.publish>[0]) => {
+    if (frame.event?.kind === 'prompt') { published.push(frame.status); publishedPrompts.push(frame.event); }
+    w.deps.stream.publish(frame);
+  } } };
+  const b = await promptSessionUseCase(deps, { sessionId: w.sid, text: 'B' });
+  assert.ok(b.ok);
+  await settle();
+  const after = await w.deps.sessions.byId(w.sid);
+  assert.equal(after?.status, 'interrupted');
+  assert.equal(after?.turn, 2);
+  assert.equal(after?.lastSeq, b.value.seq);
+  assert.deepEqual(published, ['interrupted']);
+  assert.equal((publishedPrompts[0] as { queuedBehindInterrupted?: boolean }).queuedBehindInterrupted, true);
+  const recorded = await w.deps.sessions.eventsAfter(w.sid, 0);
+  assert.deepEqual(recorded.find((entry) => entry.seq === b.value.seq)?.event, publishedPrompts[0]);
+  assert.equal((await w.deliveries.byId(b.value.deliveryId!))?.state, 'queued');
+  assert.equal((await w.deliveries.inFlight(w.sid))?.id, a.value.deliveryId);
+  assert.equal(w.sent.length, 1);
+  assert.equal((await w.deps.sessions.tail(w.sid, 20)).filter((entry) => entry.event.kind === 'ended').length, 0);
+  await endTurn(w, 'done', a.value.deliveryId!);
+  assert.equal(await releaseAfterTurn(w.deps, w.sid, a.value.deliveryId!), true);
+  assert.equal((await w.deliveries.inFlight(w.sid))?.id, b.value.deliveryId);
+  assert.equal(w.sent.length, 2);
+});
+
+test('没有未结束在途或上轮是 stopped：新 prompt 正常回到 running', async () => {
+  for (const state of ['interrupted-idle', 'stopped-sending', 'interrupted-ended-sending'] as const) {
+    const w = await world();
+    w.online();
+    if (state !== 'interrupted-idle') {
+      const first = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'A' });
+      assert.ok(first.ok);
+      await settle();
+      assert.ok(await w.deliveries.inFlight(w.sid));
+      if (state === 'interrupted-ended-sending') await endTurn(w, 'done', first.value.deliveryId!);
+    }
+    const session = await w.deps.sessions.byId(w.sid);
+    assert.ok(session);
+    await w.deps.sessions.save({ ...session, status: state === 'stopped-sending' ? 'stopped' : 'interrupted' });
+    const prompt = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'next' });
+    assert.ok(prompt.ok);
+    assert.equal((await w.deps.sessions.byId(w.sid))?.status, 'running', state);
+    const entry = (await w.deps.sessions.eventsAfter(w.sid, 0)).find((item) => item.seq === prompt.value.seq);
+    assert.ok(entry?.event.kind === 'prompt');
+    assert.equal('queuedBehindInterrupted' in entry.event, false, state);
+  }
+});
+
+test('Worker prompt cannot forge queued-behind-interrupted evidence', async () => {
+  const w = await world();
+  const session = await w.deps.sessions.byId(w.sid);
+  assert.ok(session);
+  await w.deps.sessions.save({ ...session, status: 'interrupted' });
+  const result = await ingestWorkerEvent(w.deps, w.sid, { kind: 'prompt', text: 'worker', queuedBehindInterrupted: true });
+  assert.ok(result.ok);
+  const event = (await w.deps.sessions.tail(w.sid, 1))[0]?.event;
+  assert.ok(event?.kind === 'prompt');
+  assert.equal('queuedBehindInterrupted' in event, false);
+  assert.equal((await w.deps.sessions.byId(w.sid))?.status, 'running');
+});
+
 test('并发两句：只有先认领的那条派给 worker，另一条停在 queued，两句都留在 journal', async () => {
   const w = await world();
   w.online();
@@ -737,102 +812,73 @@ test('撤回的那句不算开了一轮', async () => {
   assert.equal(w.sent.length, 1);
 });
 
-test('托管进程还在、送达后毫无进展：只请求一次中断，不补 ended、不放行下一句', async () => {
+test('托管进程无进展：两个巡检共用一条提醒，不中断、不放行', async () => {
   const w = await world();
   w.online();
   await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第一句' });
   await settle();
-  assert.equal(w.sent.length, 1);
-  // 旧协议的 Worker 收下了 prompt 却丢帧：托管表里还登记着，journal 再没有这一轮的事件。
-  assert.equal(w.deps.hosting.has(w.sid), true, '这条会话确实还登记在托管表里');
   await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第二句' });
   await settle();
-  assert.equal(w.sent.length, 1, '第二句只在 journal 里落了一条 prompt，还没送');
-
-  // 中断请求发出时，持久标记必须已经在 journal 里：进程若在此刻崩掉，下一轮也不会重复请求。
-  const realDispatch = w.deps.gateway.dispatch;
-  let markerBeforeInterrupt = false;
-  w.deps.gateway.dispatch = async (command) => {
-    if (command.kind === 'interrupt') {
-      const before = await w.deps.sessions.tail(w.sid, 20);
-      markerBeforeInterrupt = before.some((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith(ORPHAN_TURN_MARKER));
-    }
-    return realDispatch(command);
-  };
-
   w.tick(ORPHAN_TURN_MS + 1);
   assert.equal(await recoverOrphanedTurns(w.deps), 1);
-  assert.equal(markerBeforeInterrupt, true, '先落持久标记，再请求中断');
-  assert.deepEqual(w.interrupts, [w.sid], '托管进程在，请求运行时中断一次');
-  assert.equal(w.sent.length, 1, '不能替用户放行第二句：没有真实 ended 就不算收尾');
+  assert.deepEqual(w.interrupts, []);
+  assert.equal(w.sent.length, 1);
   const tail = await w.deps.sessions.tail(w.sid, 20);
-  assert.equal(tail.filter((e) => e.event.kind === 'ended').length, 0, '不补 ended');
-  assert.equal((await w.deps.sessions.byId(w.sid))!.status, 'running', '状态交给 Worker 的真实结果');
-  const notices = tail.filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith(ORPHAN_TURN_MARKER));
-  assert.equal(notices.length, 1);
-  assert.ok(notices[0]!.event.kind === 'diagnostic' && /正在请求中断/.test(notices[0]!.event.text));
-  const queued = (await w.deliveries.pendingFor(w.sid)).find((d) => d.state === 'queued');
-  assert.ok(queued);
-
-  assert.equal(await recoverOrphanedTurns(w.deps), 0, '同一个回合不重复请求');
-  assert.deepEqual(w.interrupts, [w.sid]);
-  assert.equal(
-    (await w.deps.sessions.tail(w.sid, 20)).filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith(ORPHAN_TURN_MARKER)).length,
-    1
-  );
+  assert.equal(tail.filter((e) => e.event.kind === 'ended').length, 0);
+  assert.equal(tail.filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith('长时间无输出')).length, 1);
+  assert.equal(await flagStalledSessions(w.deps, { idleMs: 1, marker: '长时间无输出' }).then((ids) => ids.length), 0);
+  assert.equal(await recoverOrphanedTurns(w.deps), 0);
 });
 
-test('观察后、动作前出现真实输出：跳过中断，不打扰已经恢复的回合', async () => {
+test('长时间无输出巡检先提醒后，孤儿巡检不重复', async () => {
   const w = await world();
   w.online();
   await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第一句' });
   await settle();
-  await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第二句' });
-  await settle();
   w.tick(ORPHAN_TURN_MS + 1);
-
-  const realEventsAfter = w.deps.sessions.eventsAfter.bind(w.deps.sessions);
-  let calls = 0;
-  w.deps.sessions.eventsAfter = async (sessionId, afterSeq) => {
-    const rows = await realEventsAfter(sessionId, afterSeq);
-    // 第一次观察之后、真正动作之前，运行时又吐了真实输出。
-    if (sessionId === w.sid && calls++ === 0) {
-      await recordEvent(w.deps, { sessionId: w.sid, event: { kind: 'text', delta: '刚恢复' } });
-    }
-    return rows;
-  };
-
-  assert.equal(await recoverOrphanedTurns(w.deps), 0, '锁内重核会看到新输出并跳过');
-  assert.deepEqual(w.interrupts, [], '不能把中断打到已经恢复的回合上');
-  const tail = await w.deps.sessions.tail(w.sid, 20);
-  assert.equal(tail.filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith(ORPHAN_TURN_MARKER)).length, 0);
+  assert.deepEqual(await flagStalledSessions(w.deps, { idleMs: 1, marker: '长时间无输出' }), [w.sid]);
+  assert.equal(await recoverOrphanedTurns(w.deps), 0);
+  assert.deepEqual(w.interrupts, []);
+  assert.equal((await w.deps.sessions.tail(w.sid, 20)).filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith('长时间无输出')).length, 1);
 });
 
-test('观察后、动作前有新消息在途：跳过中断', async () => {
+test('当前 sending 结果未知或会话 interrupted：孤儿巡检不提醒、不放行', async () => {
+  for (const kind of ['diagnostic', 'ended', 'interrupted'] as const) {
+    const w = await world();
+    w.online();
+    await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第一句' });
+    await settle();
+    const delivery = await w.deliveries.inFlight(w.sid);
+    assert.ok(delivery);
+    if (kind === 'diagnostic') await recordEvent(w.deps, { sessionId: w.sid, event: { kind: 'diagnostic', level: 'warn', text: '结果未知', uncertainDeliveryId: delivery.id } });
+    if (kind === 'ended') await recordEvent(w.deps, { sessionId: w.sid, event: { kind: 'ended', outcome: 'done', outcomeUnknown: true, deliveryId: delivery.id } });
+    if (kind === 'interrupted') {
+      const session = await w.deps.sessions.byId(w.sid);
+      assert.ok(session);
+      await w.deps.sessions.save({ ...session, status: 'interrupted' });
+    }
+    w.tick(ORPHAN_TURN_MS + 1);
+    assert.equal(await recoverOrphanedTurns(w.deps), 0, kind);
+    assert.deepEqual(w.interrupts, []);
+    assert.equal((await w.deliveries.inFlight(w.sid))?.id, delivery.id);
+    assert.equal((await w.deps.sessions.tail(w.sid, 20)).filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith('长时间无输出')).length, 0);
+  }
+});
+
+test('进入会话队列前恢复输出：锁内观察跳过', async () => {
   const w = await world();
   w.online();
   await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第一句' });
   await settle();
-  await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第二句' });
-  await settle();
   w.tick(ORPHAN_TURN_MS + 1);
-
-  const realEventsAfter = w.deps.sessions.eventsAfter.bind(w.deps.sessions);
-  let calls = 0;
-  w.deps.sessions.eventsAfter = async (sessionId, afterSeq) => {
-    const rows = await realEventsAfter(sessionId, afterSeq);
-    if (sessionId === w.sid && calls++ === 0) {
-      // 新回合已经开始，prompt 已交给运行时、但 journal 里的 prompt 还没落盘。
-      await w.deliveries.save({
-        id: 'race-sending', sessionId: w.sid, seq: 2, kind: 'prompt', payload: { text: '新回合', parts: [] },
-        state: 'sending', attempt: 0, nextAt: null, lastError: null, createdAt: w.deps.now(), updatedAt: w.deps.now()
-      });
-    }
-    return rows;
-  };
-
-  assert.equal(await recoverOrphanedTurns(w.deps), 0, '锁内看到 sending 就跳过');
-  assert.deepEqual(w.interrupts, [], '不能把中断打到新回合上');
+  const queue = w.deps.queue;
+  let inserted = false;
+  const deps = { ...w.deps, queue: { run: async <T>(id: string, work: () => Promise<T>) => {
+    if (!inserted) { inserted = true; await recordEvent(w.deps, { sessionId: w.sid, event: { kind: 'text', delta: '刚恢复' } }); }
+    return queue.run(id, work);
+  } } };
+  assert.equal(await recoverOrphanedTurns(deps), 0);
+  assert.deepEqual(w.interrupts, []);
 });
 
 test('固定 50 条窗口不再饿死后面的送达：每个会话按自己的最新记录判断', async () => {
@@ -854,7 +900,7 @@ test('固定 50 条窗口不再饿死后面的送达：每个会话按自己的�
   w.tick(2_000 + ORPHAN_TURN_MS + 1);
 
   assert.equal(await recoverOrphanedTurns(w.deps), 1);
-  assert.deepEqual(w.interrupts, [w.sid], '最新送达仍会被检查，不被旧窗口饿死');
+  assert.deepEqual(w.interrupts, [], '不发送无法绑定代次的中断');
 });
 
 test('无法确认进程是否已停止（托管记录缺失）：只记诊断，不收尾、不放行', async () => {
@@ -876,8 +922,8 @@ test('无法确认进程是否已停止（托管记录缺失）：只记诊断�
   const tail = await w.deps.sessions.tail(w.sid, 20);
   assert.equal(tail.filter((e) => e.event.kind === 'ended').length, 0, '不补 ended');
   assert.equal((await w.deps.sessions.byId(w.sid))!.status, 'running');
-  const notice = tail.filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith(ORPHAN_TURN_MARKER)).at(-1);
-  assert.ok(notice?.event.kind === 'diagnostic' && /无法确认/.test(notice.event.text));
+  const notice = tail.filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith('长时间无输出')).at(-1);
+  assert.ok(notice?.event.kind === 'diagnostic' && /需要核对/.test(notice.event.text));
   assert.ok((await w.deliveries.pendingFor(w.sid)).some((d) => d.state === 'queued'));
 
   assert.equal(await recoverOrphanedTurns(w.deps), 0, '同一个回合只记一次诊断');
@@ -898,13 +944,13 @@ test('送达后有真实输出：正常长回合，不请求中断也不记诊�
   const tail = await w.deps.sessions.tail(w.sid, 5);
   assert.equal(tail.filter((e) => e.event.kind === 'ended').length, 0, '不能补一条 ended');
   assert.equal(
-    tail.filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith(ORPHAN_TURN_MARKER)).length,
+    tail.filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith('长时间无输出')).length,
     0,
     '有进展时连诊断都不写'
   );
 });
 
-test('请求中断后 Worker 迟到的真实 ended：不抢跑收尾，显式 release 才放行', async () => {
+test('提醒后 Worker 迟到的真实 ended：不抢跑收尾，显式 release 才放行', async () => {
   const w = await world();
   w.online();
   await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第一句' });
@@ -914,16 +960,16 @@ test('请求中断后 Worker 迟到的真实 ended：不抢跑收尾，显式 re
 
   w.tick(ORPHAN_TURN_MS + 1);
   assert.equal(await recoverOrphanedTurns(w.deps), 1);
-  assert.deepEqual(w.interrupts, [w.sid]);
+  assert.deepEqual(w.interrupts, []);
 
-  // Worker 收到 interrupt 后按真实结果上报 ended（带对应送达 id，不是平台伪造的）。
+  // Worker 迟到的真实 ended 带对应送达 id，不是平台伪造的。
   await endTurn(w);
   const a = await w.deliveries.inFlight(w.sid);
   assert.ok(a);
   assert.equal((await w.deps.sessions.byId(w.sid))!.status, 'done');
   // 收尾钩子还挂在 ended 上：巡检必须让 sending 继续占着，不能提前放第二句。
   assert.equal(await recoverOrphanedTurns(w.deps), 0);
-  assert.deepEqual(w.interrupts, [w.sid], '不重复请求');
+  assert.deepEqual(w.interrupts, [], '巡检不会请求中断');
   assert.equal((await w.deliveries.byId(a!.id))!.state, 'sending');
   assert.equal(w.sent.length, 1, 'hooks 尚未完成，不放行队首');
 
@@ -934,35 +980,6 @@ test('请求中断后 Worker 迟到的真实 ended：不抢跑收尾，显式 re
   assert.equal(tail.filter((e) => e.event.kind === 'ended').length, 1, '只有 Worker 那一条 ended');
   assert.equal(w.sent.length, 2, '显式 release 才放行队首');
   assert.equal((await w.deliveries.inFlight(w.sid))?.state, 'sending');
-});
-
-test('请求中断本身送不出去：只记失败诊断，不收尾、不放行、不重复轰炸', async () => {
-  const w = await world();
-  w.online();
-  await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第一句' });
-  await settle();
-  await promptSessionUseCase(w.deps, { sessionId: w.sid, text: '第二句' });
-  await settle();
-  assert.equal(w.sent.length, 1);
-
-  w.offline();
-  w.tick(ORPHAN_TURN_MS + 1);
-  assert.equal(await recoverOrphanedTurns(w.deps), 1);
-  assert.deepEqual(w.interrupts, [w.sid], '只尝试一次');
-  assert.equal(w.sent.length, 1, '不代写结束、不放行');
-  const tail = await w.deps.sessions.tail(w.sid, 20);
-  assert.equal(tail.filter((e) => e.event.kind === 'ended').length, 0);
-  const failureNotice = tail.find((e) => e.event.kind === 'diagnostic' && /请求中断失败/.test(e.event.text));
-  assert.ok(failureNotice?.event.kind === 'diagnostic');
-  assert.equal(
-    tail.filter((e) => e.event.kind === 'diagnostic' && e.event.text.startsWith(ORPHAN_TURN_MARKER)).length,
-    1,
-    '持久标记只有一条，失败原因另记一条'
-  );
-  assert.equal((await w.deps.sessions.byId(w.sid))!.status, 'running');
-
-  assert.equal(await recoverOrphanedTurns(w.deps), 0, '失败也不每个周期重试');
-  assert.deepEqual(w.interrupts, [w.sid]);
 });
 
 test('迟到的 A ended 不能放掉 B：B 早于 ended 入队也只看精确 deliveryId', async () => {
@@ -1227,7 +1244,7 @@ test('回收阈值可独立指定：默认 2 分钟没到，自定义 1 分钟�
   w.tick(60_001);
   assert.equal(await recoverOrphanedTurns(w.deps), 0, '默认阈值还没到');
   assert.equal(await recoverOrphanedTurns(w.deps, w.deps.now(), 60_000), 1);
-  assert.deepEqual(w.interrupts, [w.sid]);
+  assert.deepEqual(w.interrupts, []);
 });
 
 test('同一会话两个入口同时触发：只投递一次', async () => {

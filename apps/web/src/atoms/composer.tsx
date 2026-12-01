@@ -34,6 +34,7 @@ interface Props {
   readonly error: string | null;
   /** 「这一轮还在跑」：决定按钮是 ■ 还是 ↑。 */
   readonly awaiting: boolean;
+  readonly canInterrupt?: boolean;
   /** 专注对话里盒子更大、能长高；画布右栏里它受限于 320px 宽。 */
   readonly large?: boolean;
   /** 已授权的专注页可让服务端持久排队，即使 Worker 离线。 */
@@ -74,6 +75,7 @@ export function Composer({
   busy,
   error,
   awaiting,
+  canInterrupt = true,
   large = false,
   allowOfflineSend = false,
   onChangeOption,
@@ -520,6 +522,7 @@ export function Composer({
           </div>
           <ActionDot
             running={awaiting}
+            canInterrupt={canInterrupt}
             canSend={canSend}
             onSend={() => void send()}
             onInterrupt={onInterrupt}

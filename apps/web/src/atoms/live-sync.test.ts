@@ -131,6 +131,51 @@ test('history lifecycle folds prompt after done and approval after ended', async
   assert.equal(f.live.s?.awaiting, false);
 });
 
+test('cold queued admission remains interrupted in catch-up and full history, until genuine completion', async () => {
+  const f = fixture();
+  const active: JournalEntryDto = { seq: 1, at: 0, event: { kind: 'prompt', text: 'A' } };
+  const queued: JournalEntryDto = { seq: 2, at: 0, event: { kind: 'prompt', text: 'B', queuedBehindInterrupted: true } };
+  const ended: JournalEntryDto = { seq: 3, at: 0, event: { kind: 'ended', outcome: 'done', deliveryId: 'a' } };
+  f.coordinator.seed([session], { s: [active] });
+  f.coordinator.open();
+  f.requests[0]!.resolve([queued]);
+  await flush();
+  assert.equal(f.live.s?.status, 'interrupted');
+  assert.equal(f.live.s?.awaiting, false);
+  assert.equal(f.live.s?.lastSeq, 2);
+  const reopened = fixture();
+  const restored = reopened.coordinator.loadHistory({ ...session, status: 'interrupted', lastSeq: 2 });
+  reopened.requests[0]!.resolve([active, queued]);
+  await restored;
+  assert.equal(reopened.live.s?.status, 'interrupted');
+  assert.equal(reopened.live.s?.awaiting, false);
+  const load = f.coordinator.loadHistory({ ...session, status: 'interrupted', lastSeq: 2 });
+  f.requests[1]!.resolve([active, queued, ended]);
+  await load;
+  assert.equal(f.live.s?.status, 'done');
+  assert.equal(f.live.s?.awaiting, false);
+  assert.equal(f.live.s?.lastSeq, 3);
+});
+
+test('a covering adopted snapshot or later live status supersedes the queued admission status', async () => {
+  const active: JournalEntryDto = { seq: 1, at: 0, event: { kind: 'prompt', text: 'A' } };
+  const queued: JournalEntryDto = { seq: 2, at: 0, event: { kind: 'prompt', text: 'B', queuedBehindInterrupted: true } };
+  const f = fixture();
+  const load = f.coordinator.loadHistory({ ...session, lastSeq: 2 });
+  f.requests[0]!.resolve([active, queued]);
+  await load;
+  assert.equal(f.live.s?.status, 'running');
+  assert.equal(f.live.s?.awaiting, true); // A, not the queued B.
+  const caught = fixture();
+  caught.coordinator.seed([session], { s: [active] });
+  caught.coordinator.open();
+  caught.coordinator.frame({ sessionId: 's', seq: 2, event: null, status: 'running' });
+  caught.requests[0]!.resolve([queued]);
+  await flush();
+  assert.equal(caught.live.s?.status, 'running');
+  assert.equal(caught.live.s?.lastSeq, 2);
+});
+
 test('full reconciliation keeps keyed unknown evidence nonterminal until its matching end', async () => {
   for (const marker of [true, false, null]) {
     const f = fixture();

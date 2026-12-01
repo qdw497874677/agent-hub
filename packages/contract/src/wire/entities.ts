@@ -439,6 +439,7 @@ export const sessionEventSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('prompt'),
     text: z.string(),
+    queuedBehindInterrupted: z.literal(true).optional(),
     attachments: z.array(storedAttachmentSchema).optional(),
     /** 谁说的（登录态下才有；老事件没有 = 不知道）。name 读出时按当前账号刷新，删掉的用户显示匿名名。 */
     author: z.object({ id: z.string(), name: z.string(), via: z.string().optional() }).optional(),
@@ -495,7 +496,11 @@ export const sessionEventSchema = z.discriminatedUnion('kind', [
     kind: z.literal('diagnostic'),
     level: z.enum(['info', 'warn', 'error']),
     text: z.string(),
-    uncertainDeliveryId: z.string().min(1).max(128).optional()
+    uncertainDeliveryId: z.string().min(1).max(128).optional(),
+    stallTurn: z.union([
+      z.strictObject({ deliveryId: z.string().min(1).max(128) }),
+      z.strictObject({ promptSeq: z.number().int().positive() })
+    ]).optional()
   }),
   z.object({
     kind: z.literal('context_usage'),

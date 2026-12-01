@@ -7,10 +7,11 @@ export function sessionCommands(
   session: SessionDto,
   extra: readonly SlashCommand[] = [],
   /** 「分叉」此刻为什么不能用（比如这一轮还在跑）；null = 能用。 */
-  forkBlocked: string | null = null
+  forkBlocked: string | null = null,
+  canInterrupt = true
 ): SlashCommand[] {
   const commands: SlashCommand[] = [
-    { name: 'interrupt', hint: '中断这一轮', run: () => api.interrupt(session.id) },
+    ...(canInterrupt ? [{ name: 'interrupt', hint: '中断这一轮', run: () => api.interrupt(session.id) }] : []),
     {
       name: 'new',
       hint: '同一任务、同一 agent 再开一条会话',
@@ -27,7 +28,7 @@ export function sessionCommands(
   }
   // hub 自带动作优先；运行时若报同名命令，以 hub 的为准，避免菜单里出现两个 /new。
   const local = new Set(commands.map((command) => command.name));
-  return [...commands, ...extra.filter((command) => !local.has(command.name))];
+  return [...commands, ...extra.filter((command) => !local.has(command.name) && (canInterrupt || command.name !== 'interrupt'))];
 }
 
 

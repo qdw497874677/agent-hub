@@ -25,7 +25,8 @@ export function CardComposer({
   onInterrupt,
   busy,
   error,
-  awaiting
+  awaiting,
+  canInterrupt = true
 }: {
   readonly session: SessionDto;
   readonly projectId: string;
@@ -41,6 +42,7 @@ export function CardComposer({
   readonly busy: boolean;
   readonly error: string | null;
   readonly awaiting: boolean;
+  readonly canInterrupt?: boolean;
 }) {
   // 卡片活在 React Flow 的节点里，而 React Flow 的节点数据是「非紧急」渲染的：
   // 受控 textarea 在快速连打时会被一次落后的渲染写回旧值，实测 "abcdef" 会变成 "aef"。
@@ -142,7 +144,7 @@ export function CardComposer({
           }}
           onDoubleClick={(event) => event.stopPropagation()}
         />
-        <ActionDot running={running} canSend={canSend} onSend={() => void send()} onInterrupt={onInterrupt} size="sm" />
+        <ActionDot running={running} canInterrupt={canInterrupt} canSend={canSend} onSend={() => void send()} onInterrupt={onInterrupt} size="sm" />
       </div>
     </div>
   );

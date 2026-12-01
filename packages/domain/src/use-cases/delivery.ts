@@ -11,7 +11,7 @@ import type { DeliveryQueue } from '../ports/delivery-queue.ts';
 import { ensureHosted } from './hosting.ts';
 import { recordEvent } from './sessions.ts';
 import { withActiveTask } from './task-admission.ts';
-import { readInFlightTurn, readJournalTail, readRecentTurnDeliveries, turnVerdictInTail } from './turn-evidence.ts';
+import { observeStallTurn, ORPHAN_WARNING_MARKER, readInFlightTurn, readJournalTail, readRecentTurnDeliveries, STALL_WARNING_MARKER, turnVerdictInTail } from './turn-evidence.ts';
 import { admitBranchSession } from './branch-admission.ts';
 import { handoffFirstEnded, handoffRecord } from './handoff-admission.ts';
 
@@ -352,7 +352,7 @@ export async function releaseAfterTurn(deps: DeliveryDeps, sessionId: string, ex
 export const ORPHAN_TURN_MS = 2 * 60_000;
 
 /** 孤儿巡检自己写的诊断前缀；也用它认出「这个回合已经处理过」，避免每个周期重复动作。 */
-export const ORPHAN_TURN_MARKER = '送达后没有进展';
+export const ORPHAN_TURN_MARKER = ORPHAN_WARNING_MARKER;
 
 /**
  * 解析 `HUB_ORPHAN_TURN_MS`：只接受正的安全整数毫秒。
@@ -367,165 +367,28 @@ export function resolveOrphanTurnMs(raw: string | null | undefined): number {
   return value;
 }
 
-interface TurnSignals {
-  /** 投递之后有没有这一轮的真正输出（text / thinking / tool_call / tool_result / …）。 */
-  readonly progress: boolean;
-  /** 这条送达记录是不是已经触发过孤儿处理。 */
-  readonly notice: boolean;
-}
-
 /**
- * 投递之后这一轮有没有真进展。只有 hub 自己写的事件不算：
- * - `prompt`：后面排队的消息一进来就会落一条，不代表上一轮跑了；
- * - `diagnostic`：巡检 / 回收写的提醒，正是「没进展」的证据。
+ * Observe under the session queue, using the same evidence and durable warning as
+ * the stall sweep. A session-only interrupt cannot fence the execution generation,
+ * so even a hosted, exact sending delivery is warning-only.
  */
-async function turnSignalsAfter(
-  deps: Pick<Deps, 'sessions'>,
-  sessionId: SessionId,
-  seq: number
-): Promise<TurnSignals> {
-  const after = await deps.sessions.eventsAfter(sessionId, seq as Seq);
-  let progress = false;
-  let notice = false;
-  for (const entry of after) {
-    if (entry.event.kind === 'prompt') continue;
-    if (entry.event.kind === 'diagnostic') {
-      if (entry.event.text.startsWith(ORPHAN_TURN_MARKER)) notice = true;
-      continue;
-    }
-    progress = true;
-  }
-  return { progress, notice };
-}
-
-/**
- * 处理「派出去了、但迟迟没有任何进展」的回合（#269 第 2 项：有界安全策略）。
- *
- * 真实事故：Worker 升级后还留着旧协议，收到 `taskId: null` 的 start_session 直接丢帧，
- * prompt 记成 delivered 之后永远没有事件。会话一直是 running，这一轮的记录永远占着
- * 队首，后面每句话都只能排队——界面上就是「一直没反应」。
- *
- * 新语义下这条「占着队首」的记录通常是 `sending`（派发成功但还没等到带同一个
- * deliveryId 的 ended）；升级前落库的才是 `delivered`。两种都按下面的策略处理：
- * - 派出后出现过任何真实输出（text / thinking / tool / …）：正常长回合，绝不插手；
- * - 托管表里没有它：`hosting` 缺失 / Worker 掉线都不能证明进程已经停了，可能只是暂时
- *   状态。fail closed，只记一条诊断，等人点「中断」或处理连接；
- * - 托管表里还有它、但毫无进展：先落一条持久标记，再向运行时请求一次 `interrupt`，
- *   让 Worker 自己按真实结果结束这一轮。每个回合最多请求一次（跨重启也认这条标记），不重复轰炸；
- *   如果 Worker 一直不回 ended，队首会一直等着，**绝不**由这里清掉 sending 或伪造结束。
- *
- * 已落盘、带同一个 `deliveryId` 的 ended **不在这里收尾**：收尾钩子挂在 ended 的 stream
- * 上，必须等 `inbox` 走 `releaseAfterTurn`。巡检看到这种行只跳过，避免在钩子完成前
- * 抢先把 `sending` 清掉、提前送出下一句。崩溃后的补收由启动时的显式对账负责。
- *
- * 「每个回合」的绑定是有界的：`interrupt` 只有 sessionId、没有 turn id，所以候选回合在
- * 观察之后可能已经结束、甚至已经开始了新回合。真正动作前会在同一个会话队列锁里重新核对
- * 一次：会话仍 running、候选 id 仍是当前在途 / 最新 delivered、没有另一条 sending、
- * 没有新进展/诊断/ended。任何一项变了就跳过；宁可少动一次，也不把中断打到新回合上。
- * 锁内不等待会重新触发生命周期的回调，因此不会和 `recordEvent` / turn-finisher 形成
- * 重入死锁。
- *
- * 会话枚举逐个会话先精确查 `inFlight`，再退回最近送达，而不是全局「最旧的 50 条」。
- * 后者会让一个永远卡住的会话占满窗口，把后面所有会话饿死；前者最坏是
- * `会话数 × (inFlight + ORPHAN_RECENT_LIMIT)` 次有界查询。新语义的 sending 由 `inFlight`
- * 精确命中，不受 `recent(200)` 窗口影响；只有升级前的 delivered 兜底仍受窗口限制，
- * 被超过 `ORPHAN_RECENT_LIMIT` 条更新的排队消息挤出时会漏检——这是当前端口
- * `recent(sessionId, limit)` 的有界读限制，不声称是强一致的全局扫描。
- *
- * 返回本次实际动作（请求中断 / 记诊断）的条数；重复巡检返回 0。
- */
-const ORPHAN_RECENT_LIMIT = 200;
-
-interface OrphanCandidate {
-  readonly delivery: Delivery;
-  /** sending = 新语义的在途；delivered = 升级前派发成功就写下的旧记录。 */
-  readonly state: 'sending' | 'delivered';
-}
-
 export async function recoverOrphanedTurns(
   deps: DeliveryDeps & Pick<Deps, 'hosting'>,
   now = deps.now(),
   orphanMs = ORPHAN_TURN_MS
 ): Promise<number> {
   const windowMs = Number.isSafeInteger(orphanMs) && orphanMs > 0 ? orphanMs : ORPHAN_TURN_MS;
-  const cutoff = now - windowMs;
   let actions = 0;
-  const sessions = await deps.sessions.listAll();
-  for (const session of sessions) {
-    const sessionId = session.id;
-    const handoff = await handoffRecord(deps, sessionId);
-    if (!handoff.ok || (handoff.value && !(await handoffFirstEnded(deps, handoff.value)))) continue;
-    const inFlight = await deps.deliveries.inFlight(sessionId);
-    // ended 已落盘、只等 hooks 后 release：既不当孤儿打断，也不在这里抢先收尾。
-    if (inFlight && (await findDeliveryEnded(deps, inFlight))) continue;
-    // 状态不是 running 也可能是「上一轮的 ended 覆盖了已排队的下一轮」：
-    // 只要还有持久 sending，就必须继续按在途回合检查，不能因为状态字段把它漏掉。
-    if (session.status !== 'running' && !inFlight) continue;
-
-    const recent = await deps.deliveries.recent(sessionId, ORPHAN_RECENT_LIMIT);
-    // 端口之间出现短暂不一致时不动手：有 sending 但不在 inFlight 里，说明正在变化。
-    if (!inFlight && recent.some((d) => d.state === 'sending')) continue;
-    const delivery = inFlight ?? latestDelivered(recent);
-    if (!delivery || delivery.updatedAt > cutoff) continue;
-    const state: OrphanCandidate['state'] = inFlight ? 'sending' : 'delivered';
-    const signals = await turnSignalsAfter(deps, sessionId, delivery.seq);
-    // 有真实进展，或这个回合已经处理过：什么都不做。
-    if (signals.progress || signals.notice) continue;
-
-    const acted = await deps.queue.run(sessionId, async () => {
-      // 观察和动作之间可能已经结束 / 开始新回合：在会话锁里重新取一次真相。
-      const freshSession = await deps.sessions.byId(sessionId);
-      if (!freshSession) return false;
-      const freshInFlight = await deps.deliveries.inFlight(sessionId);
-      // ended 已在锁内落盘：收尾属于 hooks 后的 release，巡检不抢先清 sending / 放行。
-      if (freshInFlight && (await findDeliveryEnded(deps, freshInFlight))) return false;
-      // 旧的 delivered 回退仍要求会话 running；持久 sending 本身就是回合还活着的证据。
-      if (freshSession.status !== 'running' && !freshInFlight) return false;
-      const fresh = await deps.deliveries.recent(sessionId, ORPHAN_RECENT_LIMIT);
-      if (state === 'sending') {
-        // 候选本身永远由精确 inFlight 命中，不靠这个窗口；这里只是防御端口短暂
-        // 出现「不止一条 sending」的不一致（存储的 claimSend 保证正常不会发生）。
-        if (freshInFlight?.id !== delivery.id) return false;
-        if (fresh.some((d) => d.state === 'sending' && d.id !== delivery.id)) return false;
-      } else if (freshInFlight) {
-        return false;
-      }
-      const current = state === 'sending' ? freshInFlight : latestDelivered(fresh);
-      if (!current || current.id !== delivery.id || current.updatedAt > cutoff) return false;
-      const freshSignals = await turnSignalsAfter(deps, sessionId, current.seq);
-      if (freshSignals.progress || freshSignals.notice) return false;
-
-      const minutes = Math.max(1, Math.round((now - current.updatedAt) / 60_000));
-      const stage = state === 'sending' ? '交给运行时' : '送达';
-      const hosted = deps.hosting.has(sessionId);
-      // 先落「准备请求中断」的持久标记，再发 interrupt：如果进程在两步之间崩掉，
-      // 下一轮巡检会因为标记而不再重复请求——宁可少中断一次，也不跨重启重复轰炸。
-      const pending = hosted
-        ? `${ORPHAN_TURN_MARKER}：这一轮${stage} ${minutes} 分钟仍没有输出，正在请求中断；平台不会代写结束，等运行时报结束后再放行后面的消息。`
-        : `${ORPHAN_TURN_MARKER}：这一轮${stage} ${minutes} 分钟仍没有输出，但无法确认它是否还在机器上运行（托管记录里没有它）。平台不会自动收尾或放行后面的消息，可以点「中断」或检查机器连接。`;
-      await recordEvent(deps, { sessionId, event: { kind: 'diagnostic', level: 'warn', text: pending } });
-      if (!hosted) return true;
-
-      // 托管表里还有它：请运行时中断这一轮，结束与否由 Worker 说了算。
-      let failure: string | null = null;
-      try {
-        const stopped = await deps.gateway.dispatch({ kind: 'interrupt', sessionId });
-        if (!stopped.ok) failure = stopped.error.message;
-      } catch (error: unknown) {
-        failure = error instanceof Error ? error.message : String(error);
-      }
-      if (failure !== null) {
-        // 不重复带孤儿前缀：上面那条已经是本回合的持久标记，这里只补失败原因。
-        await recordEvent(deps, {
-          sessionId,
-          event: {
-            kind: 'diagnostic',
-            level: 'warn',
-            text: `中断请求失败：这一轮${stage} ${minutes} 分钟仍没有输出，尝试请求中断失败（${failure}）；平台不会自动收尾或放行后面的消息。`
-          }
-        });
-      }
-      return true;
+  for (const session of await deps.sessions.listAll()) {
+    const acted = await deps.queue.run(session.id, async () => {
+      const handoff = await handoffRecord(deps, session.id);
+      if (!handoff.ok || (handoff.value && !(await handoffFirstEnded(deps, handoff.value)))) return false;
+      const turn = await observeStallTurn(deps, session.id);
+      // Orphan policy applies only to a dispatched delivery with no progress.
+      if (!turn || !turn.dispatched || turn.noticed || turn.waiting || turn.hasProgress || now - turn.lastProgressAt < windowMs) return false;
+      const minutes = Math.max(1, Math.round((now - turn.lastProgressAt) / 60_000));
+      const text = `${STALL_WARNING_MARKER}：已经 ${minutes} 分钟没有新输出，回合状态需要核对。平台只提醒，不会自动中断，不会自动收尾。`;
+      return (await recordEvent(deps, { sessionId: session.id, event: { kind: 'diagnostic', level: 'warn', text, stallTurn: turn.stallTurn } })).ok;
     });
     if (acted) actions += 1;
   }

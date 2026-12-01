@@ -1,5 +1,5 @@
 import type { JournalEntryDto, SessionDto } from '@agent-hub/contract';
-import { applyFrame, awaitingAfter, catchUp, keyedUnknownId, seedLive, withFullHistory, type Frame, type LiveMap } from './live-core.ts';
+import { applyFrame, awaitingAfter, awaitingFromHistory, catchUp, journalStatus, seedLive, withFullHistory, type Frame, type LiveMap } from './live-core.ts';
 
 type SyncState = 'syncing' | 'stale';
 type HistoryState = 'loading' | 'loaded' | 'error';
@@ -203,11 +203,21 @@ export class LiveSync {
           if (installed) {
             let status = base?.status ?? session.status;
             let awaiting = base?.awaiting ?? false;
+            let queuedAfterLoss = false;
             for (const entry of entries) {
               if (base && entry.seq <= cursor) continue;
-              if (entry.event.kind === 'prompt') status = 'running';
-              if (entry.event.kind === 'ended' && !keyedUnknownId(entry.event)) status = entry.event.outcome;
+              const transition = journalStatus(entry.event);
+              if (transition) {
+                status = transition;
+                queuedAfterLoss = entry.event.kind === 'prompt' && entry.event.queuedBehindInterrupted === true;
+              }
               awaiting = awaitingAfter(awaiting, entry.event, status);
+            }
+            // A DTO that covers this entire history includes status-only changes,
+            // e.g. a Worker re-adopting the still-live run after the queued prompt.
+            if (queuedAfterLoss && item.session?.lastSeq === top && item.session.status !== status) {
+              status = item.session.status;
+              awaiting = awaitingFromHistory(entries, status);
             }
             this.live = { ...this.live, [id]: { ...installed, status, awaiting } };
           }

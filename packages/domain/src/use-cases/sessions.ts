@@ -1,5 +1,5 @@
 import { principalOfSubject, type Subject } from '../access.ts';
-import { applyEvent, deriveSession, forkSession, isContainerSession, isNeverPrompted, markInterrupted, normalizeMcpDisabled, withOptions, MODEL_PINNED } from '../session.ts';
+import { applyEvent, deriveSession, forkSession, isContainerSession, markInterrupted, normalizeMcpDisabled, withOptions, MODEL_PINNED } from '../session.ts';
 import type { Session } from '../session.ts';
 import { findOption, optionValues, type RuntimeOption } from '../option.ts';
 import type { Seq, SessionId, TaskId, WorkspaceGroupId } from '../ids.ts';
@@ -439,6 +439,8 @@ export async function forkSessionUseCase(
 export interface RecordEventCommand {
   readonly sessionId: SessionId;
   readonly event: SessionEvent;
+  /** Only prompt admission under the session queue may assert an exact older sending. */
+  readonly preserveInterrupted?: boolean;
 }
 
 /** 事件落盘 + 广播。seq 由平台分配，worker 不参与编号。 */
@@ -450,8 +452,12 @@ export async function recordEvent(
   if (!session) return err(notFound('会话不存在'));
 
   const now = deps.now();
-  const next = applyEvent(session, command.event, now);
-  await deps.sessions.append(next, command.event, now);
+  const preserveInterrupted = command.preserveInterrupted && command.event.kind === 'prompt' && session.status === 'interrupted';
+  const event = preserveInterrupted && command.event.kind === 'prompt'
+    ? { ...command.event, queuedBehindInterrupted: true as const }
+    : command.event;
+  const next = applyEvent(session, event, now);
+  await deps.sessions.append(next, event, now);
 
   const artifactTaskId = session.taskId;
   if (command.event.kind === 'artifact' && artifactTaskId !== null) {
@@ -470,7 +476,7 @@ export async function recordEvent(
   deps.stream.publish({
     sessionId: session.id,
     seq: next.lastSeq,
-    event: command.event,
+    event,
     status: next.status
   });
   return ok(next);
@@ -820,13 +826,15 @@ export async function interruptSessionUseCase(
   const id = asSessionId(sessionId);
   const session = await deps.sessions.byId(id);
   if (!session) return err(notFound('会话不存在'));
-  if (session.status === 'running' && isNeverPrompted(session)) {
-    // 进程可能根本没托管着（比如 hub 重启过）：停不掉也照样收尾。
-    await deps.gateway.dispatch({ kind: 'interrupt', sessionId: id });
-    const ended = await deps.queue.run(id, () =>
-      recordEvent(deps, { sessionId: id, event: { kind: 'ended', outcome: 'stopped', reason: '还没开始就停止了' } })
-    );
-    return ended.ok ? ok(undefined) : ended;
+  if (session.status === 'running' && session.turn === 0) {
+    const ended = await deps.queue.run(id, async () => {
+      const fresh = await deps.sessions.byId(id);
+      if (!fresh || fresh.status !== 'running' || fresh.turn !== 0) return null;
+      return recordEvent(deps, { sessionId: id, event: { kind: 'ended', outcome: 'stopped', reason: '还没开始就停止了' } });
+    });
+    // No runtime turn exists to interrupt. Sending a session-only interrupt after
+    // releasing the queue could instead hit a first prompt that just started.
+    return ended ? (ended.ok ? ok(undefined) : ended) : ok(undefined);
   }
   const stopped = await deps.gateway.dispatch({ kind: 'interrupt', sessionId: id });
   return stopped.ok ? ok(undefined) : err(stopped.error);

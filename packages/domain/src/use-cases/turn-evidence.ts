@@ -1,7 +1,7 @@
-import { isUnknownOutcomeEnded } from '../attention.ts';
+import { isAskTool, isUnknownOutcomeEnded } from '../attention.ts';
 import type { Delivery } from '../delivery.ts';
 import type { JournalEntry } from '../event.ts';
-import type { SessionId } from '../ids.ts';
+import type { SessionId, Seq } from '../ids.ts';
 import type { DeliveryQueue } from '../ports/delivery-queue.ts';
 import type { SessionRepository } from '../ports/session-repository.ts';
 
@@ -81,4 +81,84 @@ export function turnVerdictInTail(
     return 'open';
   }
   return tail.truncated ? 'unknown' : 'idle';
+}
+
+export const STALL_WARNING_MARKER = '长时间无输出';
+export const ORPHAN_WARNING_MARKER = '送达后没有进展';
+type StallTurn = { readonly deliveryId: string } | { readonly promptSeq: Seq };
+
+/** Read while holding the session queue. This is an observation, not terminal evidence. */
+export async function observeStallTurn(
+  deps: { readonly sessions: SessionRepository; readonly deliveries?: DeliveryQueue },
+  sessionId: SessionId,
+  marker: string = STALL_WARNING_MARKER
+): Promise<{ readonly stallTurn: StallTurn; readonly dispatched: boolean; readonly lastProgressAt: number; readonly hasProgress: boolean; readonly noticed: boolean; readonly waiting: boolean } | null> {
+  const session = await deps.sessions.byId(sessionId);
+  if (!session) return null;
+  const inFlight = await readInFlightTurn(deps.deliveries, sessionId);
+  const recent = await readRecentTurnDeliveries(deps.deliveries, sessionId);
+  if (inFlight && session.status === 'interrupted') return null;
+  if (!inFlight && (session.status !== 'running' || recent.some((d) => d.state === 'sending'))) return null;
+  let delivery = inFlight;
+  if (!delivery) {
+    delivery = [...recent].reverse().find((d) => d.state === 'delivered') ?? null;
+  }
+  let after: readonly JournalEntry[];
+  let startAt: number;
+  let stallTurn: StallTurn;
+  if (delivery) {
+    after = await deps.sessions.eventsAfter(sessionId, delivery.seq as Seq);
+    if (inFlight && after.some(({ event }) =>
+      (event.kind === 'diagnostic' && event.uncertainDeliveryId === inFlight.id) ||
+      (event.kind === 'ended' && event.deliveryId === inFlight.id && isUnknownOutcomeEnded(event)))) return null;
+    if (after.some((entry) => entry.event.kind === 'ended' && !isUnknownOutcomeEnded(entry.event) &&
+      (entry.event.deliveryId === delivery!.id || (!inFlight && entry.event.deliveryId === undefined)))) return null;
+    // Legacy delivered data has no reliable identity if another dispatched prompt intervened.
+    if (!inFlight && recent.some((d) => d.seq > delivery!.seq && (d.state === 'sending' || d.state === 'delivered'))) return null;
+    startAt = delivery.updatedAt;
+    stallTurn = { deliveryId: delivery.id };
+  } else {
+    // An unowned legacy prompt is admissible only with a complete journal and delivery window.
+    if (recent.length >= TURN_RECENT_WINDOW) return null;
+    const tail = await readJournalTail(deps, sessionId);
+    if (tail.truncated) return null;
+    const owned = new Set(recent.map((d) => d.seq));
+    let promptIndex = -1;
+    for (let i = tail.entries.length - 1; i >= 0; i--) {
+      const entry = tail.entries[i]!;
+      if (entry.event.kind === 'ended') return null;
+      if (entry.event.kind === 'prompt' && !owned.has(entry.seq)) { promptIndex = i; break; }
+    }
+    if (promptIndex < 0) return null;
+    startAt = tail.entries[promptIndex]!.at;
+    stallTurn = { promptSeq: tail.entries[promptIndex]!.seq };
+    after = tail.entries.slice(promptIndex + 1);
+  }
+  let lastProgressAt = startAt;
+  let hasProgress = false;
+  let noticed = false;
+  const approvals = new Set<string>();
+  const asks = new Map<string, number>();
+  for (const { event, at } of after) {
+    if (event.kind === 'diagnostic') {
+      if (!event.uncertainDeliveryId) {
+        if (event.stallTurn) {
+          if (('deliveryId' in stallTurn && 'deliveryId' in event.stallTurn && stallTurn.deliveryId === event.stallTurn.deliveryId) ||
+              ('promptSeq' in stallTurn && 'promptSeq' in event.stallTurn && stallTurn.promptSeq === event.stallTurn.promptSeq)) noticed = true;
+        } else if ([marker, STALL_WARNING_MARKER, ORPHAN_WARNING_MARKER].some((prefix) => event.text.startsWith(prefix))) noticed = true;
+      }
+      continue;
+    }
+    if (event.kind === 'approval') {
+      if (event.phase === 'request') approvals.add(event.id); else approvals.delete(event.id);
+      lastProgressAt = Math.max(lastProgressAt, at);
+      hasProgress = true;
+    } else if (event.kind === 'text' || event.kind === 'thinking' || event.kind === 'tool_call' || event.kind === 'tool_result' || event.kind === 'artifact' || event.kind === 'subagent') {
+      lastProgressAt = Math.max(lastProgressAt, at);
+      hasProgress = true;
+      if (event.kind === 'tool_call' && isAskTool(event.name)) asks.set(event.name, (asks.get(event.name) ?? 0) + 1);
+      if (event.kind === 'tool_result' && isAskTool(event.name)) asks.set(event.name, Math.max(0, (asks.get(event.name) ?? 0) - 1));
+    }
+  }
+  return { stallTurn, dispatched: delivery !== null, lastProgressAt, hasProgress, noticed, waiting: approvals.size > 0 || [...asks.values()].some((count) => count > 0) };
 }

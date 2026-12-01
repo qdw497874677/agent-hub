@@ -133,7 +133,7 @@ export function installReviewRoutes(app: Hono<any>, deps: Deps, files: Workspace
       }
       const admitted = await store.admit(scope, { ...input, noteIds: ids, expectedNotes: selected.map(cleanNote), event, payload, now });
       if (admitted.kind === 'conflict') return err(conflict('评审已变化或批次编号冲突'));
-      return ok({ ack: { seq: admitted.batch.seq, deliveryId: admitted.batch.deliveryId, state: 'queued' as const, turn: admitted.batch.turn }, publishedSession: admitted.kind === 'admitted' ? admitted.session : null });
+      return ok({ ack: { seq: admitted.batch.seq, deliveryId: admitted.batch.deliveryId, state: 'queued' as const, turn: admitted.batch.turn }, publishedSession: admitted.kind === 'admitted' ? admitted.session : null, ...(admitted.kind === 'admitted' ? { publishedEvent: admitted.event } : {}) });
     });
     return result.ok ? c.json({ ok: true }, 202) : fail(c, result.error);
   });

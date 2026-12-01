@@ -164,7 +164,7 @@ type PromptSessionDeps = Pick<
 export async function promptSessionUseCase(
   deps: PromptSessionDeps,
   command: PromptCommand,
-  admission?: (input: { event: Extract<SessionEvent, { kind: 'prompt' }>; payload: Delivery['payload']; now: number }) => Promise<Result<{ ack: PromptAck; publishedSession: Session | null }, DomainError>>
+  admission?: (input: { event: Extract<SessionEvent, { kind: 'prompt' }>; payload: Delivery['payload']; now: number }) => Promise<Result<{ ack: PromptAck; publishedSession: Session | null; publishedEvent?: Extract<SessionEvent, { kind: 'prompt' }> }, DomainError>>
 ): Promise<Result<PromptAck, DomainError>> {
   if (command.messageOrigin !== undefined && typeof command.messageBody !== 'string') return err(invalid('消息正文缺失'));
   // Reserved for internally admitted reviews; public prompt IDs cannot impersonate them.
@@ -200,7 +200,7 @@ async function promptSessionAdmitted(
   command: PromptCommand,
   session: Session,
   sessionId: SessionId,
-  admission?: (input: { event: Extract<SessionEvent, { kind: 'prompt' }>; payload: Delivery['payload']; now: number }) => Promise<Result<{ ack: PromptAck; publishedSession: Session | null }, DomainError>>
+  admission?: (input: { event: Extract<SessionEvent, { kind: 'prompt' }>; payload: Delivery['payload']; now: number }) => Promise<Result<{ ack: PromptAck; publishedSession: Session | null; publishedEvent?: Extract<SessionEvent, { kind: 'prompt' }> }, DomainError>>
 ): Promise<Result<PromptAck, DomainError>> {
   const attachments = command.attachments ?? [];
   if (command.text.trim() === '' && attachments.length === 0) return err(invalid('消息不能为空'));
@@ -232,7 +232,7 @@ async function promptSessionAdmitted(
       if (!result.ok) return result;
       const published = result.value.publishedSession;
       if (published) {
-        deps.stream.publish({ sessionId, seq: published.lastSeq, event, status: published.status });
+        deps.stream.publish({ sessionId, seq: published.lastSeq, event: result.value.publishedEvent ?? event, status: published.status });
         if (guidance) await guidance.injected(sessionId, guidance.version).catch(() => undefined);
         // Do not clear a pending members briefing here: group changes are not
         // protected by the session queue and could otherwise be lost after admission.
@@ -256,7 +256,11 @@ async function promptSessionAdmitted(
   const logged = await deps.queue.run(sessionId, async () => {
     const ingress = await admitHandoffIngress(deps, sessionId, command.clientMessageId);
     if (!ingress.ok) return ingress;
-    return recordEvent(deps, { sessionId, event: {
+    // A queued prompt is not evidence that an interrupted in-flight turn is alive.
+    // This exact query and the journal append share the session queue.
+    const inFlight = await deps.deliveries?.inFlight(sessionId);
+    const preserveInterrupted = inFlight != null && !(await findDeliveryEnded(deps, inFlight));
+    return recordEvent(deps, { sessionId, preserveInterrupted, event: {
         kind: 'prompt',
         text: command.messageOrigin ? command.messageBody! : command.text,
         ...(stored.length > 0 ? { attachments: stored } : {}),
@@ -479,7 +483,10 @@ export function ingestWorkerEvent(
     // 注意：这里不调用 finishSending。ended 落盘后先让 hooks 跑，显式 releaseAfterTurn
     // 才精确收掉 sending 并放行下一句；否则 1s 泵可能在钩子完成前就送出 B。
     // Worker 事件不可信：不能让它写入 Hub 的发起类别。
-    let safeEvent = event.kind === 'prompt' ? (({ promptActor: _ignored, messageSource: _ignoredSource, ...rest }) => rest)(event) : event;
+    let safeEvent = event.kind === 'prompt' ? (({ promptActor: _ignored, messageSource: _ignoredSource, queuedBehindInterrupted: _ignoredQueued, ...rest }) => rest)(event) : event;
+    // The stall observers attribute their own warnings. Worker events cannot
+    // suppress those warnings by claiming to be one.
+    if (safeEvent.kind === 'diagnostic' && safeEvent.stallTurn !== undefined) return ok(session);
     if (safeEvent.kind === 'ended' && isUnknownOutcomeEnded(safeEvent) && safeEvent.outcomeUnknown === undefined) {
       safeEvent = { ...safeEvent, outcomeUnknown: true };
     }

@@ -295,6 +295,9 @@ export function forkSession(input: ForkSessionInput): Result<Session, DomainErro
 export function applyEvent(session: Session, event: SessionEvent, now: number): Session {
   const lastSeq = session.lastSeq + 1;
   if (event.kind === 'prompt') {
+    if (session.status === 'interrupted' && event.queuedBehindInterrupted) {
+      return { ...session, lastSeq, turn: session.turn + 1, updatedAt: now };
+    }
     return { ...session, lastSeq, status: 'running', turn: session.turn + 1, updatedAt: now };
   }
   if (event.kind !== 'ended') return { ...session, lastSeq, updatedAt: now };

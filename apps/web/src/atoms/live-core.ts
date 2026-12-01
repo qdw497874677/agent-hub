@@ -370,6 +370,7 @@ export function reasonFromEntries(entries: readonly JournalEntryDto[]): string |
 export function awaitingAfter(previous: boolean, event: SessionEventDto | null, status: SessionDto['status']): boolean {
   if (event === null) return status === 'running' && previous;
   if (event.kind === 'ended') return keyedUnknownId(event) ? previous : false;
+  if (event.kind === 'prompt' && event.queuedBehindInterrupted) return status === 'running' && previous;
   if (event.kind === 'diagnostic' || event.kind === 'context_usage' || event.kind === 'compaction' || event.kind === 'approval' || event.kind === 'commands') return previous;
   return true;
 }
@@ -380,7 +381,9 @@ export function awaitingAfter(previous: boolean, event: SessionEventDto | null, 
  */
 export function awaitingFromHistory(entries: readonly JournalEntryDto[], status: SessionDto['status']): boolean {
   if (status !== 'running') return false;
-  const last = [...entries].sort((a, b) => b.seq - a.seq).find((entry) => !keyedUnknownId(entry.event) && entry.event.kind !== 'diagnostic' && entry.event.kind !== 'context_usage' && entry.event.kind !== 'compaction' && entry.event.kind !== 'approval' && entry.event.kind !== 'commands');
+  const last = [...entries].sort((a, b) => b.seq - a.seq).find(({ event }) =>
+    !keyedUnknownId(event) && !(event.kind === 'prompt' && event.queuedBehindInterrupted) &&
+    event.kind !== 'diagnostic' && event.kind !== 'context_usage' && event.kind !== 'compaction' && event.kind !== 'approval' && event.kind !== 'commands');
   return last !== undefined && last.event.kind !== 'ended';
 }
 
@@ -454,11 +457,18 @@ export function applyFrame(current: LiveMap, frame: Frame): LiveMap {
  * 断线重连后的补帧：把 `events?after=lastSeq` 拿回来的历史当成帧重放。
  * 调用方必须先屏蔽并缓存并发实时帧，再按序重放它们。
  */
+/** Journal status transitions, not a substitute for later live or snapshot status. */
+export function journalStatus(event: SessionEventDto): SessionDto['status'] | undefined {
+  if (event.kind === 'prompt') return event.queuedBehindInterrupted ? 'interrupted' : 'running';
+  if (event.kind === 'ended' && !keyedUnknownId(event)) return event.outcome;
+  return undefined;
+}
+
 export function catchUp(current: LiveMap, sessionId: string, entries: readonly JournalEntryDto[]): LiveMap {
   const previous = current[sessionId];
   if (!previous) return current;
   return entries.reduce<LiveMap>((map, entry) => {
-    const status = entry.event.kind === 'ended' && !keyedUnknownId(entry.event) ? entry.event.outcome : entry.event.kind === 'prompt' ? 'running' : (map[sessionId]?.status ?? previous.status);
+    const status = journalStatus(entry.event) ?? map[sessionId]?.status ?? previous.status;
     return applyFrame(map, { sessionId, seq: entry.seq, event: entry.event, status });
   }, current);
 }

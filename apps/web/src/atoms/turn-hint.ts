@@ -38,6 +38,25 @@ export function uncertainSending(delivery: DeliveryDto, ids: readonly string[]):
   return delivery.state === 'sending' && ids.includes(delivery.id);
 }
 
+/** 投递列表是持久事实：刷新后也不能只靠瞬时事件识别未确认的回合。 */
+export function uncertainTurnDeliveryIds(status: string, deliveries: Iterable<DeliveryDto>, ids: readonly string[] = []): readonly string[] {
+  return [...deliveries].filter((delivery) => delivery.state === 'sending' && (status === 'interrupted' || ids.includes(delivery.id))).map((delivery) => delivery.id);
+}
+
+/** 老提醒可能建议点中断，但当前连接或回合未必还能命中。 */
+export function stallNoticeText(_text: string): string {
+  return '长时间无输出，请检查会话记录和机器连接。平台不会自动确认这一轮的结果。';
+}
+
+/** 只改未确认问话所属回合的结束标记，保留更早回合的真实历史。 */
+export function neutralizeUncertainStops<B extends { readonly kind: string; readonly seq: number }>(blocks: readonly B[], uncertainSeqs: ReadonlySet<number>, heldSeqs: ReadonlySet<number> = new Set()): readonly B[] {
+  let uncertain = false;
+  return blocks.map((block) => {
+    if (block.kind === 'prompt' && (uncertainSeqs.has(block.seq) || !heldSeqs.has(block.seq))) uncertain = uncertainSeqs.has(block.seq);
+    return uncertain && block.kind === 'stopped' ? { ...block, text: '这一轮结果待确认' } : block;
+  });
+}
+
 export function queuedBehindUncertain(delivery: Pick<DeliveryDto, 'seq' | 'state'>, all: Iterable<DeliveryDto>, ids: readonly string[]): boolean {
   if (delivery.state !== 'queued') return false;
   for (const other of all) {

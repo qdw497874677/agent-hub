@@ -36,7 +36,28 @@ test('中断从没发过话的会话：平台记 ended(stopped)，离开 running
   const after = await w.deps.sessions.byId(w.session.id);
   assert.equal(after?.status, 'stopped');
   assert.equal(after?.lastSeq, 1);
-  assert.deepEqual(w.dispatched.map((c) => c.kind), ['interrupt']);
+  assert.deepEqual(w.dispatched.map((c) => c.kind), []);
+});
+
+test('commands 不等于首轮，空会话仍可停止', async () => {
+  const w = await world();
+  await recordEvent(w.deps, { sessionId: w.session.id, event: { kind: 'commands', commands: [] } });
+  assert.ok((await interruptSessionUseCase(w.deps, w.session.id)).ok);
+  assert.equal((await w.deps.sessions.byId(w.session.id))?.status, 'stopped');
+  assert.deepEqual(w.dispatched, []);
+});
+
+test('空会话停止排队前首句已进入：不写 ended 也不中断新回合', async () => {
+  const w = await world();
+  const queue = w.deps.queue;
+  const deps = { ...w.deps, queue: { run: async <T>(id: string, work: () => Promise<T>) => {
+    await recordEvent(w.deps, { sessionId: w.session.id, event: { kind: 'prompt', text: 'first' } });
+    return queue.run(id, work);
+  } } };
+  assert.ok((await interruptSessionUseCase(deps, w.session.id)).ok);
+  assert.equal((await w.deps.sessions.byId(w.session.id))?.status, 'running');
+  assert.equal((await w.deps.sessions.tail(w.session.id, 10)).filter((e) => e.event.kind === 'ended').length, 0);
+  assert.deepEqual(w.dispatched, []);
 });
 
 test('中断正在跑的一轮：只交给 agent，状态等它发 ended', async () => {

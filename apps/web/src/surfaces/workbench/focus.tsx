@@ -26,7 +26,9 @@ import { ScrollToEnd } from '../../atoms/scroll-to-end.tsx';
 import { backgroundActivityText } from '../../atoms/background-activity.ts';
 import { useBackgroundActivity } from '../../atoms/use-background-activity.ts';
 import { useTurnProgress } from '../../atoms/use-turn-progress.ts';
-import { turnHint } from '../../atoms/turn-hint.ts';
+import { turnHint, uncertainTurnDeliveryIds, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { useWorkers, resolveWorker } from '../../shell/workers.tsx';
+import { UncertainTurnNotice } from '../../atoms/uncertain-turn-notice.tsx';
 import { sessionCommands } from '../../atoms/commands.ts';
 import { useIsFetching, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FILES_QUERY, shown } from '../../atoms/files-core.ts';
@@ -574,6 +576,8 @@ export function FocusView({
     }
   }
   const turnRunning = waitingForReply(live, status);
+  const workers = useWorkers();
+  const explicitlyOffline = !workers.failed && resolveWorker(workers.list, session.workerId)?.state === 'offline';
   // 窄屏把工作区收成一个入口；两端的对话进度都在对话末尾。
   const deviceNarrow = useNarrow();
   const narrow = deviceNarrow || (viewWidth > 0 && viewWidth < 768);
@@ -642,7 +646,11 @@ export function FocusView({
   // 以前它们会被抽到输入框上方的独立区块，一条消息在「列表末尾 → 底部区块 → 列表中间」
   // 跳三次，观感很碎，所以现在只打标不改变顺序。
   const held = heldPromptSeqs(deliveriesBySeq);
-  const timelineBlocks = markQueued(blocks, held);
+  const uncertainDeliveryIds = uncertainTurnDeliveryIds(status, deliveriesBySeq.values(), live?.uncertainDeliveryIds);
+  const uncertainTurn = uncertainDeliveryIds.length > 0;
+  const canInterrupt = turnRunning && !uncertainTurn && startupState !== 'offline' && !explicitlyOffline;
+  const uncertainSeqs = new Set([...deliveriesBySeq.values()].filter((item) => uncertainDeliveryIds.includes(item.id)).map((item) => item.seq));
+  const timelineBlocks = markQueued(neutralizeUncertainStops(blocks, uncertainSeqs, held), held);
   // 显式要求显示的内容、需要回答的问题与失败工具都留在摘要外。
   const timelineItems = useMemo(
     () => groupTimeline(timelineBlocks, {
@@ -670,7 +678,7 @@ export function FocusView({
       : lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt),
     deliveries: deliveriesBySeq.values(),
     progress,
-    uncertainDeliveryIds: live?.uncertainDeliveryIds,
+    uncertainDeliveryIds,
     queueReason,
     withdrawQueued: true
   });
@@ -680,7 +688,7 @@ export function FocusView({
   // 不确定送达仍须可见；失败和需要操作的排队状态由 DeliveryNote 自己保留。
   const lastDelivery = lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt);
   const quietLastPrompt = delivery.pending.length === 0 && (visibleHint !== null || (
-    Boolean(syncState) && !(lastDelivery && live?.uncertainDeliveryIds?.includes(lastDelivery.id))
+    Boolean(syncState) && !(lastDelivery && uncertainDeliveryIds.includes(lastDelivery.id))
   ));
   // 批准卡仍然保留原有回合和停止行为；只让动画为尚未处理的批准让位。
   const currentTurn = lastPrompt === undefined ? blocks : blocks.filter((block) => block.seq > lastPrompt);
@@ -895,6 +903,7 @@ export function FocusView({
         </div>
         <StatusPill
           status={status}
+          uncertain={uncertainTurn}
           reason={reason}
           lastSeq={live?.lastSeq ?? session.lastSeq}
           attention={status === 'done' && answerItem ? { possible: answerItem.possible } : null}
@@ -1266,12 +1275,13 @@ export function FocusView({
               {startupState === 'failed' ? <span>· 有排队消息时，可在队首重试或撤回</span> : null}
               {startupState === 'upgrade_required' ? <a className="min-h-11 content-center underline underline-offset-2" href={session.workerId ? `#/machines/${encodeURIComponent(session.workerId)}` : '#/machines'}>查看机器并更新</a> : null}
             </div>
+            {uncertainTurn ? <UncertainTurnNotice /> : null}
             {showHistoryPlaceholder ? <SessionHistoryPlaceholder key={session.id} /> : null}
             {!hasMessages ? historyState === 'loaded' && !syncState ? (
               <p className="text-meta text-tertiary">这条会话还没有说话。在下面写一句，交给 {agentLabel}。</p>
             ) : null : (
               <FileLinksContext.Provider value={fileLinks}>
-                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds: live?.uncertainDeliveryIds }}>
+                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds }}>
                   {timelineItems.map((item) => {
                     const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false) => (
                       <ChatBlock
@@ -1316,7 +1326,7 @@ export function FocusView({
                     quiet={visibleHint !== null || Boolean(syncState)}
                     hasDelivery={(pending) => pending.seq !== undefined && deliveriesBySeq.has(pending.seq)}
                     deliveries={deliveriesBySeq}
-                    uncertainDeliveryIds={live?.uncertainDeliveryIds}
+                    uncertainDeliveryIds={uncertainDeliveryIds}
                     queueReason={queueReason}
                     className={settings.compact ? 'gap-2' : 'gap-4'}
                     renderPrompt={(pending, _index, seq) => (
@@ -1332,7 +1342,7 @@ export function FocusView({
                       />
                     )}
                   />
-                  {reason && !['error', 'stopped'].includes(timelineBlocks[timelineBlocks.length - 1]?.kind ?? '') ? (
+                  {reason && !uncertainTurn && !['error', 'stopped'].includes(timelineBlocks[timelineBlocks.length - 1]?.kind ?? '') ? (
                     <p role="alert" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">{reason}</p>
                   ) : null}
                   {/* 两端都只在对话末尾显示当前进度；空槽保留位置，避免同步时挪动原有消息。 */}
@@ -1451,14 +1461,15 @@ export function FocusView({
             busy={busy}
             error={error}
             awaiting={turnRunning}
-            handoffConflict={live?.uncertainDeliveryIds?.length || delivery.pending.some((item) => item.state === 'unknown')
+            canInterrupt={canInterrupt}
+            handoffConflict={uncertainTurn || delivery.pending.some((item) => item.state === 'unknown')
               ? '有消息送达结果待核对，暂不能交接'
               : turnRunning || delivery.pending.length || held.size ? '有进行中或待送达的消息，暂不能交接' : undefined}
             onChangeOption={(optionId, value) => session.optionSpec.find((option) => option.id === optionId)?.category === 'model'
               ? run(() => onChangeOption(optionId, value), false)
               : onChangeOption(optionId, value)}
             capability={attachmentsCapability(agent?.capabilities)}
-            commands={sessionCommands(session, runtimeCommands, forkHint)}
+            commands={sessionCommands(session, runtimeCommands, forkHint, canInterrupt)}
             projectId={canvas.project.id}
             quote={quote}
           /></HandoffGate>

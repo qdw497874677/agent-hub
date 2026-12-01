@@ -5,12 +5,14 @@ import { Icon } from './icons.tsx';
  */
 export function ActionDot({
   running,
+  canInterrupt = true,
   canSend,
   onSend,
   onInterrupt,
   size
 }: {
   running: boolean;
+  canInterrupt?: boolean;
   canSend: boolean;
   onSend: () => void;
   onInterrupt: () => void;
@@ -33,7 +35,7 @@ export function ActionDot({
           <Icon name="queue" size={icon} />
         </button>
       ) : null}
-      <button
+      {(!running || canInterrupt) ? <button
         type="button"
         data-testid="composer-primary-action"
         aria-label={label}
@@ -48,7 +50,7 @@ export function ActionDot({
       >
         <Icon name="arrow-up" size={icon} className={`${iconSlot} ${running ? 'opacity-0' : 'opacity-100'}`} />
         <Icon name="stop" size={icon - 2} className={`${iconSlot} ${running ? 'opacity-100' : 'opacity-0'}`} />
-      </button>
+      </button> : null}
     </span>
   );
 }

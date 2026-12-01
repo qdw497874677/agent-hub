@@ -79,3 +79,43 @@ test('existing ordinary clientMessageId is never admitted as a second prompt', a
     assert.equal((await store.sessions.eventsAfter(asSessionId('target'), 0)).length, 1);
   } finally { store.close(); }
 });
+
+test('review queued behind interrupted sending preserves status atomically, without changing replay or ordinary prompt state', async () => {
+  for (const scenario of ['interrupted-sending', 'interrupted-idle', 'stopped-sending', 'other-session-sending', 'ended-sending', 'unknown-sending'] as const) {
+    const store = openSqliteStore(':memory:');
+    try {
+      const scope = await seed(store);
+      await store.diffReview.save(scope, note('a'));
+      const status = scenario === 'stopped-sending' ? 'stopped' : 'interrupted';
+      store.db.prepare('UPDATE sessions SET status=?,last_seq=1,turn=1 WHERE id=?').run(status, 'target');
+      if (scenario !== 'interrupted-idle') {
+        const sid = scenario === 'other-session-sending' ? 'source' : 'target';
+        store.db.prepare("INSERT INTO message_delivery(id,session_id,seq,kind,payload,state,attempt,next_at,last_error,created_at,updated_at) VALUES (?,?,1,'prompt','{}','sending',1,1,NULL,1,1)").run('A', sid);
+      }
+      if (scenario === 'ended-sending' || scenario === 'unknown-sending') {
+        const end = { kind: 'ended', outcome: 'interrupted', deliveryId: 'A', ...(scenario === 'unknown-sending' ? { outcomeUnknown: true } : {}) };
+        store.db.prepare('INSERT INTO journal(session_id,seq,type,payload,at,turn) VALUES (?,?,?,?,?,?)').run('target', 2, 'ended', JSON.stringify(end), 1, 1);
+        store.db.prepare('UPDATE sessions SET last_seq=2 WHERE id=?').run('target');
+      }
+      const admitted = await store.diffReview.admit(scope, input(['a']));
+      assert.equal(admitted.kind, 'admitted');
+      if (admitted.kind !== 'admitted') throw new Error('not admitted');
+      const preserve = scenario === 'interrupted-sending' || scenario === 'unknown-sending';
+      const expected = preserve ? 'interrupted' : 'running';
+      assert.equal(admitted.session.status, expected, scenario);
+      assert.equal(admitted.batch.seq, scenario === 'ended-sending' || scenario === 'unknown-sending' ? 3 : 2);
+      assert.equal(admitted.batch.turn, 2);
+      assert.equal((await store.sessions.byId(asSessionId('target')))?.status, expected);
+      assert.equal((await store.deliveries.byId(admitted.batch.deliveryId))?.state, 'queued');
+      const events = await store.sessions.eventsAfter(asSessionId('target'), 0);
+      assert.equal(events.length, scenario === 'ended-sending' || scenario === 'unknown-sending' ? 2 : 1);
+      const event = events.at(-1)?.event;
+      assert.ok(event?.kind === 'prompt');
+      assert.equal('queuedBehindInterrupted' in event, preserve);
+      assert.deepEqual(admitted.event, event);
+      const replay = await store.diffReview.admit(scope, input(['a']));
+      assert.equal(replay.kind, 'replay');
+      assert.equal((await store.sessions.eventsAfter(asSessionId('target'), 0)).length, events.length);
+    } finally { store.close(); }
+  }
+});

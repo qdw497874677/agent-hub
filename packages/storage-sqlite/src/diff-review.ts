@@ -104,7 +104,21 @@ export function createSqliteDiffReview(db: DatabaseSync): DiffReviewStore {
           const row = getNote.get(...scopeArgs(scope), id) as { note: string; batch_id: string | null } | undefined;
           if (!row || row.batch_id !== null || row.note !== expected.get(id)) return conflict;
         }
-        const next = applyEvent(target, input.event, input.now);
+        // The new review is queued behind this exact in-flight prompt; its
+        // admission does not prove the interrupted execution is alive.
+        const sending = target.status === 'interrupted' && db.prepare(`SELECT d.id FROM message_delivery d
+          WHERE d.session_id=? AND d.kind='prompt' AND d.state='sending' AND NOT EXISTS (
+            SELECT 1 FROM journal j WHERE j.session_id=d.session_id AND j.seq>d.seq AND j.type='ended'
+              AND CASE WHEN json_valid(j.payload) THEN
+                json_extract(j.payload,'$.kind')='ended' AND json_extract(j.payload,'$.deliveryId')=d.id
+                AND json_type(j.payload,'$.outcomeUnknown') IS NULL
+                AND NOT (json_extract(j.payload,'$.outcome')='interrupted' AND COALESCE(instr(json_extract(j.payload,'$.reason'),'outcome_unknown'),0)>0)
+              ELSE 0 END
+          ) LIMIT 1`).get(target.id);
+        const event = sending ? { ...input.event, queuedBehindInterrupted: true as const } : input.event;
+        eventJson = JSON.stringify(event);
+        if (Buffer.byteLength(eventJson) > 2 * 1024 * 1024) return conflict;
+        const next = applyEvent(target, event, input.now);
         const deliveryId = randomUUID();
         db.prepare('INSERT INTO diff_review_batch(actor_id,task_id,source_id,batch_id,target_id,note_ids,delivery_id,seq,turn,fingerprint) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...scopeArgs(scope), input.batchId, input.targetSessionId, JSON.stringify(ids), deliveryId, next.lastSeq, next.turn, fingerprint);
         const claim = db.prepare('UPDATE diff_review_note SET batch_id=? WHERE actor_id=? AND task_id=? AND source_id=? AND note_id=? AND batch_id IS NULL AND note=?');
@@ -112,7 +126,7 @@ export function createSqliteDiffReview(db: DatabaseSync): DiffReviewStore {
         db.prepare('INSERT INTO journal(session_id,seq,type,payload,at,turn) VALUES (?,?,?,?,?,?)').run(target.id, next.lastSeq, 'prompt', eventJson, input.now, next.turn);
         db.prepare('UPDATE sessions SET last_seq=?,status=?,turn=?,updated_at=? WHERE id=?').run(next.lastSeq, next.status, next.turn, next.updatedAt, target.id);
         db.prepare('INSERT INTO message_delivery(id,session_id,seq,kind,payload,state,attempt,next_at,last_error,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(deliveryId, target.id, next.lastSeq, 'prompt', payloadJson, 'queued', 0, input.now, null, input.now, input.now);
-        return { kind: 'admitted' as const, batch: { batchId: input.batchId, targetSessionId: input.targetSessionId, noteIds: ids, deliveryId, seq: next.lastSeq, turn: next.turn }, session: next };
+        return { kind: 'admitted' as const, batch: { batchId: input.batchId, targetSessionId: input.targetSessionId, noteIds: ids, deliveryId, seq: next.lastSeq, turn: next.turn }, session: next, event };
       });
     }
   };

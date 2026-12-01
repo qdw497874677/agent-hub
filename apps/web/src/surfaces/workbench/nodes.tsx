@@ -29,7 +29,8 @@ import type { PendingPrompt } from '../../atoms/pending-prompt.ts';
 import { heldPromptSeqs, markQueued } from '../../atoms/prompt-delivery.ts';
 import { PendingPrompts, usePromptDelivery } from '../../atoms/prompt-delivery.tsx';
 import { useDeliveries } from '../../atoms/delivery-note.tsx';
-import { uncertainSending } from '../../atoms/turn-hint.ts';
+import { uncertainSending, uncertainTurnDeliveryIds, stallNoticeText, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { UncertainTurnNotice } from '../../atoms/uncertain-turn-notice.tsx';
 import { NEXT_STATUS } from './task-status.ts';
 import { TaskBadge } from './task-detail.tsx';
 import { useStickToBottom } from '../../atoms/use-stick-to-bottom.ts';
@@ -176,7 +177,7 @@ function BlockView({
   if (block.kind === 'stall') {
     return (
       <p role="status" className="border-l border-rust pl-2 text-meta text-rust">
-        {block.text}
+        {stallNoticeText(block.text)}
       </p>
     );
   }
@@ -354,10 +355,12 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
   // 排队 / 发送中 / 未送达的用户消息只在原处淡一点、多一个圆点，不搬家：
   // 以前它们被抽到 composer 上方的独立区块，一条消息会来回跳三次。
   const held = heldPromptSeqs(deliveriesBySeq);
-  const timeline = cardBlocks(markQueued(blocks, held));
+  const uncertainDeliveryIds = uncertainTurnDeliveryIds(status, deliveriesBySeq.values(), live?.uncertainDeliveryIds);
+  const uncertainTurn = uncertainDeliveryIds.length > 0;
   const uncertainSeqs = new Set([...deliveriesBySeq.values()]
-    .filter((item) => uncertainSending(item, live?.uncertainDeliveryIds ?? []))
+    .filter((item) => uncertainSending(item, uncertainDeliveryIds))
     .map((item) => item.seq));
+  const timeline = cardBlocks(markQueued(neutralizeUncertainStops(blocks, uncertainSeqs, held), held));
 
   async function send(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean> {
     setBusy(true);
@@ -489,7 +492,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
               <span className="sr-only">后台任务还在跑</span>
             </span>
           ) : null}
-          <CardStatus phase={phase} reason={failureReason} />
+          <CardStatus phase={phase} reason={failureReason} uncertain={uncertainTurn} />
           {expanded ? <span className="text-meta text-secondary" title="已在画布中展开" data-testid="card-expanded">◫</span> : null}
           <button
             className={`nodrag rounded-sm border px-1.5 py-0.5 text-meta transition-opacity hover:border-strong hover:text-primary focus:opacity-100 ${
@@ -547,7 +550,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
             projectId={projectId}
             sessionId={session.id}
             agentLabel={agentLabel}
-            handoffConflict={live?.uncertainDeliveryIds?.length || delivery.pending.some((item) => item.state === 'unknown')
+            handoffConflict={uncertainTurn || delivery.pending.some((item) => item.state === 'unknown')
               ? '有消息送达结果待核对，暂不能交接'
               : waitingForReply(live, status) || delivery.pending.length || held.size ? '有进行中或待送达的消息，暂不能交接' : undefined}
             options={sessionOptions.options}
@@ -568,7 +571,8 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
           className={`nowheel nopan nodrag min-h-0 flex-1 cursor-auto select-text touch-pan-y space-y-1.5 overflow-y-auto overscroll-contain pr-1 [overflow-anchor:none] ${
             size ? '' : 'max-h-[320px] min-h-[120px]'
           }`}>
-          {failureReason ? (
+          {uncertainTurn ? <UncertainTurnNotice compact /> : null}
+          {failureReason && !uncertainTurn ? (
             <p className="border-l border-rust pl-2 text-meta text-rust">{failureReason}</p>
           ) : null}
           {blocks.length === 0 && delivery.pending.length === 0 ? (
@@ -592,7 +596,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
             compact
             testIdPrefix="card-"
             deliveries={deliveriesBySeq}
-            uncertainDeliveryIds={live?.uncertainDeliveryIds}
+            uncertainDeliveryIds={uncertainDeliveryIds}
             queueReason={queueReason}
             className="gap-1.5"
             renderPrompt={(pending) => (
@@ -613,6 +617,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
         session={{ ...session, status }}
         projectId={projectId}
         awaiting={waitingForReply(live, status)}
+        canInterrupt={!uncertainTurn && startupState !== 'offline' && worker?.state !== 'offline'}
         draft={draft}
         onDraftChange={onDraftChange}
         onSend={send}
@@ -672,7 +677,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
  * 卡片上的状态位。运行时长不在这里显示：会话卡只有创建时间，
  * 拿它算「已跑」会把排队和空闲也算进去。
  */
-function CardStatus({ phase, reason }: { phase: SessionPhase; reason: string | null }) {
+function CardStatus({ phase, reason, uncertain = false }: { phase: SessionPhase; reason: string | null; uncertain?: boolean }) {
   const tone = phaseTone(phase);
   return (
     <span
@@ -680,10 +685,10 @@ function CardStatus({ phase, reason }: { phase: SessionPhase; reason: string | n
       data-phase={phase}
       data-tone={tone}
       className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-meta text-secondary"
-      title={reason ?? phaseLabel(phase)}
+      title={uncertain ? '结果待确认' : reason ?? phaseLabel(phase)}
     >
       <span aria-hidden className={`block size-[7px] shrink-0 rounded-full ${PHASE_DOT[tone]}`} />
-      <span>{phaseLabel(phase)}</span>
+      <span>{uncertain ? '结果待确认' : phaseLabel(phase)}</span>
     </span>
   );
 }
