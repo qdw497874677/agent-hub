@@ -319,7 +319,8 @@ const deps: Deps = {
     probe: async (workerId) => serverGateway?.gateway.probe?.(workerId) ?? false,
     sessionStartReadiness: startReadiness,
     sessionStartConnection: (workerId) => serverGateway?.gateway.sessionStartConnection?.(workerId) ?? null,
-    sessionModelResumeConnection: (workerId) => serverGateway?.gateway.sessionModelResumeConnection?.(workerId) ?? null,
+    sessionModelResumeConnection: (workerId, requireReverify) => serverGateway?.gateway.sessionModelResumeConnection?.(workerId, requireReverify) ?? null,
+    prepareModelResume: async (command, phase) => serverGateway?.gateway.prepareModelResume?.(command, phase) ?? err(unavailable('Worker 不支持验证原会话')),
     acceptModelResume: (sessionId, workerId, attemptId, connectionId) => serverGateway?.gateway.acceptModelResume?.(sessionId, workerId, attemptId, connectionId) ?? false,
     retrySessionStart: (sessionId, workerId) => {
       failedStartPreparations.delete(sessionId);
@@ -361,6 +362,22 @@ const deps: Deps = {
           } finally {
             if (timer !== undefined) clearTimeout(timer);
           }
+        }
+      }
+      if (start?.requireModelResume) {
+        const expected = start.expectedStartConnectionId;
+        if (!expected || gateway.sessionModelResumeConnection?.(start.workerId) !== expected) return err(unavailable('Worker 连接已改变'));
+        const supportsCutover = gateway.sessionModelResumeConnection?.(start.workerId, true) === expected;
+        if (supportsCutover !== (start.requireModelResumeCutover === true)) return err(unavailable('原会话验证凭据无效'));
+        if (supportsCutover) {
+          // A refused reservation must not rotate credentials used by a live
+          // runtime. Only cut over the exact, idle runtime reserved by this claim.
+          const cutover = await gateway.prepareModelResume?.(start, 'cutover');
+          if (!cutover) return err(unavailable('Worker 不支持验证原会话'));
+          if (!cutover.ok) return cutover;
+          const claim = modelResumes.byId(start.sessionId);
+          if (claim?.state !== 'claimed' || claim.attemptId !== start.startAttemptId || claim.connectionId !== expected
+            || gateway.sessionModelResumeConnection?.(start.workerId, true) !== expected) return err(unavailable('模型重启已失去当前连接'));
         }
       }
       const granted = await providerWiring.grantFor(command);
@@ -1113,9 +1130,16 @@ serverGateway = createServerGateway({
     void store.deliveries.wakeAll(Date.now()).then((n) => n > 0 && log(`送达队列：${n} 条因 ${worker.label} 上线提前重试`));
     if (sessions.length > 0) {
       void workerTurn(worker.workerId, async () => {
-        const ids = await workerAttached(deps, worker.workerId, sessions.filter((session) => !modelResumes.byId(session)));
-        serverGateway?.adopt(worker.workerId, ids);
-        log(`接回 ${ids.length} 个还在跑的会话`);
+        let count = 0;
+        for (const id of sessions) {
+          await deps.queue.run(asSessionId(id), async () => {
+            if (modelResumes.byId(id) || preparingStarts.has(asSessionId(id))) return;
+            const ids = await workerAttached(deps, worker.workerId, [id]);
+            serverGateway?.adopt(worker.workerId, ids);
+            count += ids.length;
+          });
+        }
+        log(`接回 ${count} 个还在跑的会话`);
       }).catch((failure: unknown) => log(`接回会话失败：${(failure as Error).message}`));
     }
   },

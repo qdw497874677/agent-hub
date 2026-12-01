@@ -20,6 +20,8 @@ import {
   WORKER_CAPABILITY_SESSION_START_READY,
   WORKER_CAPABILITY_SESSION_START_NATIVE_REF,
   WORKER_CAPABILITY_MODEL_RESUME_V1,
+  WORKER_CAPABILITY_MODEL_REVERIFY_V2,
+  modelResumePrepare,
   branchAgentSessionRefSchema,
   WORKER_CAPABILITY_OPTION_RECEIPT,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_V1,
@@ -333,6 +335,7 @@ interface Registered {
   sessionStartReady: boolean;
   sessionStartNativeRef: boolean;
   modelResume: boolean;
+  modelReverify: boolean;
   optionReceipt: boolean;
   branchAttempt: boolean;
   branchAttemptAgents: Set<string>;
@@ -576,8 +579,36 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     return entry && entry.sessionStartReady && entry.sessionStartNativeRef && entry.durableDelivery && canInvoke(entry.capabilities, 'sessions')
       ? entry.startConnectionId : null;
   }
-  function sessionModelResumeConnection(workerId: string): string | null {
-    return online(workerId)?.modelResume ? sessionStartConnection(workerId) : null;
+  function sessionModelResumeConnection(workerId: string, requireReverify = false): string | null {
+    const entry = online(workerId);
+    return entry?.modelResume && (!requireReverify || entry.modelReverify) ? sessionStartConnection(workerId) : null;
+  }
+  async function prepareModelResume(command: Extract<WorkerCommand, { kind: 'start_session' }>, phase: 'reserve' | 'cutover'): Promise<Result<void, DomainError>> {
+    const { workerId, startAttemptId, expectedStartConnectionId, resume, agentId, workspaceRoot } = command;
+    const model = command.options['model'];
+    if (!command.requireModelResume || !command.requireModelResumeCutover || !startAttemptId || startAttemptId.length > 128
+      || !expectedStartConnectionId || agentId !== 'opencode' || command.branch || command.branchAttemptId !== undefined
+      || !branchAgentSessionRefSchema.safeParse(resume?.agentSessionRef).success || typeof resume?.agentSessionRef !== 'string'
+      || typeof model !== 'string' || !model.trim() || model.length > 2048 || !workspaceRoot)
+      return { ok: false, error: invalid('Invalid model resume preparation') };
+    const entry = online(workerId);
+    if (!entry?.socket || !entry.channel || sessionModelResumeConnection(workerId, true) !== expectedStartConnectionId)
+      return { ok: false, error: conflict('Worker does not support model resume preparation on the expected connection') };
+    const readiness = sessionStartReadiness(command.sessionId, workerId);
+    const start = starts.get(command.sessionId);
+    const recoveringStrict = (readiness.state === 'failed' || readiness.state === 'starting')
+      && !!start?.modelResume && start.workerId === workerId && start.socket === entry.socket
+      && placement.get(command.sessionId) === workerId;
+    if (readiness.state !== 'ready' && readiness.state !== 'untracked' && !recoveringStrict)
+      return { ok: false, error: conflict('Session is not ready for model resume preparation') };
+    const socket = entry.socket, channel = entry.channel, previousPlacement = placement.get(command.sessionId), previousState = start?.state;
+    const outcome = await channel.request(modelResumePrepare, { phase, sessionId: command.sessionId, attemptId: startAttemptId, agentId: 'opencode', workspaceRoot, agentSessionRef: resume.agentSessionRef, model }, { timeoutMs: 15_000 });
+    if (registry.get(workerId) !== entry || entry.socket !== socket || entry.channel !== channel || socket.readyState !== WebSocket.OPEN
+      || sessionModelResumeConnection(workerId, true) !== expectedStartConnectionId || starts.get(command.sessionId) !== start
+      || placement.get(command.sessionId) !== previousPlacement || start?.state !== previousState)
+      return { ok: false, error: conflict('Worker or session changed during model resume preparation') };
+    if (!outcome.ok) return { ok: false, error: outcome.error.code === 'conflict' || outcome.error.code === 'busy' ? conflict(outcome.error.message) : unavailable(outcome.error.message) };
+    return { ok: true, value: undefined };
   }
   function sessionStartMetadata(sessionId: string, workerId: string, entry: Registered, socket: WebSocket): SessionStartMetadata | undefined {
     const start = starts.get(sessionId);
@@ -1005,6 +1036,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         }
         modelResume = { ref, model, proven: false };
       }
+      if (command.requireModelResumeCutover && (!command.requireModelResume || sessionModelResumeConnection(command.workerId, true) !== command.expectedStartConnectionId))
+        return { ok: false, error: conflict('Worker cannot accept a cutover on the expected connection; command not sent') };
       if (command.expectedStartConnectionId !== undefined && explicitAttempt === undefined)
         return { ok: false, error: invalid('expectedStartConnectionId requires startAttemptId; command not sent') };
       if (explicitAttempt !== undefined) {
@@ -1269,6 +1302,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           sessionStartReady: frame.capabilities?.includes(WORKER_CAPABILITY_SESSION_START_READY) === true,
           sessionStartNativeRef: frame.capabilities?.includes(WORKER_CAPABILITY_SESSION_START_NATIVE_REF) === true,
           modelResume: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_RESUME_V1) === true,
+          modelReverify: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_REVERIFY_V2) === true,
           optionReceipt: frame.capabilities?.includes(WORKER_CAPABILITY_OPTION_RECEIPT) === true,
           branchAttempt: frame.capabilities?.includes(WORKER_CAPABILITY_BRANCH_ATTEMPT) === true,
           branchAttemptAgents: new Set(frame.branchAttemptAgents ?? []),
@@ -1797,6 +1831,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   const gateway: NodeGateway = {
     sessionStartConnection,
     sessionModelResumeConnection,
+    prepareModelResume,
     acceptModelResume,
     sessionStartReadiness,
     retrySessionStart(sessionId: SessionId, workerId?: string | null): void {
@@ -2131,6 +2166,7 @@ function toWire(command: WorkerCommand): ServerToWorker {
         ...(command.branch ? { branch: { ...command.branch } } : {}),
         ...(command.branchAttemptId === undefined ? {} : { branchAttemptId: command.branchAttemptId }),
         ...(command.requireModelResume ? { requireModelResume: true } : {}),
+        ...(command.requireModelResumeCutover ? { requireModelResumeCutover: true } : {}),
         ...(command.tools ? { tools: command.tools } : {}),
         ...(command.mcp && command.mcp.length > 0
           ? { mcp: command.mcp.map((entry) => (entry.transport === 'stdio' ? { ...entry, args: [...entry.args], env: { ...entry.env } } : { ...entry })) }

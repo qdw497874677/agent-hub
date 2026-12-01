@@ -57,3 +57,20 @@ test('unknown survives reconstruction and explicit restore requires a new key', 
   assert.equal(reopened.settle(restore, claim.ref, restore.target), true);
   db.close();
 });
+
+test('reverify at the saved model refreshes only the runtime snapshot', () => {
+  const { db, store, claim, options } = fixture();
+  const desired = JSON.stringify({ thought_level: 'high' });
+  db.prepare('UPDATE sessions SET options=?').run(desired);
+  const verify = { ...claim, target: claim.originalModel };
+  const observed = [{ ...options[0]!, current: verify.target, label: 'Verified Model' }];
+  assert.equal(store.claim(verify), true);
+  assert.equal(store.settle(verify, verify.ref, verify.target, observed), true);
+  const row = db.prepare('SELECT model, model_pinned, options, option_spec FROM sessions').get()!;
+  assert.equal(row['model'], claim.originalModel);
+  assert.equal(row['model_pinned'], 0);
+  assert.equal(row['options'], desired);
+  assert.deepEqual(JSON.parse(row['option_spec'] as string), observed);
+  assert.equal(store.byId('s'), null);
+  db.close();
+});

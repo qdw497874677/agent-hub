@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { AsyncQueue } from '@agent-hub/contract';
 import type { ServerToWorker, WorkerToServer } from '@agent-hub/contract';
 import {
@@ -16,7 +17,7 @@ import {
 } from '@agent-hub/domain';
 import { createLinkCtx } from './ctx.ts';
 import type { WorkerLinkOptions } from './ctx.ts';
-import { installSessions, type Sessions } from './sessions.ts';
+import { installSessions } from './sessions.ts';
 import type { Transport } from './transport.ts';
 
 type StartCommand = Extract<ServerToWorker, { kind: 'start_session' }>;
@@ -72,7 +73,7 @@ function fakeSession(sessionId: string, tag: string, log: string[]): TaggedSessi
   };
 }
 
-function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}): { ctx: ReturnType<typeof createLinkCtx>; sessions: Sessions; frames: WorkerToServer[] } {
+function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}) {
   const ctx = createLinkCtx({
     url: 'ws://127.0.0.1:9/worker',
     token: 't',
@@ -84,22 +85,182 @@ function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}): {
     keepAliveMax: 0,
     ...extra
   });
+  const handlers = new Map<string, (input: any, context: { signal: AbortSignal }) => Promise<unknown>>();
   const channel = {
     request: async () => ({ ok: false as const, error: { code: 'closed', message: '测试没有 hub' } }),
-    handle: () => undefined
+    handle: (method: { name: string }, handler: (input: any, context: { signal: AbortSignal }) => Promise<unknown>) => handlers.set(method.name, handler)
   };
   const frames: WorkerToServer[] = [];
   const transport = {
     channel: channel as unknown as Transport['channel'],
     send: (frame: WorkerToServer) => frames.push(frame),
     originOf: () => ({}),
+    isOrigin: (_command: ServerToWorker, socket: object) => ctx.socket === socket,
     sendOnOrigin: (_command: ServerToWorker, frame: WorkerToServer) => {
       if (frame.type === 'branch_attempt_result' && frame.outcome !== 'both_failed') assert.equal(ctx.sessions.has(frame.sessionId), true);
       frames.push(frame);
     }
   } as unknown as Transport;
-  return { ctx, sessions: installSessions(ctx, transport), frames };
+  return { ctx, sessions: installSessions(ctx, transport), frames, handlers };
 }
+
+test('two phase model resume reserves before stopping and fences starts and prompts', async () => {
+  const log: string[] = [];
+  let prompts = 0;
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    const session = fakeSession('s', 'live', log);
+    return { ok: true, value: { ...session, nativeSessionRef: () => 'ref', prompt: async () => { prompts++; return { ok: true, value: undefined }; }, options: () => [{ id: 'model', label: 'Model', kind: 'select', category: 'model', current: 'm', choices: [] }] } };
+  } };
+  const { ctx, sessions, frames, handlers } = setup(runtime);
+  const socket = Object.assign(new EventEmitter(), { readyState: 1 });
+  ctx.socket = socket as typeof ctx.socket;
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'old' }));
+  const prepare = handlers.get('session.model_resume_prepare')!;
+  const signal = new AbortController().signal;
+  const input = { phase: 'reserve', sessionId: 's', attemptId: 'new', agentId: 'opencode', workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'm' };
+  await assert.rejects(prepare({ ...input, agentSessionRef: 'wrong' }, { signal }));
+  assert.deepEqual(log, []);
+  await prepare(input, { signal });
+  assert.equal(socket.listenerCount('close'), 1);
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'intruder' }));
+  await sessions.run({ kind: 'prompt', sessionId: 's', text: '', parts: [], startAttemptId: 'old', deliveryId: 'blocked' });
+  assert.equal(prompts, 0);
+  assert.ok(frames.some((f) => f.type === 'prompt_start_refused' && f.deliveryId === 'blocked'));
+  assert.deepEqual(log, []);
+  await prepare({ ...input, phase: 'cutover' }, { signal });
+  assert.deepEqual(log, ['dispose:live']);
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'new', resume: { agentSessionRef: 'ref', cursor: 0 }, options: { model: 'm' }, requireModelResume: true, requireModelResumeCutover: true }));
+  assert.equal(socket.listenerCount('close'), 0);
+  assert.equal(ctx.sessions.has('s'), true);
+  await sessions.closeAll();
+});
+
+test('model resume reserve refuses busy session and disconnect expires reservation', async () => {
+  let done!: () => void;
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    return { ok: true, value: { ...fakeSession('s', 'live', []), nativeSessionRef: () => 'ref', prompt: () => new Promise((resolve) => { done = () => resolve({ ok: true, value: undefined }); }) } };
+  } };
+  const { ctx, sessions, handlers } = setup(runtime);
+  const socket = Object.assign(new EventEmitter(), { readyState: 1 }); ctx.socket = socket as typeof ctx.socket;
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode' }));
+  const prompt = sessions.run({ kind: 'prompt', sessionId: 's', text: '', parts: [] });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const prepare = handlers.get('session.model_resume_prepare')!, signal = new AbortController().signal;
+  const input = { phase: 'reserve', sessionId: 's', attemptId: 'new', agentId: 'opencode', workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'm' };
+  await assert.rejects(prepare(input, { signal }));
+  done(); await prompt;
+  await prepare(input, { signal });
+  socket.emit('close');
+  assert.equal(socket.listenerCount('close'), 0);
+  await assert.rejects(prepare({ ...input, phase: 'cutover' }, { signal }));
+  assert.equal(ctx.sessions.has('s'), true);
+  await sessions.closeAll();
+});
+
+test('model resume cold reservations remove listeners across repeated disconnects', async () => {
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() { return { ok: true, value: fakeSession('s', 'cold', []) }; } };
+  const { ctx, sessions, handlers } = setup(runtime);
+  const socket = Object.assign(new EventEmitter(), { readyState: 1 }); ctx.socket = socket as typeof ctx.socket;
+  const prepare = handlers.get('session.model_resume_prepare')!, signal = new AbortController().signal;
+  for (let i = 0; i < 20; i++) {
+    await prepare({ phase: 'reserve', sessionId: 's', attemptId: `a${i}`, agentId: 'opencode', workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'm' }, { signal });
+    assert.equal(socket.listenerCount('close'), 1);
+    socket.emit('close');
+    assert.equal(socket.listenerCount('close'), 0);
+  }
+  await sessions.closeAll();
+});
+
+test('model resume leases expire without accumulating listeners or releasing a newer reservation', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() { return { ok: true, value: fakeSession('s', 'cold', []) }; } };
+  const { ctx, sessions, handlers } = setup(runtime);
+  const socket = Object.assign(new EventEmitter(), { readyState: 1 }); ctx.socket = socket as typeof ctx.socket;
+  const prepare = handlers.get('session.model_resume_prepare')!, signal = new AbortController().signal;
+  const input = { phase: 'reserve', sessionId: 's', attemptId: 'old', agentId: 'opencode', workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'm' };
+  for (let i = 0; i < 12; i++) {
+    await prepare({ ...input, attemptId: `a${i}` }, { signal });
+    assert.equal(socket.listenerCount('close'), 1);
+    t.mock.timers.tick(60_000);
+    assert.equal(socket.listenerCount('close'), 0);
+  }
+  await prepare(input, { signal });
+  t.mock.timers.tick(30_000);
+  socket.emit('close');
+  await prepare({ ...input, attemptId: 'new' }, { signal });
+  t.mock.timers.tick(30_000);
+  assert.equal(socket.listenerCount('close'), 1);
+  await assert.rejects(prepare(input, { signal }));
+  t.mock.timers.tick(30_000);
+  assert.equal(socket.listenerCount('close'), 0);
+  await sessions.closeAll();
+});
+
+test('failed cutover retains possibly live runtime and blocks cold replacement', async () => {
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    return { ok: true, value: { ...fakeSession('s', 'live', []), nativeSessionRef: () => 'ref', async dispose() { throw new Error('unknown disposal'); } } };
+  } };
+  const { ctx, sessions, handlers } = setup(runtime);
+  const socket = Object.assign(new EventEmitter(), { readyState: 1 }); ctx.socket = socket as typeof ctx.socket;
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode' }));
+  const prepare = handlers.get('session.model_resume_prepare')!, signal = new AbortController().signal;
+  const input = { phase: 'reserve', sessionId: 's', attemptId: 'new', agentId: 'opencode', workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'm' };
+  await prepare(input, { signal });
+  await assert.rejects(prepare({ ...input, phase: 'cutover' }, { signal }), /unknown disposal/);
+  assert.equal(socket.listenerCount('close'), 0);
+  assert.equal(ctx.sessions.has('s'), true);
+  await assert.rejects(prepare({ ...input, agentSessionRef: 'wrong' }, { signal }));
+  await assert.rejects(sessions.closeAll(), /unknown disposal/);
+});
+
+test('disconnect during cutover keeps the fence until disposal settles', async () => {
+  let finish!: () => void;
+  let started = 0;
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    started++;
+    return { ok: true, value: { ...fakeSession('s', 'live', []), nativeSessionRef: () => 'ref', dispose: () => new Promise<void>((resolve) => { finish = resolve; }) } };
+  } };
+  const { ctx, sessions, handlers } = setup(runtime);
+  const socket = Object.assign(new EventEmitter(), { readyState: 1 }); ctx.socket = socket as typeof ctx.socket;
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode' }));
+  const prepare = handlers.get('session.model_resume_prepare')!, signal = new AbortController().signal;
+  const input = { phase: 'reserve', sessionId: 's', attemptId: 'new', agentId: 'opencode', workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'm' };
+  await prepare(input, { signal });
+  const cutting = prepare({ ...input, phase: 'cutover' }, { signal });
+  socket.readyState = 3; socket.emit('close');
+  const replacement = Object.assign(new EventEmitter(), { readyState: 1 }); ctx.socket = replacement as typeof ctx.socket;
+  await assert.rejects(prepare(input, { signal }));
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'intruder' }));
+  assert.equal(started, 1);
+  finish();
+  await assert.rejects(cutting);
+  assert.equal(socket.listenerCount('close'), 0);
+  await prepare(input, { signal });
+  replacement.emit('close');
+  await sessions.closeAll();
+});
+
+test('idle timer deferred by reservation rearms on release and still retires live runtime', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const log: string[] = [];
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    return { ok: true, value: { ...fakeSession('s', 'live', log), nativeSessionRef: () => 'ref' } };
+  } };
+  const { ctx, sessions, handlers } = setup(runtime, { sessionIdleMs: 1000 });
+  const socket = Object.assign(new EventEmitter(), { readyState: 1 }); ctx.socket = socket as typeof ctx.socket;
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode' }));
+  const prepare = handlers.get('session.model_resume_prepare')!, signal = new AbortController().signal;
+  await prepare({ phase: 'reserve', sessionId: 's', attemptId: 'new', agentId: 'opencode', workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'm' }, { signal });
+  t.mock.timers.tick(1000);
+  assert.equal(ctx.sessions.has('s'), true);
+  assert.deepEqual(log, []);
+  socket.emit('close');
+  t.mock.timers.tick(1000);
+  await Promise.resolve();
+  assert.equal(ctx.sessions.has('s'), false);
+  assert.deepEqual(log, ['dispose:live']);
+  await sessions.closeAll();
+});
 
 test('provider replacements revoke old loopback relay; native reuse and failed validation preserve the live runtime', async () => {
   const log: string[] = [];
@@ -153,7 +314,8 @@ test('strict OpenCode rehost requires a fresh runtime and exact ready proof', as
     async start(spec) {
       specs.push(spec);
       const session = fakeSession('s', String(specs.length), log);
-      session.nativeSessionRef = () => ref;
+      const startedRef = ref;
+      session.nativeSessionRef = () => startedRef;
       session.options = () => values;
       return { ok: true, value: session };
     }
@@ -212,6 +374,92 @@ test('strict failed runtime start does not retry or report ready', async (t) => 
   await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'failure', resume: { agentSessionRef: 'ref', cursor: 0 }, options: { model: 'm' }, ...{ requireModelResume: true as const } }));
   assert.equal(starts, 1);
   assert.deepEqual(frames.filter((f) => f.type === 'session_start_result').map((f) => [f.state, f.reason]), [['failed', 'runtime']]);
+});
+
+test('strict reverify refuses mismatched or busy live sessions without revoking their relay', async (t) => {
+  const log: string[] = [];
+  let starts = 0;
+  let releasePrompt!: () => void;
+  let enteredPrompt!: () => void;
+  const entered = new Promise<void>((resolve) => { enteredPrompt = resolve; });
+  const blocked = new Promise<void>((resolve) => { releasePrompt = resolve; });
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode'), providers: ['openai-chat'] }, async start() {
+    starts++;
+    const session = fakeSession('s', String(starts), log);
+    session.nativeSessionRef = () => 'actual';
+    session.prompt = async () => { enteredPrompt(); await blocked; return { ok: true, value: undefined }; };
+    return { ok: true, value: session };
+  } };
+  const { sessions, frames, ctx } = setup(runtime);
+  t.after(async () => { releasePrompt(); await sessions.closeAll(); await ctx.providerRelay.stop(); });
+  const provider: NonNullable<StartCommand['provider']> = { slug: 'gw', name: 'GW', protocol: 'openai-chat', models: [{ id: 'm' }], via: 'direct', baseUrl: 'http://127.0.0.1:9/v1', apiKey: 'secret' };
+  const relay = await ctx.providerRelay.open('s', { baseUrl: provider.baseUrl, apiKey: provider.apiKey, protocol: provider.protocol, models: provider.models });
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode' }));
+  const strict = (attempt: string, extra: Partial<StartCommand> = {}) => startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: attempt, resume: { agentSessionRef: 'actual', cursor: 0 }, options: { model: 'm' }, requireModelResume: true, provider, ...extra });
+  await sessions.run(strict('ref', { resume: { agentSessionRef: 'other', cursor: 0 } }));
+  await sessions.run(strict('workspace', { workspaceRoot: '/elsewhere' }));
+  const prompt = sessions.run({ kind: 'prompt', sessionId: 's', text: 'test', parts: [] });
+  await entered;
+  await sessions.run(strict('busy'));
+  assert.equal(starts, 1);
+  assert.deepEqual(log, []);
+  assert.deepEqual(frames.filter((f) => f.type === 'session_start_result').map((f) => [f.startAttemptId, f.state]), [['ref', 'failed'], ['workspace', 'failed'], ['busy', 'failed']]);
+  const response = await fetch(`${relay.baseUrl}/models`, { headers: { authorization: 'Bearer wrong' } });
+  assert.equal(response.status, 401);
+  await response.text();
+  releasePrompt();
+  await prompt;
+});
+
+test('strict reverify refuses while previous startup is in flight', async (t) => {
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  let starts = 0;
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    starts++; entered(); await waiting;
+    return { ok: true, value: fakeSession('s', 'live', []) };
+  } };
+  const { sessions, frames } = setup(runtime);
+  t.after(async () => { release(); await sessions.closeAll(); });
+  const first = sessions.run(startCommand('s', '/tmp', { agentId: 'opencode' }));
+  await started;
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'busy-start', resume: { agentSessionRef: 'actual', cursor: 0 }, options: { model: 'm' }, requireModelResume: true }));
+  assert.ok(frames.some((f) => f.type === 'session_start_result' && f.startAttemptId === 'busy-start' && f.state === 'failed'));
+  assert.equal(starts, 1);
+  release();
+  await first;
+});
+
+test('strict reverify rechecks the live ref after asynchronous workspace validation', async (t) => {
+  const log: string[] = [];
+  let ref = 'actual';
+  let gate = false;
+  let entered!: () => void;
+  let release!: () => void;
+  const enteredCheck = new Promise<void>((resolve) => { entered = resolve; });
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  let starts = 0;
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    starts++;
+    const session = fakeSession('s', 'live', log);
+    session.nativeSessionRef = () => ref;
+    return { ok: true, value: session };
+  } };
+  const files = { check: async () => { if (gate) { entered(); await waiting; } return null; } } as unknown as NonNullable<WorkerLinkOptions['files']>;
+  const { sessions, frames } = setup(runtime, { files });
+  t.after(async () => { release(); await sessions.closeAll(); });
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode' }));
+  gate = true;
+  const verify = sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'race', resume: { agentSessionRef: 'actual', cursor: 0 }, options: { model: 'm' }, requireModelResume: true }));
+  await enteredCheck;
+  ref = 'changed';
+  release();
+  await verify;
+  assert.equal(starts, 1);
+  assert.deepEqual(log, []);
+  assert.ok(frames.some((f) => f.type === 'session_start_result' && f.startAttemptId === 'race' && f.state === 'failed'));
 });
 
 test('strict rehost rejects invalid commands before replacing a live runtime', async (t) => {

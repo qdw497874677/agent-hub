@@ -11,6 +11,7 @@ import {
   WORKER_CAPABILITY_SESSION_START_READY,
   WORKER_CAPABILITY_SESSION_START_NATIVE_REF,
   WORKER_CAPABILITY_MODEL_RESUME_V1,
+  WORKER_CAPABILITY_MODEL_REVERIFY_V2,
   WORKER_CAPABILITY_OPTION_RECEIPT,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1,
@@ -37,6 +38,7 @@ export interface Transport {
   sendOnOrigin(command: object, frame: WorkerToServer): void;
   /** A lightweight identity retaining only the originating socket, not the command payload. */
   originOf(command: ServerToWorker): object;
+  isOrigin(command: ServerToWorker, socket: object): boolean;
   /** agent 清单 = runtime 的描述 + 最近一次探测的就绪状态。 */
   probe(always: boolean): Promise<void>;
   selfCheck(): Promise<void>;
@@ -283,6 +285,7 @@ export function installTransport(ctx: LinkCtx): Transport {
             WORKER_CAPABILITY_SESSION_START_READY,
             WORKER_CAPABILITY_SESSION_START_NATIVE_REF,
             WORKER_CAPABILITY_MODEL_RESUME_V1,
+            WORKER_CAPABILITY_MODEL_REVERIFY_V2,
             WORKER_CAPABILITY_OPTION_RECEIPT,
             WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
             ...(options.workdirTerminal ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_V1] : []),
@@ -426,6 +429,7 @@ export function installTransport(ctx: LinkCtx): Transport {
       if (origin) origins.set(identity, origin);
       return identity;
     },
+    isOrigin(command, socket): boolean { return origins.get(command) === socket && ctx.socket === socket; },
     sendOnOrigin(command, frame): void {
       const origin = origins.get(command);
       if (origin && ctx.socket === origin && ctx.accepted && origin.readyState === WebSocket.OPEN) origin.send(JSON.stringify(frame));

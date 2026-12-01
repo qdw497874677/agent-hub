@@ -18,6 +18,14 @@ const method = <P extends z.ZodType, R extends z.ZodType>(name: string, capabili
   result
 });
 
+/** A socket-bound, short-lived reservation precedes the explicitly accepted idle cutover. */
+export const modelResumePrepare = method('session.model_resume_prepare', 'sessions', z.object({
+  phase: z.enum(['reserve', 'cutover']), sessionId: z.string().min(1),
+  attemptId: z.string().min(1).max(128), agentId: z.literal('opencode'),
+  workspaceRoot: z.string().min(1), agentSessionRef: z.string().min(1).max(2048),
+  model: z.string().min(1).max(2048)
+}), z.object({ accepted: z.literal(true) }));
+
 /**
  * 私有 HTTPS 仓库的鉴权头（`Authorization: Basic …`）：hub 从密钥箱解出来、只交给那台机器的 git。
  * **不进日志、不进错误信息、不回给浏览器**。不传 = 用 Worker 本机的 git 凭据（SSH key / agent）。

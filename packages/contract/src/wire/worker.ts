@@ -29,6 +29,8 @@ export const WORKER_CAPABILITY_SESSION_START_READY = 'session_start_ready';
 /** Ready reports can carry a native ref from the exact runtime object (not every runtime supplies one). */
 export const WORKER_CAPABILITY_SESSION_START_NATIVE_REF = 'session_start_native_ref';
 export const WORKER_CAPABILITY_MODEL_RESUME_V1 = 'model_resume_v1';
+export const WORKER_CAPABILITY_MODEL_REVERIFY_V1 = 'model_reverify_v1';
+export const WORKER_CAPABILITY_MODEL_REVERIFY_V2 = 'model_reverify_v2';
 export const WORKER_CAPABILITY_OPTION_RECEIPT = 'option_receipt';
 export const WORKER_CAPABILITY_WORKDIR_TERMINAL_V1 = 'workdir_terminal_v1';
 export const WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1 = 'workdir_terminal_managed_v1';
@@ -464,6 +466,7 @@ export const startSessionCommandSchema = z.object({
   branchAttemptId: branchAttemptIdSchema.optional(),
   startAttemptId: startAttemptIdSchema.optional(),
   requireModelResume: z.literal(true).optional(),
+  requireModelResumeCutover: z.literal(true).optional(),
   /** 能力层（可选）：旧 worker 收不到就当没有工具。token 不许进日志。 */
   tools: toolAccessSchema.optional(),
   /** MCP 资产（旧 worker 忽略）。stdio 的 env 含密钥明文：只进 agent 进程，不落盘、不进日志。 */

@@ -15,10 +15,10 @@ export const sessionStartupApi = {
   get: (sessionId: string) => call<SessionStartupDto>(`${sq(sessionId)}/startup`, { cache: 'no-store' })
 };
 
-export type ModelSwitchStatus = { readonly state: 'available' | 'unavailable' | 'restarting' | 'unknown'; readonly target?: string };
+export type ModelSwitchStatus = { readonly state: 'available' | 'unavailable' | 'verification_required' | 'restarting' | 'unknown'; readonly target?: string };
 export const modelSwitchApi = {
   get: (sessionId: string) => call<ModelSwitchStatus>(`${sq(sessionId)}/model-switch`, { cache: 'no-store' }),
-  set: (sessionId: string, body: { model: string } | { restore: true }) =>
+  set: (sessionId: string, body: { model: string } | { restore: true } | { verify: true; expectedModel: string }) =>
     post<ModelSwitchStatus | { readonly state: 'applied' }>(`${sq(sessionId)}/model-switch`, body)
 };
 

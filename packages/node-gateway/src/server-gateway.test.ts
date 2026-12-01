@@ -18,7 +18,7 @@ import { agentToDto, agentFromDto } from '@agent-hub/contract/codec';
 import { agentSchema, workerInfoSchema } from '@agent-hub/contract';
 import type { ProjectGitBundleImportInput, ProjectGitBundleImporter } from './project-git-bundle-import.ts';
 import type { RuntimeJob } from '@agent-hub/domain';
-import { RpcFailure, WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1, WORKER_CAPABILITY_MODEL_RESUME_V1, managedRuntimeAssetInstall, managedRuntimeAssetStatus } from '@agent-hub/contract';
+import { RpcFailure, WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1, WORKER_CAPABILITY_MODEL_RESUME_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V2, managedRuntimeAssetInstall, managedRuntimeAssetStatus } from '@agent-hub/contract';
 
 interface Call {
   readonly method: string;
@@ -983,6 +983,8 @@ test('strict model resume needs negotiated bounded proof and explicit commit bef
   const ordinary = [WORKER_CAPABILITY_SESSION_START_READY, WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_SESSION_START_NATIVE_REF];
   const old = await h.connect('old', { capabilities: ordinary });
   const current = await h.connect('current', { capabilities: [...ordinary, WORKER_CAPABILITY_MODEL_RESUME_V1] });
+  const verified = await h.connect('verified', { capabilities: [...ordinary, WORKER_CAPABILITY_MODEL_RESUME_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V2] });
+  const incomplete = await h.connect('incomplete', { capabilities: [WORKER_CAPABILITY_MODEL_REVERIFY_V1, WORKER_CAPABILITY_MODEL_RESUME_V1] });
   const { gateway: g } = h.gateway;
   const sessionId = asSessionId('strict-model-resume');
   const model = 'native/new';
@@ -1001,6 +1003,9 @@ test('strict model resume needs negotiated bounded proof and explicit commit bef
   const option = { kind: 'set_option' as const, sessionId, optionId: 'model', value: 'other', requestId: 'option-2' };
   try {
     assert.equal(g.sessionModelResumeConnection!('old'), null);
+    assert.equal(g.sessionModelResumeConnection!('current', true), null);
+    assert.ok(g.sessionModelResumeConnection!('verified', true));
+    assert.equal(g.sessionModelResumeConnection!('incomplete', true), null);
     assert.equal((await g.dispatch({ ...start, workerId: 'old', expectedStartConnectionId: g.sessionStartConnection!('old')! })).ok, false);
     const connectionId = g.sessionModelResumeConnection!('current')!;
     assert.ok(connectionId);
@@ -1029,7 +1034,56 @@ test('strict model resume needs negotiated bounded proof and explicit commit bef
     assert.deepEqual(g.sessionStartReadiness!(sessionId, 'current'), { state: 'failed', reason: 'configuration' });
     assert.equal(g.acceptModelResume!(sessionId, 'current', 'next', connectionId), false);
     assert.equal((await g.dispatch({ ...start, requireModelResume: undefined, startAttemptId: 'ordinary' })).ok, false);
-  } finally { await h.stop(old, current); }
+  } finally { await h.stop(old, current, verified, incomplete); }
+});
+
+test('model resume preparation requires v2, exact socket and preserves RPC phases', async () => {
+  let drop = false;
+  const h = await harness({ gateway: { echoMs: 0 }, drop: (method) => drop && method === 'session.model_resume_prepare', reply: (method) => method === 'session.model_resume_prepare' ? { accepted: true } : { ok: true } });
+  const base = [WORKER_CAPABILITY_SESSION_START_READY, WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_SESSION_START_NATIVE_REF, WORKER_CAPABILITY_MODEL_RESUME_V1];
+  const old = await h.connect('old-v1', { capabilities: [...base, WORKER_CAPABILITY_MODEL_REVERIFY_V1] });
+  const worker = await h.connect('v2', { capabilities: [...base, WORKER_CAPABILITY_MODEL_REVERIFY_V2] });
+  let replacement: Wire | undefined;
+  const g = h.gateway.gateway;
+  const command = { kind: 'start_session' as const, sessionId: asSessionId('s'), workerId: 'v2', taskId: null, agentId: 'opencode', workspaceRoot: '/tmp', origin: { kind: 'derive' as const }, resume: { agentSessionRef: 'ref', cursor: 0 }, options: { model: 'model' }, startAttemptId: 'attempt', requireModelResume: true as const, requireModelResumeCutover: true as const, expectedStartConnectionId: g.sessionModelResumeConnection!('v2', true)! };
+  try {
+    assert.equal(g.sessionModelResumeConnection!('old-v1', true), null);
+    assert.equal((await g.prepareModelResume!({ ...command, workerId: 'old-v1' }, 'reserve')).ok, false);
+    assert.equal((await g.prepareModelResume!({ ...command, expectedStartConnectionId: 'stale' }, 'reserve')).ok, false);
+    assert.equal((await g.prepareModelResume!(command, 'reserve')).ok, true);
+    assert.equal((await g.prepareModelResume!(command, 'cutover')).ok, true);
+    assert.deepEqual(worker.calls.filter((call) => call.method === 'session.model_resume_prepare').map((call) => (call.params as { phase: string }).phase), ['reserve', 'cutover']);
+    drop = true;
+    const pending = g.prepareModelResume!(command, 'reserve');
+    await until(() => worker.calls.filter((call) => call.method === 'session.model_resume_prepare').length === 3);
+    replacement = await h.connect('v2', { capabilities: [...base, WORKER_CAPABILITY_MODEL_REVERIFY_V2] });
+    assert.equal((await pending).ok, false);
+  } finally { await h.stop(old, worker, ...(replacement ? [replacement] : [])); }
+});
+
+test('model resume recovery admits only the exact current strict starting or failed generation', async () => {
+  const h = await harness({ gateway: { echoMs: 0 }, reply: (method) => method === 'session.model_resume_prepare' ? { accepted: true } : { ok: true } });
+  const caps = [WORKER_CAPABILITY_SESSION_START_READY, WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_SESSION_START_NATIVE_REF, WORKER_CAPABILITY_MODEL_RESUME_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V2];
+  const worker = await h.connect('v2', { capabilities: caps });
+  const other = await h.connect('other', { capabilities: caps });
+  const g = h.gateway.gateway;
+  const command = { kind: 'start_session' as const, sessionId: asSessionId('recover'), workerId: 'v2', taskId: null, agentId: 'opencode', workspaceRoot: '/tmp', origin: { kind: 'derive' as const }, resume: { agentSessionRef: 'ref', cursor: 0 }, options: { model: 'new' }, startAttemptId: 'first', requireModelResume: true as const, expectedStartConnectionId: g.sessionModelResumeConnection!('v2', true)! };
+  const restore = { ...command, startAttemptId: 'restore', options: { model: 'old' }, requireModelResumeCutover: true as const };
+  try {
+    assert.equal((await g.dispatch(command)).ok, true);
+    assert.deepEqual(g.sessionStartReadiness!(command.sessionId, 'v2'), { state: 'starting' });
+    assert.equal((await g.prepareModelResume!(restore, 'reserve')).ok, true);
+    assert.equal((await g.prepareModelResume!({ ...restore, workerId: 'other', expectedStartConnectionId: g.sessionModelResumeConnection!('other', true)! }, 'reserve')).ok, true); // untracked target remains Worker-fenced
+    worker.ws.send(JSON.stringify({ type: 'session_start_result', sessionId: command.sessionId, startAttemptId: 'first', state: 'failed', reason: 'configuration' }));
+    await until(() => g.sessionStartReadiness!(command.sessionId, 'v2').state === 'failed');
+    assert.equal((await g.prepareModelResume!(restore, 'reserve')).ok, true);
+    assert.equal((await g.prepareModelResume!(restore, 'cutover')).ok, true);
+    assert.equal((await g.dispatch({ ...command, requireModelResume: undefined, startAttemptId: 'ordinary' })).ok, false);
+    assert.equal((await g.dispatch(restore)).ok, true);
+    const ordinary = { ...command, sessionId: asSessionId('ordinary-start'), requireModelResume: undefined, startAttemptId: 'ordinary-start' };
+    assert.equal((await g.dispatch(ordinary)).ok, true);
+    assert.equal((await g.prepareModelResume!({ ...restore, sessionId: ordinary.sessionId }, 'reserve')).ok, false);
+  } finally { await h.stop(worker, other); }
 });
 
 test('real negotiated worker reports exact runtime proof for fresh, reused and replaced starts', async () => {

@@ -12,6 +12,7 @@ export interface SessionModelRow {
   readonly detail?: string;
   readonly unavailable?: string;
   readonly newSession?: boolean;
+  readonly verifySession?: boolean;
   readonly select: () => void;
 }
 

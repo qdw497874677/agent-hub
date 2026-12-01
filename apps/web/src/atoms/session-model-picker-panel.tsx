@@ -93,6 +93,7 @@ export function PickerPanel({ current, currentModel, next, alternatives, catalog
                 <span className="truncate text-meta text-secondary">{detail}</span>
               </span>
               {selected ? <span className="flex shrink-0 items-center gap-1 text-meta text-success"><Icon name="check" size={14} />当前</span>
+                : row.verifySession ? <span className="shrink-0 rounded border border-hair px-1 text-meta text-secondary">验证原会话</span>
                 : row.newSession ? <span className="shrink-0 rounded border border-hair px-1 text-meta text-secondary">新建会话</span>
                 : unavailable && !notice?.warning ? <span className="shrink-0 text-meta text-secondary">不可用</span> : null}
             </ComboboxItem>;

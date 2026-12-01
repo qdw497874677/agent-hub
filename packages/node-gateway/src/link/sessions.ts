@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ServerToWorker, SessionEventDto } from '@agent-hub/contract';
-import { RpcFailure, assetsFetch, assetsSync, branchAgentSessionRefSchema, providerTest, sessionStartReadyOptionsSchema } from '@agent-hub/contract';
+import { RpcFailure, assetsFetch, assetsSync, branchAgentSessionRefSchema, modelResumePrepare, providerTest, sessionStartReadyOptionsSchema } from '@agent-hub/contract';
 import { allowsFor, asSessionId, asTaskId, isUnknownOutcomeEnded, withExecutableArg } from '@agent-hub/domain';
 import type { RuntimeSession, SessionEvent, StartSpec } from '@agent-hub/domain';
 import { authHeaders } from '../provider-proxy.ts';
@@ -58,6 +58,29 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
   // Active attempts cannot age out of the bounded recent-delivery cache.
   const activeDeliveries = new Set<string>();
   const optionTails = new Map<string, Promise<void>>();
+  const otherOperations = new Map<string, number>();
+  const deferredIdle = new Set<string>();
+  type Reservation = { socket: NonNullable<LinkCtx['socket']>; attemptId: string; agentId: string; workspaceRoot: string; ref: string; model: string; session: RuntimeSession | null; expires: number; cutover: boolean; cutting: boolean; timer: NodeJS.Timeout; onClose: () => void };
+  const reservations = new Map<string, Reservation>();
+  const releaseReservation = (id: string, reservation: Reservation): void => {
+    if (reservations.get(id) !== reservation || reservation.cutting) return;
+    clearTimeout(reservation.timer);
+    reservation.socket.off('close', reservation.onClose);
+    reservations.delete(id);
+    if (deferredIdle.delete(id) && sessions.has(id)) touch(id);
+  };
+  const reservationOf = (id: string): Reservation | undefined => {
+    const reservation = reservations.get(id);
+    if (reservation && !reservation.cutting && (reservation.expires <= Date.now() || ctx.socket !== reservation.socket || reservation.socket.readyState !== 1)) {
+      releaseReservation(id, reservation);
+      return undefined;
+    }
+    return reservation;
+  };
+  const reservationMatches = (reservation: Reservation, command: StartCommand): boolean =>
+    reservation.attemptId === command.startAttemptId && reservation.agentId === command.agentId
+    && reservation.workspaceRoot === command.workspaceRoot && reservation.ref === command.resume?.agentSessionRef
+    && reservation.model === command.options.model;
   // A bounded dedup cache alone cannot prove a delivery was never attempted
   // after eviction. A monotone Bloom filter may conservatively suppress a
   // refusal on a false positive, but never emits false negative evidence.
@@ -360,13 +383,19 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     // 常驻：用户明确要它一直留着，不按空闲收（仍会随 Worker 重启/退出消失）。
     if (pinnedSessions.has(sessionId)) return;
     if (!(SESSION_IDLE_MS > 0) || !sessions.has(sessionId)) return;
-    const timer = setTimeout(() => void retire(sessionId, `${Math.round(SESSION_IDLE_MS / 1000)} 秒没有活动`), SESSION_IDLE_MS);
+    const timer = setTimeout(() => {
+      if (idleTimers.get(sessionId) !== timer) return;
+      idleTimers.delete(sessionId);
+      if (reservationOf(sessionId)) { deferredIdle.add(sessionId); return; }
+      void retire(sessionId, `${Math.round(SESSION_IDLE_MS / 1000)} 秒没有活动`);
+    }, SESSION_IDLE_MS);
     timer.unref?.();
     idleTimers.set(sessionId, timer);
   }
 
   /** 清掉这条会话的活动记录与计时器（进程已经交出去 / 已经收掉）。 */
   function forget(sessionId: string): void {
+    deferredIdle.delete(sessionId);
     const timer = idleTimers.get(sessionId);
     if (timer) clearTimeout(timer);
     idleTimers.delete(sessionId);
@@ -384,6 +413,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
    * 就不会再报一遍 ended；然后关终端 / 关 provider 中转 / 报 `status:'ended'` / dispose。
    */
   async function retire(sessionId: string, reason: string): Promise<void> {
+    if (reservationOf(sessionId)) return;
     const session = sessions.get(sessionId);
     if (!session) return;
     sessions.delete(sessionId);
@@ -396,12 +426,81 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     await session.dispose().catch(() => undefined);
   }
 
+  channel.handle(modelResumePrepare, async (input, { signal }) => {
+    const { sessionId, attemptId, agentId, workspaceRoot, agentSessionRef: ref, model, phase } = input;
+    const socket = ctx.socket;
+    if (!socket || socket.readyState !== 1 || signal.aborted || !model.trim() || !branchAgentSessionRefSchema.safeParse(ref).success)
+      throw new RpcFailure('conflict', 'Invalid or disconnected model resume preparation');
+    let reservation = reservationOf(sessionId);
+    if (phase === 'reserve') {
+      if (reservation || starting.has(sessionId) || prompting.has(sessionId) || optionTails.has(sessionId) || otherOperations.has(sessionId) || resyncLoops.get(sessionId)?.inFlight)
+        throw new RpcFailure('busy', 'Session is busy or reserved');
+      const session = sessions.get(sessionId) ?? null;
+      if (session) {
+        let matches = false;
+        try {
+          const native = branchAgentSessionRefSchema.safeParse(session.nativeSessionRef?.());
+          matches = native.success && native.data === ref && sessionAgents.get(sessionId) === agentId
+            && workspaces.get(sessionId) === workspaceRoot && sessions.get(sessionId) === session
+            && !starting.has(sessionId) && !prompting.has(sessionId) && !optionTails.has(sessionId) && !otherOperations.has(sessionId)
+            && pendingSubagents(session) === 0 && !resyncLoops.get(sessionId)?.inFlight;
+        } catch { /* No proof. */ }
+        if (!matches) throw new RpcFailure('conflict', 'Live runtime is busy or does not match');
+      }
+      if (ctx.socket !== socket || signal.aborted) throw new RpcFailure('conflict', 'Connection changed');
+      const timer = setTimeout(() => releaseReservation(sessionId, reservation!), 60_000);
+      timer.unref?.();
+      const onClose = () => releaseReservation(sessionId, reservation!);
+      reservation = { socket, attemptId, agentId, workspaceRoot, ref, model, session, expires: Date.now() + 60_000, cutover: false, cutting: false, timer, onClose };
+      reservations.set(sessionId, reservation);
+      socket.once('close', onClose);
+      return { accepted: true as const };
+    }
+    if (!reservation || reservation.socket !== socket || reservation.attemptId !== attemptId || reservation.agentId !== agentId
+      || reservation.workspaceRoot !== workspaceRoot || reservation.ref !== ref || reservation.model !== model || reservation.cutover || reservation.cutting
+      || starting.has(sessionId) || prompting.has(sessionId) || optionTails.has(sessionId) || otherOperations.has(sessionId) || sessions.get(sessionId) !== (reservation.session ?? undefined))
+      throw new RpcFailure('conflict', 'Model resume reservation changed');
+    const session = reservation.session;
+    if (session) {
+      let matches = false;
+      try {
+        const native = branchAgentSessionRefSchema.safeParse(session.nativeSessionRef?.());
+        matches = native.success && native.data === ref && sessionAgents.get(sessionId) === agentId
+          && workspaces.get(sessionId) === workspaceRoot && sessions.get(sessionId) === session
+          && !prompting.has(sessionId) && !starting.has(sessionId) && pendingSubagents(session) === 0 && !resyncLoops.get(sessionId)?.inFlight;
+      } catch { /* No proof. */ }
+      if (!matches || signal.aborted || ctx.socket !== socket) throw new RpcFailure('conflict', 'Live runtime changed before cutover');
+    }
+    reservation.cutting = true;
+    try {
+      if (session) {
+        // Keep ownership and relay intact until disposal succeeds; a thrown dispose
+        // is unknown and must never turn a possibly live handle into a cold start.
+        await session.dispose();
+        if (sessions.get(sessionId) === session) {
+          sessions.delete(sessionId);
+          workspaces.delete(sessionId);
+          forget(sessionId);
+        }
+        ctx.providerRelay.close(sessionId);
+        await closeOwnedTerminals(sessionId);
+      }
+      if (signal.aborted || ctx.socket !== socket || socket.readyState !== 1 || reservation.expires <= Date.now())
+        throw new RpcFailure('conflict', 'Cutover connection or reservation expired');
+      reservation.cutover = true;
+      return { accepted: true as const };
+    } finally {
+      reservation.cutting = false;
+      if (!reservation.cutover || ctx.socket !== socket || reservation.expires <= Date.now()) releaseReservation(sessionId, reservation);
+    }
+  });
+
   /** 保活上限：超过 `KEEPALIVE_MAX` 时按最久没活动先收（`protect` = 刚起来的这条）。 */
   async function trimKeepAlive(protect: string): Promise<void> {
     if (!(KEEPALIVE_MAX > 0)) return;
     while (sessions.size > KEEPALIVE_MAX) {
       const victim = [...sessions.keys()]
-        .filter((id) => id !== protect && !pinnedSessions.has(id))
+        .filter((id) => id !== protect && !pinnedSessions.has(id) && !reservationOf(id))
         .sort((left, right) => (lastActivity.get(left) ?? 0) - (lastActivity.get(right) ?? 0))[0];
       if (!victim) return;
       await retire(victim, `超过保活上限（${KEEPALIVE_MAX} 个进程）`);
@@ -487,7 +586,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       } finally {
         // 已被同 id 的新 start 顶掉 / 已被回收：新的那份才是这条会话，旧的不许再报 ended
         // （否则 server 会撤掉新会话的托管和刚签的工具令牌）；dispose 由顶替方做过了。
-        if (sessions.get(eventSessionId) === session) {
+        if (sessions.get(eventSessionId) === session && !reservationOf(eventSessionId)?.cutting) {
           sessions.delete(eventSessionId);
           workspaces.delete(eventSessionId);
           forget(eventSessionId);
@@ -504,7 +603,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     })();
   }
 
-  async function startSession(command: StartCommand, generation: Generation): Promise<void> {
+  async function startSession(command: StartCommand, generation: Generation, strictPrevious?: RuntimeSession | null): Promise<void> {
     const fail = (reason: 'runtime' | 'configuration'): void => {
       if (keyed(command)) result(generation, 'failed', reason);
       generation.session = undefined;
@@ -533,6 +632,21 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       send({ type: 'event', sessionId: command.sessionId, event: { kind: 'ended', outcome: 'failed', reason: '严格模型恢复配置无效' } });
       return;
     }
+    // The accepted generation fences new prompts. Still recheck identity after
+    // asynchronous preparation, before touching the existing relay or process.
+    const strictOwned = (): boolean => {
+      if (!strictResume) return true;
+      if (generations.get(command.sessionId) !== generation || prompting.has(command.sessionId)
+        || sessions.get(command.sessionId) !== (strictPrevious ?? undefined)) return false;
+      if (!strictPrevious) return true;
+      try {
+        const ref = branchAgentSessionRefSchema.safeParse(strictPrevious.nativeSessionRef?.());
+        return ref.success && ref.data === command.resume?.agentSessionRef
+          && sessionAgents.get(command.sessionId) === command.agentId && workspaces.get(command.sessionId) === command.workspaceRoot
+          && sessions.get(command.sessionId) === strictPrevious && generations.get(command.sessionId) === generation
+          && !prompting.has(command.sessionId);
+      } catch { return false; }
+    };
 
     const outside = options.files ? await options.files.check(command.workspaceRoot) : null;
     if (outside !== null) {
@@ -562,17 +676,10 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       ...(command.tools ? { tools: await toolAccess(command.tools) } : {}),
       ...(command.tools && command.mcp && command.mcp.length > 0 ? { mcp: await mcpAccess(command.mcp) } : {})
     };
-    if (command.provider) {
-      const grant = command.provider;
-      if (!runtime.descriptor.providers?.includes(grant.protocol)) {
-        if (keyed(command)) return fail('configuration');
-        send({ type: 'event', sessionId: command.sessionId, event: { kind: 'ended', outcome: 'failed', reason: `${command.agentId} 不支持 ${grant.protocol} 协议的模型提供商` } });
-        return;
-      }
-      // 真密钥（direct）或中转令牌（via hub）只留在这个进程的中继里；agent 拿到的是本机地址 + 会话令牌
-      const relay = await ctx.providerRelay.open(command.sessionId, { baseUrl: upstreamUrl(ctx, grant.baseUrl), apiKey: grant.apiKey, protocol: grant.protocol, models: grant.models });
-      spec = { ...spec, provider: { slug: grant.slug, name: grant.name, protocol: grant.protocol, models: grant.models, baseUrl: relay.baseUrl, token: relay.token } };
-      options.onLog?.(`会话 ${command.sessionId} 用 hub 模型提供商「${grant.slug}」（${grant.via === 'hub' ? '经 hub 中转' : '本机直连'}）`);
+    if (command.provider && !runtime.descriptor.providers?.includes(command.provider.protocol)) {
+      if (keyed(command)) return fail('configuration');
+      send({ type: 'event', sessionId: command.sessionId, event: { kind: 'ended', outcome: 'failed', reason: `${command.agentId} 不支持 ${command.provider.protocol} 协议的模型提供商` } });
+      return;
     }
     const assets = await options.assets
       ?.current(new Set(command.assetIds ?? []), command.assetDigests)
@@ -593,6 +700,28 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
           event: { kind: 'diagnostic', level: 'warn', text: `这台机器上缺少 ${gone.length} 个资产：${gone.join('、')}；本次会话没有带上它们` }
         });
       }
+    }
+
+    if (!strictOwned()) return fail('configuration');
+    if (strictResume && strictPrevious) {
+      // No asynchronous relay replacement before the last ownership check:
+      // open() itself waits for listen() and revokes the previous relay.
+      sessions.delete(command.sessionId);
+      workspaces.delete(command.sessionId);
+      forget(command.sessionId);
+      await strictPrevious.dispose().catch(() => {});
+      if (!command.provider) ctx.providerRelay.close(command.sessionId);
+      if (generations.get(command.sessionId) !== generation) return fail('configuration');
+    }
+    if (command.provider) {
+      const grant = command.provider;
+      const relay = await ctx.providerRelay.open(command.sessionId, { baseUrl: upstreamUrl(ctx, grant.baseUrl), apiKey: grant.apiKey, protocol: grant.protocol, models: grant.models });
+      spec = { ...spec, provider: { slug: grant.slug, name: grant.name, protocol: grant.protocol, models: grant.models, baseUrl: relay.baseUrl, token: relay.token } };
+      options.onLog?.(`会话 ${command.sessionId} 用 hub 模型提供商「${grant.slug}」（${grant.via === 'hub' ? '经 hub 中转' : '本机直连'}）`);
+    }
+    if (strictResume && generations.get(command.sessionId) !== generation) {
+      if (command.provider) ctx.providerRelay.close(command.sessionId);
+      return fail('configuration');
     }
 
     // 同一会话又来一次 start（比如断线后 server 重新托管）：进程还活着、agent 和工作目录都没变，
@@ -792,16 +921,51 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
    * B 一定看到 A 的会话，走「先 dispose 旧进程再拉起新进程」的替换路径。不同会话互不等待。
    */
   async function run(command: SessionCommand): Promise<void> {
+    if (command.kind === 'start_session' || command.kind === 'prompt') return runInner(command);
+    if (reservationOf(command.sessionId)) return;
+    otherOperations.set(command.sessionId, (otherOperations.get(command.sessionId) ?? 0) + 1);
+    try { await runInner(command); } finally {
+      const remaining = (otherOperations.get(command.sessionId) ?? 1) - 1;
+      if (remaining) otherOperations.set(command.sessionId, remaining); else otherOperations.delete(command.sessionId);
+    }
+  }
+
+  async function runInner(command: SessionCommand): Promise<void> {
     if (command.kind === 'start_session') {
       const sessionId = command.sessionId;
       const generation = newGeneration(command);
+      const reservation = reservationOf(sessionId);
+      if (reservation || command.requireModelResumeCutover) {
+        if (!reservation || !reservation.cutover || reservation.cutting || !command.requireModelResume || !command.requireModelResumeCutover
+          || !reservationMatches(reservation, command) || !transport.isOrigin(command, reservation.socket)) {
+          if (keyed(command)) result(generation, 'failed', 'configuration');
+          return;
+        }
+        releaseReservation(sessionId, reservation);
+      }
+      let strictPrevious: RuntimeSession | null | undefined;
+      if (command.requireModelResume === true) {
+        strictPrevious = sessions.get(sessionId) ?? null;
+        let matches = true;
+        if (strictPrevious) {
+          try {
+            const ref = branchAgentSessionRefSchema.safeParse(strictPrevious.nativeSessionRef?.());
+            matches = sessionAgents.get(sessionId) === command.agentId && workspaces.get(sessionId) === command.workspaceRoot
+              && ref.success && ref.data === command.resume?.agentSessionRef && sessions.get(sessionId) === strictPrevious;
+          } catch { matches = false; }
+        }
+        if (starting.has(sessionId) || prompting.has(sessionId) || !matches) {
+          if (keyed(command)) result(generation, 'failed', 'configuration');
+          return;
+        }
+      }
       generations.set(sessionId, generation);
       const previous = starting.get(sessionId);
       const start = async (): Promise<void> => {
         const closing = closeTails.get(sessionId);
         if (closing) await closing;
         try {
-          await startSession(command, generation);
+          await startSession(command, generation, strictPrevious);
         } catch (error) {
           // Before readiness a managed start exception is a failed start;
           // after readiness it cannot retroactively become a startup failure.
@@ -855,12 +1019,18 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     }
 
     const sessionId = command.sessionId;
+    if (reservationOf(sessionId)) {
+      if (command.kind === 'prompt' && command.startAttemptId !== undefined && command.deliveryId && !attempted(command.deliveryId))
+        transport.sendOnOrigin(command, { type: 'prompt_start_refused', sessionId, startAttemptId: command.startAttemptId, deliveryId: command.deliveryId });
+      return;
+    }
     const pendingStart = starting.get(sessionId);
     if (pendingStart) await pendingStart;
     const session = sessions.get(sessionId);
     const generation = generations.get(sessionId);
     if (command.kind === 'prompt') {
       const matches = (): boolean => {
+        if (reservationOf(sessionId)) return false;
         const current = generations.get(sessionId);
         if (command.startAttemptId !== undefined) return !!session && current === generation && !!current?.ready && current.session === session && current.startAttemptId === command.startAttemptId && sessions.get(sessionId) === session;
         return !!session && sessions.get(sessionId) === session && (!current || (!managedGeneration(current) && current.ready && current.session === session));
@@ -1006,6 +1176,10 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     refuse(command): boolean {
       if (command.kind === 'start_session') {
         const generation = newGeneration(command);
+        if (reservationOf(command.sessionId)) {
+          if (keyed(command)) result(generation, 'failed', 'configuration');
+          return true;
+        }
         generations.set(command.sessionId, generation);
         if (keyed(command)) {
           result(generation, 'failed', 'configuration');
@@ -1021,6 +1195,8 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     },
     forget,
     async closeAll(): Promise<void> {
+      deferredIdle.clear();
+      for (const [id, reservation] of reservations) { reservation.cutting = false; releaseReservation(id, reservation); }
       for (const timer of idleTimers.values()) clearTimeout(timer);
       idleTimers.clear();
       for (const sessionId of [...resyncLoops.keys()]) stopResync(sessionId);

@@ -1,7 +1,7 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, modelSwitchApi, type ModelSwitchStatus } from '../shell/api.ts';
 
-type State = ModelSwitchStatus & { readonly original?: string; readonly error?: string; readonly writing?: boolean; readonly eligibilityChecking?: boolean; readonly durableUnknown?: boolean; readonly polls?: number };
+type State = ModelSwitchStatus & { readonly original?: string; readonly error?: string; readonly writing?: boolean; readonly eligibilityChecking?: boolean; readonly durableUnknown?: boolean; readonly verifying?: boolean; readonly polls?: number };
 const key = (id: string) => ['model-switch', id] as const;
 const MAX_POLLS = 30;
 const canRefresh = (state: State | undefined) => !state || (!state.writing && !state.eligibilityChecking && state.state !== 'restarting' && state.state !== 'unknown');
@@ -24,11 +24,12 @@ export function useModelSwitch(sessionId: string, agentId: string, projectId: st
         const status = await modelSwitchApi.get(sessionId);
         if (previous?.state !== 'restarting') return { ...status, durableUnknown: status.state === 'unknown' && !!status.target };
         if (status.state === 'available') return await settle(previous, status, undefined, signal);
+        if (status.state === 'verification_required') return previous.verifying ? status : { state: 'unknown', target: previous.target, original: previous.original, error: '尚未确认原会话，请重新查看状态' };
         if (status.state === 'unavailable') return status;
         const polls = (previous.polls ?? 0) + 1;
         if (status.state === 'restarting' && polls >= MAX_POLLS) return { ...previous, state: 'unknown', error: '等待时间较长，请重新查看状态' };
-        return { ...status, target: status.target ?? previous.target, original: previous.original, polls, durableUnknown: status.state === 'unknown' && !!status.target };
-      } catch (error) { return { state: 'unknown', target: previous?.target, original: previous?.original, error: (error as Error).message }; }
+        return { ...status, target: status.target ?? previous.target, original: previous.original, verifying: previous.verifying, polls, durableUnknown: status.state === 'unknown' && !!status.target };
+      } catch (error) { return { state: 'unknown', target: previous?.target, original: previous?.original, verifying: previous?.verifying, error: (error as Error).message }; }
     }
   });
   const state = enabled ? query.data : undefined;
@@ -41,7 +42,7 @@ export function useModelSwitch(sessionId: string, agentId: string, projectId: st
     const observed = fresh.optionSpec.find((option) => option.category === 'model')?.current;
     const expected = target ?? status.target ?? previous.target;
     if (typeof observed !== 'string' || !observed || fresh.model !== observed || (expected && observed !== expected && !(allowOriginal && observed === previous.original))) {
-      return { state: 'unknown', target: expected, original: previous.original, error: '运行时尚未报告所选模型' };
+      return { state: 'unknown', target: expected, original: previous.original, verifying: previous.verifying, error: '运行时尚未报告所选模型' };
     }
     client.setQueryData(['session', sessionId], fresh);
     await Promise.all([
@@ -55,8 +56,11 @@ export function useModelSwitch(sessionId: string, agentId: string, projectId: st
     try {
       const status = await modelSwitchApi.get(sessionId);
       if (status.state !== 'available') {
+        if (status.state === 'verification_required' && !previous.verifying && (previous.state === 'restarting' || previous.state === 'unknown')) {
+          write({ state: 'unknown', target: previous.target, original: previous.original, error: '尚未确认原会话，请重新查看状态' }); return;
+        }
         if (status.state === 'unavailable') { write(status); return; }
-        write({ ...status, target: status.target ?? previous.target, original: previous.original, durableUnknown: status.state === 'unknown' && !!status.target }); return;
+        write({ ...status, target: status.target ?? previous.target, original: previous.original, verifying: previous.verifying, durableUnknown: status.state === 'unknown' && !!status.target }); return;
       }
       if (previous.state === 'available' || previous.state === 'unavailable') { write(status); return; }
       if (allowOriginal && !previous.target && !previous.original) {
@@ -71,22 +75,23 @@ export function useModelSwitch(sessionId: string, agentId: string, projectId: st
       }
       write(await settle(previous, status, target, undefined, allowOriginal));
     } catch (error) {
-      write({ state: 'unknown', target: target ?? previous.target, original: previous.original, error: (error as Error).message });
+      write({ state: 'unknown', target: target ?? previous.target, original: previous.original, verifying: previous.verifying, error: (error as Error).message });
     }
   }
 
-  async function change(body: { model: string } | { restore: true }, original?: string) {
+  async function change(body: { model: string } | { restore: true } | { verify: true; expectedModel: string }, original?: string) {
     const previous = client.getQueryData<State>(key(sessionId));
-    if (!previous || previous.writing || previous.eligibilityChecking || previous.state === 'restarting' || ('model' in body ? previous.state !== 'available' : !previous.durableUnknown)) return;
+    if (!previous || previous.writing || previous.eligibilityChecking || client.isFetching({ queryKey: key(sessionId) }) > 0 || previous.state === 'restarting' || ('model' in body ? previous.state !== 'available' : 'verify' in body ? previous.state !== 'verification_required' || !original || body.expectedModel !== original : !previous.durableUnknown)) return;
     const target = 'model' in body ? body.model : original;
-    const next: State = { state: 'restarting', target, original, writing: true };
+    const next: State = { state: 'restarting', target, original, writing: true, verifying: 'verify' in body };
     const cancellation = client.cancelQueries({ queryKey: key(sessionId) }, { revert: false });
     write(next);
     await cancellation;
     try {
       const result = await modelSwitchApi.set(sessionId, body);
       if (result.state === 'applied' || result.state === 'available') await observe({ ...next, writing: false }, target);
-      else write({ ...result, target: result.target ?? target, original, durableUnknown: false });
+      else if (result.state === 'verification_required' || result.state === 'unavailable') write({ state: 'unknown', target, original, error: '操作结果未确认，请重新查看状态' });
+      else write({ ...result, target: result.target ?? target, original, verifying: next.verifying, durableUnknown: false });
     } catch (error) {
       write({ ...next, state: 'unknown', writing: false, error: (error as Error).message });
     }

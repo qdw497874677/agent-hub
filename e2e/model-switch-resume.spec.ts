@@ -163,3 +163,93 @@ for (const mobile of [false, true]) {
     });
   });
 }
+
+for (const mobile of [false, true]) {
+  test.describe(mobile ? '验证触控' : '验证键盘', () => {
+  if (mobile) test.use({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+  for (const surface of ['focus', 'canvas'] as const) {
+    test(`验证原会话后才可跨来源切换：${mobile ? '触控' : '键盘'} ${surface}`, async ({ page, baseURL }) => {
+      await loginByApi(page);
+      const csrf = (await page.context().cookies()).find((c) => c.name === 'hub_csrf')?.value ?? '';
+      const headers = { origin: baseURL!, 'x-hub-csrf': csrf };
+      const workerId = await ensureFakeWorker(page, baseURL!);
+      const dir = mkdtempSync(join(tmpdir(), 'model-verify-'));
+      try {
+        const project = await (await page.request.post('/api/projects', { data: { name: `验证 ${Date.now()}`, rootPath: dir, workerId }, headers })).json() as { id: string };
+        const task = await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '验证' }, headers })).json() as { id: string };
+        const created = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId: 'fakeacp', model: '' }, headers });
+        expect(created.ok(), await created.text()).toBeTruthy();
+        const session = await created.json() as { id: string };
+        const original = 'hub-demo/original';
+        const target = 'my-codex/native-model';
+        let current = original;
+        let state: 'verification_required' | 'restarting' | 'available' | 'unavailable' = 'verification_required';
+        let receipt = false;
+        let reject = true;
+        const writes: unknown[] = [];
+        const inject = (s: Record<string, unknown>) => ({ ...s, agentId: 'opencode', model: current, optionSpec: [{ id: 'model', label: '模型', category: 'model', kind: 'select', current, choices: [original, target].map((value) => ({ kind: 'value', value: { value, label: value } })) }] });
+        await page.route(`**/api/projects/${project.id}/canvas`, async (route) => {
+          const response = await route.fetch(); const body = await response.json();
+          body.sessions = body.sessions.map((s: { id: string }) => s.id === session.id ? inject(s) : s);
+          await route.fulfill({ response, json: body });
+        });
+        await page.route(new RegExp(`/api/sessions/${session.id}$`), async (route) => {
+          const response = await route.fetch(); await route.fulfill({ response, json: inject(await response.json()) });
+        });
+        await page.route(`**/api/sessions/${session.id}/model-switch`, async (route) => {
+          if (route.request().method() === 'GET') {
+            if (state === 'restarting' && receipt) state = 'available';
+            await route.fulfill({ json: { state, ...(state === 'restarting' ? { target: original } : {}) } }); return;
+          }
+          const body = route.request().postDataJSON(); writes.push(body);
+          if ('verify' in body) {
+            if (reject) { await route.fulfill({ status: 409, json: { error: { code: 'conflict', message: '验证条件已变化' } } }); return; }
+            state = 'restarting'; await route.fulfill({ json: { state, target: original } }); return;
+          }
+          current = body.model; state = 'available'; await route.fulfill({ json: { state: 'applied' } });
+        });
+        await page.goto(`/#/p/${project.id}/${surface === 'focus' ? `focus/${session.id}` : 'canvas'}`);
+        const scope = surface === 'canvas' ? page.locator(`.react-flow__node-session[data-id="${session.id}"]`) : page.locator('body');
+        const draft = scope.getByRole('textbox', { name: surface === 'canvas' ? `对 ${session.id.slice(0, 4)} 说一句` : '发送消息', exact: true });
+        await draft.fill('验证前保留草稿');
+        const trigger = scope.getByTestId('session-model-trigger');
+        const picker = page.getByTestId('session-model-picker');
+        const row = picker.locator(`[data-model-id="${target}"]`);
+        const open = async () => { if (mobile) await trigger.tap(); else { await trigger.focus(); await trigger.press('Enter'); } await expect(picker).toBeVisible(); };
+        const select = async () => { await expect(row).toContainText('验证原会话'); if (mobile) await row.tap(); else await row.click(); };
+        await open(); await select();
+        const verify = page.getByTestId('model-switch-verify');
+        await expect(picker).toBeHidden(); await expect(verify).toBeVisible();
+        await expect(verify).toContainText('保存的模型'); await expect(verify).toContainText('空闲进程和此会话的终端');
+        await expect(verify).toContainText('不会新建会话、发送消息或自动切换到所选模型');
+        expect(writes).toEqual([]);
+        await verify.getByRole('button', { name: '取消' }).click();
+        await expect(trigger).toBeFocused(); await expect(draft).toHaveValue('验证前保留草稿');
+        await open(); await select(); await verify.getByRole('button', { name: '确认验证' }).click();
+        await expect(scope.getByTestId('model-switch-status')).toContainText('验证条件已变化');
+        expect(writes).toEqual([{ verify: true, expectedModel: original }]);
+        await scope.getByRole('button', { name: '重新查看状态' }).click();
+        await expect(page.getByTestId('model-switch-status')).toHaveCount(0);
+        reject = false;
+        await open(); await select(); await verify.getByRole('button', { name: '确认验证' }).click();
+        await expect(scope.getByTestId('model-switch-status')).toContainText('正在重启');
+        await expect(scope.getByRole('button', { name: '发送', exact: true })).toBeDisabled();
+        expect(writes).toEqual([{ verify: true, expectedModel: original }, { verify: true, expectedModel: original }]);
+        receipt = true;
+        await expect(page.getByTestId('model-switch-status')).toHaveCount(0);
+        await expect(trigger).toContainText('original');
+        await expect(draft).toHaveValue('验证前保留草稿');
+        await open(); await expect(row).not.toContainText('验证原会话'); if (mobile) await row.tap(); else await row.click();
+        const confirm = page.getByTestId('model-switch-confirm');
+        await expect(confirm).toBeVisible();
+        expect(writes).toHaveLength(2);
+        await confirm.getByRole('button', { name: '确认切换' }).click();
+        await expect.poll(() => writes.length).toBe(3);
+        expect(writes[2]).toEqual({ model: target });
+        await expect(trigger).toContainText('native-model');
+        await expect(draft).toHaveValue('验证前保留草稿');
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  }
+  });
+}

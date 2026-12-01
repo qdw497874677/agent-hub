@@ -71,7 +71,9 @@ export function createSqliteModelResumes(db: DatabaseSync) {
             serialized = JSON.stringify(parsed.map((option: { id: string; kind: string }) => option.id === 'model' && option.kind === 'select' ? { ...option, current: input.target } : option));
           } catch { return false; }
         }
-        const result = db.prepare("UPDATE sessions SET model=?, model_pinned=1, options=json_set(options,'$.model',?), option_spec=? WHERE id=? AND agent_id='opencode' AND worker_id=? AND agent_session=? AND model=?").run(input.target, input.target, serialized, input.sessionId, input.workerId, input.ref, input.originalModel);
+        const result = input.target === input.originalModel
+          ? db.prepare("UPDATE sessions SET option_spec=? WHERE id=? AND agent_id='opencode' AND worker_id=? AND agent_session=? AND model=?").run(serialized, input.sessionId, input.workerId, input.ref, input.originalModel)
+          : db.prepare("UPDATE sessions SET model=?, model_pinned=1, options=json_set(options,'$.model',?), option_spec=? WHERE id=? AND agent_id='opencode' AND worker_id=? AND agent_session=? AND model=?").run(input.target, input.target, serialized, input.sessionId, input.workerId, input.ref, input.originalModel);
         if (Number(result.changes) !== 1) return false;
         db.prepare('DELETE FROM model_resume WHERE session_id=?').run(input.sessionId);
         return true;

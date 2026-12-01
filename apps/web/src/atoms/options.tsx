@@ -53,7 +53,7 @@ const CHIP = 'rounded-full border border-hair bg-transparent px-2.5 hover:bg-hov
 export function OptionControls({ options, values, onChange, sessionId, agentLabel, session, projectId, compact = false, mobileLayout = false, disabled = false, handoffConflict }: Props) {
   const feedback = useOptionFeedback(sessionId);
   const modelSwitch = useModelSwitch(sessionId, session.agentId, projectId);
-  const [confirmation, setConfirmation] = useState<{ model: string; original: string } | null>(null);
+  const [confirmation, setConfirmation] = useState<{ model: string; original: string; verify?: boolean } | null>(null);
   const modelFeedback = feedback[options.find((option) => option.category === 'model')?.id ?? 'model'];
   const handoff = useHandoffCandidates(session, projectId, handoffConflict ?? (modelSwitch.blocked ? '模型切换状态未确认，暂不能交接' : undefined)
     ?? (modelFeedback?.state === 'pending' ? '正在等待模型切换回执，暂不能交接'
@@ -133,6 +133,7 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
             const restart = currentModel !== '' && !sameModelScope(item.value, currentModel);
             const eligibilityChecking = session.agentId === 'opencode' && modelSwitch.eligibilityChecking;
             const supportedSwitch = restart && session.agentId === 'opencode' && !eligibilityChecking && modelSwitch.state?.state === 'available';
+            const needsVerification = restart && session.agentId === 'opencode' && modelSwitch.state?.state === 'verification_required';
             // Runtime group labels are presentation, not necessarily the model's provider.
             const provider = providerOf(session.agentId === 'opencode' ? { ...item, group: undefined } : item);
             const source = `${modelScope(item.value).kind === 'hub' ? 'Hub' : '本机'}${provider === '其它' ? '' : ` · ${provider}`}`;
@@ -142,15 +143,18 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
               : waiting ? '正在等待模型切换回执'
               : uncertain ? '当前切换结果未确认，请重新查看设置'
               : !currentModel ? '当前模型未确认，暂不能切换'
-              : supportedSwitch && handoffConflict ? handoffConflict : undefined;
-            const blockedReason = unavailable ?? (restart && !supportedSwitch && !canStartNew ? '不同来源，当前会话不能切换；此处暂不能新建会话' : undefined);
+              : needsVerification && currentModel !== session.model ? '当前模型与保存的模型不一致，暂不能验证原会话'
+              : (supportedSwitch || needsVerification) && handoffConflict ? handoffConflict : undefined;
+            const blockedReason = unavailable ?? (restart && !supportedSwitch && !needsVerification && !canStartNew ? '不同来源，当前会话不能切换；此处暂不能新建会话' : undefined);
             return {
               id: item.value, label: item.label, keywords: item.keywords, source, unavailable: blockedReason,
-              newSession: restart && !supportedSwitch && !blockedReason,
-              detail: supportedSwitch ? '重启运行时并保留当前对话和草稿。' : restart ? '不同来源，不能在当前会话切换。用此模型新开会话，不带旧对话。' : item.description ?? item.meta,
+              newSession: restart && !supportedSwitch && !needsVerification && !blockedReason,
+              verifySession: needsVerification && !blockedReason,
+              detail: needsVerification ? '先验证原会话，再选择模型。' : supportedSwitch ? '重启运行时并保留当前对话和草稿。' : restart ? '不同来源，不能在当前会话切换。用此模型新开会话，不带旧对话。' : item.description ?? item.meta,
               select: () => {
                 if (blockedReason) return;
-                if (supportedSwitch) setConfirmation({ model: item.value, original: currentModel });
+                if (needsVerification) setConfirmation({ model: item.value, original: currentModel, verify: true });
+                else if (supportedSwitch) setConfirmation({ model: item.value, original: currentModel });
                 else if (restart) openNewSession?.(session, item.value);
                 else runChange(option.id, item.value);
               }
@@ -217,10 +221,11 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
       {mobile ? controls.filter((_, index) => visible[index]?.category === 'model') : controls}
       {mobile && settingsOpen ? <div data-testid="session-options-panel" className="absolute bottom-full right-0 z-20 mb-2 flex w-64 max-w-[80vw] flex-col gap-1 rounded-lg border border-strong bg-overlay p-3 shadow-overlay">{controls.filter((_, index) => visible[index]?.category !== 'model')}{visible.every((option) => option.category === 'model') ? <p className="text-meta text-tertiary">当前会话没有其他可调选项</p> : null}</div> : null}
       {mobile ? <button type="button" data-testid="session-options-trigger" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)} className="min-h-[44px] shrink-0 px-2 text-meta text-tertiary hover:text-primary">设置</button> : null}
-    </div>{handoff.dialog}{confirmation ? <DialogShell title="切换模型" testId="model-switch-confirm" onClose={() => setConfirmation(null)}
+    </div>{handoff.dialog}{confirmation ? <DialogShell title={confirmation.verify ? '验证原会话' : '切换模型'} testId={confirmation.verify ? 'model-switch-verify' : 'model-switch-confirm'} onClose={() => setConfirmation(null)}
       footer={<><button type="button" className={SECONDARY_BUTTON} onClick={() => setConfirmation(null)}>取消</button>
-        <button type="button" className={PRIMARY_BUTTON} onClick={() => { const choice = confirmation; setConfirmation(null); void modelSwitch.change({ model: choice.model }, choice.original); }}>确认切换</button></>}>
-      <p className="text-sub text-secondary">切换到 <span className="break-all text-primary">{confirmation.model}</span> 将重启运行时，当前对话和草稿会保留。</p>
+        <button type="button" className={PRIMARY_BUTTON} disabled={disabled || !!handoffConflict || modelSwitch.blocked || modelSwitch.eligibilityChecking || (confirmation.verify ? modelSwitch.state?.state !== 'verification_required' || session.model !== confirmation.original : modelSwitch.state?.state !== 'available')} onClick={() => { const choice = confirmation; setConfirmation(null); void modelSwitch.change(choice.verify ? { verify: true, expectedModel: choice.original } : { model: choice.model }, choice.original); }}>{confirmation.verify ? '确认验证' : '确认切换'}</button></>}>
+      {confirmation.verify ? <p className="text-sub text-secondary">将使用保存的模型 <span className="break-all text-primary">{confirmation.original}</span> 重新载入同一个 OpenCode 会话，保留对话和草稿。重新载入前可能会关闭现有的空闲进程和此会话的终端。不会新建会话、发送消息或自动切换到所选模型；验证成功后请再次选择模型。</p>
+        : <p className="text-sub text-secondary">切换到 <span className="break-all text-primary">{confirmation.model}</span> 将重启运行时，当前对话和草稿会保留。</p>}
     </DialogShell> : null}</>;
 }
 

@@ -1,9 +1,9 @@
-import { admitBranchSession, admitPlannedPlacement, asAgentId, asSessionId, authorizeSession, authorizeWorker, conflict, err, handoffFirstEnded, handoffRecord, invalid, locationOf, notFound, ok, optionValues, parseHubModel, projectOfSessionOrigin, setupNotReady, startCommand, turnInProgress, unavailable, withActiveTask, type Deps, type DomainError, type Result, type Subject } from '@agent-hub/domain';
+import { admitBranchSession, admitPlannedPlacement, asAgentId, asSessionId, authorizeSession, authorizeWorker, conflict, err, groupSessionRoot, handoffFirstEnded, handoffRecord, invalid, locationOf, notFound, ok, optionValues, parseHubModel, projectOfSessionOrigin, setupNotReady, startCommand, turnInProgress, unavailable, withActiveTask, type Deps, type DomainError, type Result, type Subject } from '@agent-hub/domain';
 import type { createSqliteModelResumes, ModelResumeClaim } from '@agent-hub/storage-sqlite';
 import type { ProviderWiringApi } from './providers.ts';
 
 type Store = ReturnType<typeof createSqliteModelResumes>;
-type State = { state: 'available' | 'unavailable' | 'restarting' | 'unknown'; target?: string };
+type State = { state: 'available' | 'unavailable' | 'verification_required' | 'restarting' | 'unknown'; target?: string };
 export interface ResumeMetadata {
   readonly attemptId: string;
   readonly connectionId: string;
@@ -14,7 +14,7 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
   const active = new Map<string, { input: ModelResumeClaim; timer: ReturnType<typeof setTimeout> }>();
   const proven = new Map<string, { workerId: string; ref: string; model: string; attemptId: string; connectionId: string; isCurrent: () => boolean }>();
   const invalidated = new Map<string, string>();
-  const connection = (worker: string) => deps.gateway.sessionModelResumeConnection?.(worker) ?? null;
+  const connection = (worker: string, requireReverify = false) => deps.gateway.sessionModelResumeConnection?.(worker, requireReverify) ?? null;
   const live = (input: ModelResumeClaim) => active.get(input.sessionId)?.input.attemptId === input.attemptId && connection(input.workerId) === input.connectionId;
   const proofValid = (id: string, workerId: string, ref: string, model: string) => {
     const proof = proven.get(id);
@@ -50,17 +50,40 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
     }
     return true;
   }
+  const savedModelMatches = (session: { model: string; optionSpec: readonly { id: string; kind: string; current: string | boolean }[] }) => {
+    const options = session.optionSpec.filter((option) => option.id === 'model');
+    return !!session.model.trim() && Buffer.byteLength(session.model) <= 2048 && !/[\u0000-\u001f\u007f-\u009f]/.test(session.model)
+      && options.length === 1 && options[0]!.kind === 'select' && options[0]!.current === session.model;
+  };
+  async function verificationEligible(id: string, expectedConnection?: string): Promise<boolean> {
+    const session = await deps.sessions.byId(asSessionId(id));
+    if (!deps.gateway.prepareModelResume || !session || !session.workerId || !session.agentSessionRef || !savedModelMatches(session) || !await ready(id, false)) return false;
+    const project = await projectOfSessionOrigin(deps, session);
+    if (!project || !(await admitPlannedPlacement(deps, session, { verify: false })).ok) return false;
+    const where = await locationOf(deps, project, session);
+    const workspace = await deps.workspaces.byId(session.workspaceId!);
+    const group = session.groupId ? await deps.workspaceGroups.byId(session.groupId) : null;
+    const exactRoot = session.groupId ? (group ? groupSessionRoot(group) : '') : workspace?.path;
+    const currentConnection = connection(session.workerId, true);
+    return !!exactRoot && where.root === exactRoot && (where.workerId === null || where.workerId === session.workerId)
+      && !!currentConnection && (!expectedConnection || currentConnection === expectedConnection) && !proofValid(id, session.workerId, session.agentSessionRef, session.model)
+      && deps.gateway.sessionStartReadiness?.(asSessionId(id), session.workerId).state === 'untracked';
+  }
   async function state(id: string): Promise<State> {
     const record = store.byId(id);
     if (record) return { state: record.state === 'claimed' && live(record) ? 'restarting' : 'unknown', target: record.target };
-    return { state: await ready(id) ? 'available' : 'unavailable' };
+    const available = await ready(id);
+    const verify = !available && await verificationEligible(id);
+    const latest = store.byId(id);
+    if (latest) return { state: latest.state === 'claimed' && live(latest) ? 'restarting' : 'unknown', target: latest.target };
+    return { state: available ? 'available' : verify ? 'verification_required' : 'unavailable' };
   }
   return {
     async get(actor: Subject | null, id: string): Promise<Result<State, DomainError>> {
       const allowed = await authorized(actor, id);
       return allowed.ok ? ok(await state(id)) : allowed;
     },
-    async start(actor: Subject | null, id: string, request: { model: string } | { restore: true }): Promise<Result<State, DomainError>> {
+    async start(actor: Subject | null, id: string, request: { model: string } | { restore: true } | { verify: true; expectedModel: string }): Promise<Result<State, DomainError>> {
       const before = await authorized(actor, id);
       if (!before.ok) return before;
       return withActiveTask(deps, before.value.session.taskId, () => deps.queue.run(asSessionId(id), async () => {
@@ -69,7 +92,10 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
         const { session, project } = checked.value;
         if (startupBusy(id)) return err(conflict('会话启动准备尚未完成'));
         const restoring = 'restore' in request;
-        if (!await ready(id, !restoring) || !session.workerId || !session.agentSessionRef || !project) return err(unavailable('当前 Worker 不支持安全模型重启'));
+        const verifying = 'verify' in request;
+        if (verifying && request.expectedModel !== session.model) return err(conflict('原模型已改变，请重新确认'));
+        const verifyConnection = verifying && session.workerId ? connection(session.workerId, true) : null;
+        if (!(verifying ? !!verifyConnection && await verificationEligible(id, verifyConnection) : await ready(id, !restoring)) || !session.workerId || !session.agentSessionRef || !project) return err(unavailable('当前 Worker 不支持安全模型重启'));
         let prior = store.byId(id);
         if (prior?.state === 'claimed' && !live(prior)) { markUnknown(prior); prior = store.byId(id); }
         if (restoring ? !prior || prior.state !== 'unknown' : !!prior) return err(conflict('模型重启状态不允许此操作'));
@@ -80,9 +106,9 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
           if (!handoff.ok) return handoff;
           if (handoff.value && !(await handoffFirstEnded(deps, handoff.value))) return err(conflict('交接首轮尚未完成'));
         }
-        const model = restoring ? prior!.originalModel : request.model;
+        const model = restoring ? prior!.originalModel : verifying ? session.model : request.model;
         if (!model || Buffer.byteLength(model) > 2048 || /[\u0000-\u001f\u007f-\u009f]/.test(model)) return err(invalid('模型无效'));
-        if (!restoring) {
+        if (!restoring && !verifying) {
           if ((parseHubModel(session.model)?.slug ?? null) === (parseHubModel(model)?.slug ?? null)) return err(invalid('同提供商模型请使用普通选项切换'));
           if (parseHubModel(model)) {
             const allowed = await providers.modelSwitchable(actor, model, project.teamId ?? null);
@@ -102,16 +128,38 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
         if (!planned.ok) return planned;
         const where = await locationOf(deps, project, session);
         if (!where.root || (where.workerId !== null && where.workerId !== session.workerId)) return err(conflict('无法确认原工作空间落点'));
-        const connectionId = connection(session.workerId);
+        const connectionId = verifying ? verifyConnection : connection(session.workerId);
         if (!connectionId) return err(unavailable('Worker 不支持安全模型重启'));
-        if (!restoring && !proofValid(id, session.workerId, session.agentSessionRef, session.model)) return err(unavailable('原模型运行状态无法确认'));
+        const upgraded = connection(session.workerId, true) === connectionId;
         const input: ModelResumeClaim = { sessionId: id, workerId: session.workerId, ref: session.agentSessionRef, originalModel: session.model, target: model, attemptId: crypto.randomUUID(), connectionId };
+        const command = { ...startCommand({ ...session, model, workerId: session.workerId }, where.root, { agentSessionRef: session.agentSessionRef, cursor: session.lastSeq }), startAttemptId: input.attemptId, expectedStartConnectionId: connectionId, requireModelResume: true as const, ...(upgraded ? { requireModelResumeCutover: true as const } : {}) };
+        if (upgraded) {
+          if (!deps.gateway.prepareModelResume) return err(unavailable('Worker 无法预留安全模型重启'));
+          try {
+            const reservation = await deps.gateway.prepareModelResume(command, 'reserve');
+            if (!reservation.ok) return reservation;
+          } catch { return err(unavailable('Worker 无法预留安全模型重启')); }
+        } else if (verifying) return err(unavailable('Worker 不支持安全模型验证'));
+        if (verifying) {
+          if (!await verificationEligible(id, connectionId)) return err(unavailable('原模型状态无法验证'));
+        } else if (!await ready(id, !restoring)) return err(unavailable('原模型运行状态无法确认'));
+        if ((await deps.deliveries.pendingFor(session.id)).length || await turnInProgress({ ...deps, deliveries: deps.deliveries }, session.id)) return err(conflict('会话繁忙或送达状态未确认'));
+        const latestWhere = await locationOf(deps, project, session);
+        const current = await deps.sessions.byId(session.id);
+        const currentPrior = store.byId(id);
+        if (!current || current.workerId !== session.workerId || current.agentSessionRef !== session.agentSessionRef || current.model !== session.model
+          || current.workspaceId !== session.workspaceId || current.groupId !== session.groupId || current.taskId !== session.taskId
+          || JSON.stringify(current.optionSpec) !== JSON.stringify(session.optionSpec) || JSON.stringify(current.options) !== JSON.stringify(session.options)
+          || current.pinned !== session.pinned || startupBusy(id) || latestWhere.root !== where.root || latestWhere.workerId !== where.workerId
+          || connection(session.workerId, upgraded) !== connectionId
+          || (restoring ? !currentPrior || currentPrior.state !== 'unknown' || JSON.stringify(currentPrior) !== JSON.stringify(prior) : !!currentPrior)
+          || (verifying ? deps.gateway.sessionStartReadiness?.(session.id, session.workerId).state !== 'untracked' || proofValid(id, session.workerId, session.agentSessionRef, session.model)
+            : !restoring && !proofValid(id, session.workerId, session.agentSessionRef, session.model))) return err(conflict('会话状态已改变'));
         if (!(restoring ? store.restore(input) : store.claim(input))) return err(conflict('模型重启状态已改变'));
         proven.delete(id);
         const previous = active.get(id); if (previous) clearTimeout(previous.timer);
         const timer = setTimeout(() => { void deps.queue.run(session.id, async () => markUnknown(input)); }, 30_000); timer.unref();
         active.set(id, { input, timer });
-        const command = { ...startCommand({ ...session, model, workerId: session.workerId }, where.root, { agentSessionRef: session.agentSessionRef, cursor: session.lastSeq }), startAttemptId: input.attemptId, expectedStartConnectionId: connectionId, requireModelResume: true as const };
         try { const sent = await deps.gateway.dispatch(command); if (!sent.ok) markUnknown(input); }
         catch { markUnknown(input); }
         return ok(await state(id));

@@ -1270,7 +1270,7 @@ export function createApp(options: AppOptions): Hono {
   app.post('/api/sessions/:sessionId/model-switch', async (c) => {
     c.header('Cache-Control', 'no-store');
     if (!options.modelResume) return fail(c, invalid('模型重启不可用'));
-    const input = await body(c, z.union([z.object({ model: z.string().min(1).max(2048) }).strict(), z.object({ restore: z.literal(true) }).strict()]));
+    const input = await body(c, z.union([z.object({ model: z.string().min(1).max(2048) }).strict(), z.object({ restore: z.literal(true) }).strict(), z.object({ verify: z.literal(true), expectedModel: z.string().min(1).max(2048) }).strict()]));
     if (!input.ok) return input.response;
     const result = await options.modelResume.start(subjectOf(c), c.req.param('sessionId'), input.value);
     return result.ok ? c.json(result.value) : fail(c, result.error);
