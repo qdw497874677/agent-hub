@@ -230,7 +230,7 @@ test('清单里两个服务器：名字/transport/来源都对，关掉那行变
   const narrow = page.getByRole('complementary', { name: '会话详情' });
   await narrow.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => undefined);
   if (!(await narrow.isVisible())) {
-    await page.getByRole('button', { name: '更多' }).click();
+    await page.getByTestId('session-more-trigger').click();
     await page.getByTestId('session-more-details').click();
     await page.getByRole('menuitem', { name: /^详情/ }).click();
   }

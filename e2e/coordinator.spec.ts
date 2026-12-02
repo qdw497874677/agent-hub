@@ -124,7 +124,7 @@ test('专注页：标题是「主会话」，缺任务的动作禁用并说清�
   await expect(title).toHaveText(own?.title ?? '主会话');
   await expect(title).not.toContainText('null');
 
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await page.getByTestId('session-more-actions').click();
   const side = page.getByTestId('session-side-open');
   await expect(side).toBeDisabled();

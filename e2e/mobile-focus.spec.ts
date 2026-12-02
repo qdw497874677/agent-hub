@@ -28,7 +28,7 @@ test('手机专注对话：⋯ 菜单里能换个地方继续；没说过话的�
   const session = (await derived.json()) as { id: string };
 
   await page.goto(`/#/p/${project.id}/focus/${session.id}`);
-  const menu = page.getByRole('button', { name: '更多' });
+  const menu = page.getByTestId('session-more-trigger');
   await expect(menu).toBeVisible();
   await menu.click();
   await page.getByTestId('session-more-actions').click();

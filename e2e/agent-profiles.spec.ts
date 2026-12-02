@@ -80,7 +80,7 @@ test('Agent 配置：保存当前会话，派生时套用', async ({ page }) => 
   const projectId = /#\/p\/([^/]+)/.exec(new URL(page.url()).hash)?.[1];
   if (!projectId) throw new Error('地址栏里没有项目 id');
 
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await page.getByRole('menuitem', { name: /保存为启动预设/ }).click();
   const saveDialog = page.getByRole('dialog', { name: '保存为启动预设' });
   await saveDialog.getByLabel('名字').fill(PROFILE_NAME);
@@ -104,7 +104,7 @@ test('Agent 配置：保存当前会话，派生时套用', async ({ page }) => 
   expect(Object.keys(savedProfile?.options ?? {})).not.toHaveLength(0);
 
   // 管理页：改名，确认管理 UI 与派生下拉同步。
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await page.getByRole('menuitem', { name: /管理启动预设/ }).click();
   const manage = page.getByRole('dialog', { name: '启动预设' });
   const managedRow = manage.getByTestId('agent-profile-row').filter({ hasText: PROFILE_NAME });

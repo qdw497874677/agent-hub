@@ -1,29 +1,29 @@
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
-import { piModel } from './hub-model.ts';
+import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
+
+/** #294：假 ACP 的门控目录：please-hold:<key> 让这一轮一直跑到测试写 .go。 */
+const gate = mkdtempSync(join(tmpdir(), 'e2e-settle-gate-'));
+test.afterAll(() => stopFakeWorker());
 
 /**
  * I1 收起（docs/design/interaction-borrowing.md §1）：做完的会话移出活跃列表，随时能移回。
- * 这里走真路径——起一条会话、停掉、从「更多」里收起，再看画布卡片与侧栏的表现。
+ * 这里走真路径——起一条会话、停掉、从会话「更多」菜单（session-more-trigger）里收起，再看画布卡片与侧栏的表现。
  */
 async function setup(page: Page, baseURL: string) {
   await loginByApi(page);
   const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'hub_csrf')?.value ?? '';
   const headers = { origin: baseURL, 'x-hub-csrf': csrf };
-  let agentId: string | undefined;
-  for (let attempt = 0; attempt < 30 && agentId === undefined; attempt++) {
-    const workers = (await (await page.request.get('/api/workers')).json()) as Array<{ agentIds: string[]; state: string }>;
-    agentId = workers.find((worker) => worker.state === 'online')?.agentIds?.[0];
-    if (agentId === undefined) await page.waitForTimeout(500);
-  }
-  test.skip(!agentId, '这台机器上没有可用的 agent');
+  // 日常回归用确定性的假 ACP Worker，不依赖宿主机装没装 pi、也不调用真模型。
+  const workerId = await ensureFakeWorker(page, baseURL ?? '', FAKE_AGENT_ID, { agentArgs: ['--gate-dir', gate] });
+  const agentId = FAKE_AGENT_ID;
   const dir = mkdtempSync(join(tmpdir(), 'e2e-settle-'));
   const project = (await (
     await page.request.post('/api/projects', {
-      data: { name: `e2e 收起 ${Date.now().toString(36)}`, rootPath: dir },
+      data: { name: `e2e 收起 ${Date.now().toString(36)}`, rootPath: dir, workerId },
       headers
     })
   ).json()) as { id: string };
@@ -31,7 +31,7 @@ async function setup(page: Page, baseURL: string) {
     await page.request.post('/api/tasks', { data: { projectId: project.id, title: '收起' }, headers })
   ).json()) as { id: string };
   const derived = await page.request.post('/api/sessions/derive', {
-    data: { taskId: task.id, agentId, model: piModel() },
+    data: { taskId: task.id, agentId, model: '' },
     headers
   });
   expect(derived.status(), await derived.text()).toBe(201);
@@ -49,7 +49,7 @@ test('收起：会话移出活跃列表，画布退到背景，能移回', async
   const { projectId, sessionId, title, headers } = await setup(page, baseURL ?? '');
 
   await page.goto(`/#/p/${projectId}/focus/${sessionId}`);
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await page.getByTestId('session-settle').click();
   // 服务端确实落库了
   await expect
@@ -77,7 +77,7 @@ test('收起：会话移出活跃列表，画布退到背景，能移回', async
 
   // 移回活跃列表
   await page.goto(`/#/p/${projectId}/focus/${sessionId}`);
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await page.getByTestId('session-settle').click();
   await expect
     .poll(async () => {
@@ -96,22 +96,26 @@ test('跑着的会话收起会被拒，提示先停', async ({ page, baseURL }) 
   await loginByApi(page);
   const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'hub_csrf')?.value ?? '';
   const headers = { origin: baseURL ?? '', 'x-hub-csrf': csrf };
-  let agentId: string | undefined;
-  for (let attempt = 0; attempt < 30 && agentId === undefined; attempt++) {
-    const workers = (await (await page.request.get('/api/workers')).json()) as Array<{ agentIds: string[]; state: string }>;
-    agentId = workers.find((worker) => worker.state === 'online')?.agentIds?.[0];
-    if (agentId === undefined) await page.waitForTimeout(500);
-  }
-  test.skip(!agentId, '这台机器上没有可用的 agent');
+  // 日常回归用确定性的假 ACP Worker，不依赖宿主机装没装 pi、也不调用真模型。
+  const workerId = await ensureFakeWorker(page, baseURL ?? '', FAKE_AGENT_ID, { agentArgs: ['--gate-dir', gate] });
+  const agentId = FAKE_AGENT_ID;
   const dir = mkdtempSync(join(tmpdir(), 'e2e-settle-busy-'));
   const project = (await (
-    await page.request.post('/api/projects', { data: { name: `e2e 收起忙 ${Date.now().toString(36)}`, rootPath: dir }, headers })
+    await page.request.post('/api/projects', { data: { name: `e2e 收起忙 ${Date.now().toString(36)}`, rootPath: dir, workerId }, headers })
   ).json()) as { id: string };
   const task = (await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '忙' }, headers })).json()) as { id: string };
-  const derived = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId, model: piModel() }, headers });
+  const derived = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId, model: '' }, headers });
   expect(derived.status(), await derived.text()).toBe(201);
   const { id } = (await derived.json()) as { id: string };
+  // 让这一轮确定地「在跑」：假 agent 收到 please-hold 先写 started，等测试写 .go 才结束。
+  const key = `busy-${id}`;
+  const prompted = await page.request.post(`/api/sessions/${id}/prompt`, { data: { text: `please-hold:${key}` }, headers });
+  expect(prompted.status(), await prompted.text()).toBe(202);
+  await expect.poll(() => existsSync(join(gate, `hold-${key}.started`)), { timeout: 30_000 }).toBe(true);
   const busy = await page.request.post(`/api/sessions/${id}/settle`, { data: { settled: true }, headers });
   expect(busy.status()).toBe(409);
   expect(await busy.text()).toContain('先停止');
+  // 放行后这一轮自然结束，收起就被接受：拒绝只因为「在跑」，不是别的原因。
+  writeFileSync(join(gate, `hold-${key}.go`), '');
+  await expect.poll(async () => (await page.request.post(`/api/sessions/${id}/settle`, { data: { settled: true }, headers })).status(), { timeout: 30_000 }).toBe(200);
 });
