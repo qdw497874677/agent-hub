@@ -8,6 +8,11 @@ const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', 
 const FORK = process.argv.includes('--fork');
 // --fork-fail：声明了 fork，但真分叉时报错（原生分叉失败的退路）
 const FORK_FAIL = process.argv.includes('--fork-fail');
+// --fork-unsupported：声明了 fork，但真分叉时回 -32601（方法不存在 = 明确没发生），worker 才会改走 session/new
+const FORK_UNSUPPORTED = process.argv.includes('--fork-unsupported');
+// --method-log <文件>：每个收到的 ACP 方法追加一行 JSON（e2e 用来证明有没有额外的运行时写入，比如 session/new）
+const methodLogFlag = process.argv.indexOf('--method-log');
+const METHOD_LOG = methodLogFlag >= 0 ? process.argv[methodLogFlag + 1] : null;
 // --child：模拟 OpenCode 的 child session updates（子代理事件带 _meta['opencode/child-session']）
 const CHILD = process.argv.includes('--child');
 // --mcp-http：像支持 Streamable HTTP MCP 的 agent 那样声明 mcpCapabilities.http=true，
@@ -15,6 +20,7 @@ const CHILD = process.argv.includes('--child');
 const MCP_HTTP = process.argv.includes('--mcp-http');
 let turn = 0;
 let forkedAt = null;
+let forkRefused = false;
 const say = (sessionId, text) =>
   send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text }, ...(FORK ? { messageId: `m-${sessionId}-${turn}` } : {}) } } });
 
@@ -95,6 +101,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     return;
   }
   seen.push(msg.method + (msg.params?._meta ? JSON.stringify(msg.params._meta) : ''));
+  if (METHOD_LOG && typeof msg.method === 'string') appendFileSync(METHOD_LOG, JSON.stringify({ pid: process.pid, method: msg.method, sessionId: msg.params?.sessionId ?? null }) + '\n');
   switch (msg.method) {
     case 'initialize': {
       const capabilities = {
@@ -105,6 +112,10 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     }
     case 'session/fork': {
       if (FORK_FAIL) return send({ id: msg.id, error: { code: -32603, message: 'fake fork failure' } });
+      if (FORK_UNSUPPORTED) {
+        forkRefused = true;
+        return send({ id: msg.id, error: { code: -32601, message: 'Method not found: session/fork' } });
+      }
       if (typeof msg.params?.cwd === 'string') cwd = msg.params.cwd;
       forkedAt = msg.params?._meta?.jetbrains?.air?.fork?.messageId ?? 'latest';
       return send({ id: msg.id, result: { sessionId: `f-${forkedAt}`, ...reported() } });
@@ -128,7 +139,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         model = resumeOptions[0];
         appendFileSync(`${RESUME_GATE}.new`, `${SESSION_REF}\n`);
       }
-      return send({ id: msg.id, result: { sessionId: SESSION_REF, ...reported() } });
+      // 分叉被拒后改走 session/new：这是一条全新的 agent 会话，不能和源会话撞号（真 agent 用 UUID）
+      return send({ id: msg.id, result: { sessionId: forkRefused ? `${SESSION_REF}-new` : SESSION_REF, ...reported() } });
     case 'session/load': {
       const sid = msg.params.sessionId;
       if (RESUME_GATE) {

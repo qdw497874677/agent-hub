@@ -104,7 +104,7 @@ test('手机浏览器返回：会话草稿经设置目录和详情往返保留',
     await expect(composer).toBeVisible();
     await composer.fill('返回设置前的会话草稿');
     const sourceURL = page.url();
-    await page.getByRole('button', { name: '更多' }).click();
+    await page.getByTestId('session-more-trigger').click();
     await page.getByTestId('session-more-details').click();
     await page.getByRole('menuitem', { name: /^显示设置/ }).click();
     const localDisplay = page.getByRole('dialog', { name: '显示设置' });

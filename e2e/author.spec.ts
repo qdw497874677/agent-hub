@@ -63,7 +63,7 @@ for (const width of [1280, 390]) {
     await expect(page.getByTestId('msg-author'), '只有一个人说过话：不标').toHaveCount(0);
 
     if (width < 768) {
-      await page.getByRole('button', { name: '更多' }).click();
+      await page.getByTestId('session-more-trigger').click();
       await page.getByTestId('session-more-details').click();
       await page.getByRole('menuitem', { name: /^详情/ }).click();
     } else {

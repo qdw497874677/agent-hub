@@ -51,7 +51,7 @@ test('上下文策略：默认 compaction，会话详情显示用量和缺口；
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/p/${project.id}/focus/${sid}`);
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await page.getByTestId('session-more-details').click();
   await page.getByRole('menuitem', { name: /^详情/ }).click();
   const panel = page.getByRole('complementary', { name: '会话详情' }).getByTestId('session-context');

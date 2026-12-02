@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { piModel } from './hub-model.ts';
+import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 
 /**
  * 会话通信 P1b · 一仓一会话（docs/design/session-communication.md §12 P1b）：
@@ -24,17 +25,29 @@ function makeRepo(root: string, name: string, url: string): string {
   return dir;
 }
 
-async function world(page: Page, baseURL: string) {
+test.afterAll(() => stopFakeWorker());
+
+/**
+ * #294：一仓一会话的 API 断言只需要「会话真的建起来」，日常回归固定在假 ACP Worker 上；
+ * 只有显式 E2E_REAL=1 的真模型用例才走本机 Worker 上的 pi + Hub 托管模型。
+ */
+async function world(page: Page, baseURL: string, { real = false }: { real?: boolean } = {}) {
   await loginByApi(page);
   const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'hub_csrf')?.value ?? '';
   const headers = { origin: baseURL, 'x-hub-csrf': csrf };
   let agentId: string | undefined;
-  for (let i = 0; i < 40 && !agentId; i++) {
-    const workers = (await (await page.request.get('/api/workers')).json()) as Array<{ agentIds: string[]; state: string }>;
-    agentId = workers.find((worker) => worker.state === 'online')?.agentIds[0];
-    if (!agentId) await page.waitForTimeout(500);
+  let workerId: string | null = null;
+  if (real) {
+    for (let i = 0; i < 40 && !agentId; i++) {
+      const workers = (await (await page.request.get('/api/workers')).json()) as Array<{ agentIds: string[]; state: string }>;
+      agentId = workers.find((worker) => worker.state === 'online')?.agentIds[0];
+      if (!agentId) await page.waitForTimeout(500);
+    }
+    test.skip(!agentId, '这台机器上没有可用的 agent');
+  } else {
+    workerId = await ensureFakeWorker(page, baseURL);
+    agentId = FAKE_AGENT_ID;
   }
-  test.skip(!agentId, '这台机器上没有可用的 agent');
   const root = mkdtempSync(join(tmpdir(), 'e2e-p1b-'));
   const projectRoot = join(root, 'project');
   mkdirSync(projectRoot, { recursive: true });
@@ -43,7 +56,7 @@ async function world(page: Page, baseURL: string) {
     { name: 'api', url: 'https://example.invalid/acme/api.git' }
   ];
   const dirs = repos.map((repo) => makeRepo(join(root, 'repos'), repo.name, repo.url));
-  const project = (await (await page.request.post('/api/projects', { data: { name: `e2e 一仓一会话 ${Date.now().toString(36)}`, rootPath: projectRoot }, headers })).json()) as { id: string };
+  const project = (await (await page.request.post('/api/projects', { data: { name: `e2e 一仓一会话 ${Date.now().toString(36)}`, rootPath: projectRoot, ...(workerId ? { workerId } : {}) }, headers })).json()) as { id: string };
   const patched = await page.request.patch(`/api/projects/${project.id}`, { data: { repos: repos.map((repo) => ({ ...repo, defaultBranch: 'main' })) }, headers });
   expect(patched.status(), await patched.text()).toBe(200);
   const view = (await patched.json()) as { repos: Array<{ id: string; name: string }> };
@@ -51,11 +64,11 @@ async function world(page: Page, baseURL: string) {
   const api = view.repos.find((repo) => repo.name === 'api')!;
   expect((await page.request.patch(`/api/projects/${project.id}`, { data: { primaryRepoId: web.id }, headers })).status()).toBe(200);
   for (const [index, repo] of repos.entries()) {
-    const linked = await page.request.post('/api/workspaces', { data: { workerId: null, mode: 'link', path: dirs[index], repoUrl: repo.url, branch: 'main', name: repo.name, projectId: project.id }, headers });
+    const linked = await page.request.post('/api/workspaces', { data: { workerId, mode: 'link', path: dirs[index], repoUrl: repo.url, branch: 'main', name: repo.name, projectId: project.id }, headers });
     expect(linked.status(), await linked.text()).toBe(201);
   }
   const task = (await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '一仓一会话' }, headers })).json()) as { id: string };
-  const derive = (data: Record<string, unknown>) => page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId, model: piModel(), ...data }, headers });
+  const derive = (data: Record<string, unknown>) => page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId, ...(workerId ? { workerId } : {}), model: real ? piModel() : '', ...data }, headers });
   const peers = async (id: string): Promise<Peer[]> => ((await (await page.request.get(`/api/sessions/${id}/peers`)).json()) as { peers: Peer[] }).peers;
   const worktrees = (dir: string) => execFileSync('git', ['-C', dir, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' });
   return { headers, project: project.id, task: task.id, web, api, dirs, derive, peers, worktrees };
@@ -95,7 +108,7 @@ test('P1b：repoId 一仓一会话（各自的 worktree）；handle + linkWith �
 test('真模型（P1b）：agent.spawn 带 repo_id + handle 派出一条会话，派出来自动和自己连线', async ({ page, baseURL }) => {
   test.skip(!REAL, '要真模型（E2E_REAL=1）');
   test.setTimeout(300_000);
-  const w = await world(page, baseURL!);
+  const w = await world(page, baseURL!, { real: true });
   const lead = await w.derive({ repoId: 'web', handle: 'lead' });
   expect(lead.status(), await lead.text()).toBe(201);
   const leadId = ((await lead.json()) as { id: string }).id;

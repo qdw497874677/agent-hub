@@ -65,7 +65,7 @@ async function openDetails(page: Page) {
   if (await panel.isVisible()) return panel;
   const narrow = (page.viewportSize()?.width ?? 1280) < 768;
   if (narrow) {
-    await page.getByRole('button', { name: '更多' }).click();
+    await page.getByTestId('session-more-trigger').click();
     await page.getByTestId('session-more-details').click();
     await page.getByRole('menuitem', { name: '详情' }).click();
   } else {

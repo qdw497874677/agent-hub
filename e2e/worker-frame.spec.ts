@@ -3,12 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
-import { piModel } from './hub-model.ts';
+import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 
 /**
  * 同一台 worker 的会话在画布上一个框：标题是机器名 + 在线状态；拖框标题栏，框里的卡一起走；
  * 会话拖进别的 worker 的框会弹回；框的位置（由卡的位置推出）刷新后还在；框身不挡平移。
- * 测试环境只有一台 worker：把第二条会话的 workerId 在画布响应里改成一台不存在的机器，造出第二个框。
+ * 用例只用一台假 ACP worker（不依赖本机 pi）：把第二条会话的 workerId 在画布响应里改成一台不存在的机器，造出第二个框。
  */
 const SHOTS = process.env['E2E_SCREENSHOTS'];
 const GHOST = 'ghost-worker-e2e';
@@ -24,20 +24,16 @@ async function setup(page: Page, baseURL: string) {
   await loginByApi(page);
   const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'hub_csrf')?.value ?? '';
   const headers = { origin: baseURL, 'x-hub-csrf': csrf };
-  let agentId: string | undefined;
-  for (let i = 0; i < 40 && !agentId; i++) {
-    const workers = (await (await page.request.get('/api/workers')).json()) as Array<{ agentIds: string[]; state: string }>;
-    agentId = workers.find((worker) => worker.state === 'online')?.agentIds[0];
-    if (!agentId) await page.waitForTimeout(500);
-  }
-  test.skip(!agentId, '这台机器上没有可用的 agent');
+  // #294：日常回归固定在假 ACP Worker 上，不依赖宿主机是否装了 pi（未装时本机 Worker 仍列出 pi，derive 503）。
+  const workerId = await ensureFakeWorker(page, baseURL);
+  const agentId = FAKE_AGENT_ID;
   const dir = mkdtempSync(join(tmpdir(), 'e2e-frame-'));
-  const project = (await (await page.request.post('/api/projects', { data: { name: `e2e 框 ${Date.now().toString(36)}`, rootPath: dir }, headers })).json()) as { id: string };
+  const project = (await (await page.request.post('/api/projects', { data: { name: `e2e 框 ${Date.now().toString(36)}`, rootPath: dir, workerId }, headers })).json()) as { id: string };
   const task = (await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '分框' }, headers })).json()) as { id: string };
   // 派生会话：worker 刚上线 / 工作目录还在准备时，derive 会瞬时被拒（409 冲突或 5xx），给两三次机会；
   // 最终失败时断言 201 并把真实响应体带进报错和 annotations，别让状态码被吞掉。
   const derive = async () => {
-    const data = { taskId: task.id, agentId, model: piModel() };
+    const data = { taskId: task.id, agentId, model: '' };
     let status = 0;
     let text = '';
     for (let attempt = 1; attempt <= 3; attempt++) {
@@ -82,6 +78,8 @@ async function drag(page: Page, touch: boolean, from: { x: number; y: number }, 
   }
 }
 const center = (box: { x: number; y: number; width: number; height: number }) => ({ x: box.x + box.width / 2, y: box.y + box.height / 2 });
+
+test.afterAll(() => stopFakeWorker());
 
 test.describe('worker 框', () => {
   test.use({ hasTouch: true });

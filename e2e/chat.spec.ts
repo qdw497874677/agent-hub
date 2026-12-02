@@ -53,7 +53,7 @@ for (const width of [360, 430]) {
       expect(Math.abs((a?.y ?? 0) - (b?.y ?? 0)), '模型和思考强度同一行').toBeLessThan(8);
     }
 
-    await page.getByRole('button', { name: '更多' }).click();
+    await page.getByTestId('session-more-trigger').click();
     await page.getByTestId('session-more-actions').click();
     await expect(page.getByRole('menuitem', { name: /^分叉/ })).toBeVisible();
     await expect(page.getByRole('menuitem', { name: /从某一步分叉/ })).toHaveCount(0);
@@ -87,7 +87,7 @@ for (const width of [360, 430]) {
 test('显示设置：每个选项都能切，刷新后还在', async ({ page, baseURL }) => {
   await openFromCanvas(page, baseURL!);
   // 桌面（默认 1280）：「⋯」里不再重复 header 的连接 / 详情 / 显示设置
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await expect(page.getByRole('menuitem', { name: /^连接会话/ })).toHaveCount(0);
   await expect(page.getByRole('menuitem', { name: /^详情/ })).toHaveCount(0);
   await expect(page.getByRole('menuitem', { name: /^显示设置/ })).toHaveCount(0);
@@ -141,7 +141,7 @@ test('回复：用户气泡 + markdown 回复；「更多」→分叉进新会�
   }
 
   await expect(reply.getByRole('button', { name: '消息操作' }), '不再有逐条消息的分叉').toHaveCount(0);
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   if (SHOTS) await page.screenshot({ path: `${SHOTS}/chat-fork-menu.png` });
   await page.getByRole('menuitem', { name: /^分叉/ }).click();
   await expect.poll(() => page.url(), '分叉后进新会话').not.toBe(before);
@@ -157,7 +157,7 @@ test('回复：用户气泡 + markdown 回复；「更多」→分叉进新会�
 
   // 再从来源分一次（服务端不管传什么 atSeq 都从最新处分）
   await expect(log.getByTestId('msg-assistant').first()).toBeVisible();
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await page.getByRole('menuitem', { name: /^分叉/ }).click();
   await expect.poll(() => page.url()).not.toBe(before);
 

@@ -71,7 +71,7 @@ test('A ask B：B 这一轮结束后回复排回 A；审计按 traceId 串起来
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/p/${w.project}/focus/${a}`);
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await page.getByTestId('session-more-details').click();
   await page.getByRole('menuitem', { name: /^详情/ }).click();
   const panel = page.getByRole('complementary', { name: '会话详情' }).getByTestId('session-messages');
@@ -123,7 +123,7 @@ test('没权限 / 找不到 / 派生要人批：拒绝有审计；批准卡片�
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/p/${w.project}/focus/${a}`);
-  await page.getByRole('button', { name: '更多' }).click();
+  await page.getByTestId('session-more-trigger').click();
   await page.getByTestId('session-more-details').click();
   await page.getByRole('menuitem', { name: /^详情/ }).click();
   const card = page.getByRole('complementary', { name: '会话详情' }).getByTestId('spawn-approval');
