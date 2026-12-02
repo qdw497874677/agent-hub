@@ -76,6 +76,8 @@ for (const width of [1280, 390, 320]) {
           }
         }
         await noHorizontalOverflow(page);
+        // 不挤压标题：至少留得下两三个字
+        expect((await host.getByTestId('session-title').boundingBox())!.width).toBeGreaterThanOrEqual(36);
         await shot(page, `289-canvas-${width}-closed.png`);
 
         await trigger.click();
@@ -146,6 +148,7 @@ for (const width of [1280, 390, 320]) {
         const add = page.getByTestId('session-tab-add');
         await expect(add).toBeVisible();
         await noHorizontalOverflow(page);
+        expect((await page.getByTestId('session-title').boundingBox())!.width).toBeGreaterThanOrEqual(36);
         await trigger.click();
         const picker = page.getByTestId('session-tab-picker');
         await expect(picker).toBeVisible();
