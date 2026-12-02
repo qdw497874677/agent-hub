@@ -7,6 +7,7 @@ import {
   createTaskUseCase,
   deriveSession,
   ensureHosted,
+  newWorkspace,
   pinAssetRevision,
   setSecret,
   startCommand,
@@ -14,7 +15,7 @@ import {
   uploadAssetRevision
 } from '@agent-hub/domain';
 import { inMemoryAssets, inMemoryDeps, fakeAssetSets } from '@agent-hub/domain/testing';
-import { createSessionEnvironment } from './session-environment.ts';
+import { containerAssetScope, createSessionEnvironment } from './session-environment.ts';
 
 const enc = (text: string) => new TextEncoder().encode(text);
 const skillFiles = () => [
@@ -169,6 +170,53 @@ test('#223：容器会话解析不到项目时不下发会话', async () => {
   assert.equal(prepared.revision, null);
   assert.match(prepared.blocked ?? '', /会话资产没有准备好/);
   assert.deepEqual(prepared.command.kind === 'start_session' ? prepared.command.assetIds : 'x', []);
+});
+
+test('#293 同一 Worker 的同名项目资产只按容器来源投递；公用目录单独不足以启动或复用会话', async () => {
+  const { assets, hub: { deps, dispatched }, project } = await world();
+  const other = await createProjectUseCase(deps, { name: 'other' });
+  assert.ok(other.ok);
+  const shared = newWorkspace({ projectId: other.value.id, workerId: 'w1', path: '/shared', kind: 'long_lived', source: 'linked', now: 1 });
+  assert.ok(shared.ok);
+  await deps.workspaces.save(shared.value);
+  const skill = async (p: typeof project) => {
+    assets.projectList.set(p.id, p);
+    const uploaded = await uploadAsset(assets.deps, { projectId: p.id, kind: 'skill', files: [...skillFiles(), { path: 'project.txt', data: enc(p.id) }] });
+    assert.ok(uploaded.ok);
+    await assets.deps.assets.install('w1', uploaded.value.id, 1);
+    return uploaded.value;
+  };
+  const mine = await skill(project);
+  const theirs = await skill(other.value);
+  assets.board.set('w1', { workerId: 'w1', state: 'synced', root: '/r', installed: { [mine.id]: mine.pinned, [theirs.id]: theirs.pinned }, error: null, at: 1 });
+  const environment = createSessionEnvironment({ ...deps, assetDeps: assets.deps, containerProject: (id) => containerAssetScope(deps, id) });
+  const container = async (originProjectId: Session['originProjectId']) => {
+    const s = deriveSession({ task: null, agentId: asAgentId('fake'), model: '', botId: 'bot_293', now: 1, workerId: 'w1', workspaceId: shared.value.id, createdBy: 'alice', originProjectId });
+    assert.ok(s.ok);
+    await deps.sessions.save(s.value);
+    return { ...s.value, workerId: 'w1' };
+  };
+  for (const [owner, asset] of [[project, mine], [other.value, theirs]] as const) {
+    const s = await container(owner.id);
+    assert.deepEqual(await containerAssetScope(deps, s.id), { projectId: owner.id, ownerId: 'alice' });
+    const prepared = await environment.prepare(startCommand(s, '/shared', null));
+    assert.equal(prepared.blocked, undefined);
+    assert.deepEqual(prepared.command.kind === 'start_session' && prepared.command.assetIds, [asset.id]);
+    const snapshot = await assets.deps.assets.sessionAssetSnapshot(s.id);
+    assert.equal(snapshot?.projectId, owner.id);
+    assert.deepEqual(snapshot.entries.map((e) => e.digest), [asset.pinned]);
+  }
+  const missing = await container(null);
+  const blocked = await environment.prepare(startCommand(missing, '/shared', null));
+  assert.match(blocked.blocked ?? '', /找不到会话所属的任务或项目/);
+  assert.deepEqual(blocked.command.kind === 'start_session' && blocked.command.assetIds, []);
+  assert.equal(await assets.deps.assets.sessionAssetSnapshot(missing.id), null);
+  for (const hot of [false, true]) {
+    if (hot) deps.hosting.add(missing.id, 'w1');
+    const resumed = await ensureHosted(deps, missing);
+    assert.ok(!resumed.ok && resumed.error.code === 'not_found');
+    assert.equal(dispatched.length, 0);
+  }
 });
 
 test('#226：首次启动写权威快照；换钉后重新托管仍按旧 digest', async () => {

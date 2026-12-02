@@ -73,7 +73,6 @@ import { authenticateWorker, withToolAccess,
   forbidden,
   projectToolScope,
   resolveSessionAssets,
-  projectOfSession,
 } from '@agent-hub/domain';
 import {
   authenticate,
@@ -111,10 +110,13 @@ import { serveAssetFetch } from './asset-relay.ts';
 import { createMemorySources } from './memory-sources.ts';
 import { createWorkerEnroll } from './worker-enroll.ts';
 import { loadActor } from './role-session.ts';
+import { createBotConversationService } from './bot-conversation.ts';
+import { createBotWorkService } from './bot-work.ts';
+import { createSqliteBotWork } from '@agent-hub/storage-sqlite';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
 import { createModelResume } from './model-resume.ts';
-import { createSessionEnvironment } from './session-environment.ts';
+import { containerAssetScope, createSessionEnvironment } from './session-environment.ts';
 import { createGitTextWriter } from './git-text-writer.ts';
 import { createGitHubApi } from './github-api.ts';
 import { createDelegationHeadResolver, createDelegationPublisher } from './workspace-delegation-publish.ts';
@@ -281,6 +283,16 @@ const workdirSafetyRequired = workdirIngress !== null || workdirTerminalsEnabled
 const workdirHeldWorkersAtBoot = new Set(store.workdirTerminals.listNonEnded().map((row) => row.workerId));
 
 const deps: Deps = {
+  botDirect: {
+    isBound: id => !!store.botConversations.bySession(id),
+    async allowDelivery(id,deliveryId) {
+      const binding = store.botConversations.bySession(id);
+      if (!binding) return ok(undefined);
+      const allowed = await botConversations.check(binding,deliveryId);
+      if (!allowed.ok) return allowed;
+      return allowed.value() ? ok(undefined) : err(unavailable('授权或会话正在变化'));
+    }
+  },
   handoffTokenCap: handoffCapFromEnv(readEnv('HUB_HANDOFF_TOKEN_CAP') ?? undefined),
   projects: store.projects,
   tasks: store.tasks,
@@ -407,6 +419,18 @@ const deps: Deps = {
         effective = prepared.command;
         environmentRevision = prepared.revision;
       }
+      // Last check after all awaited preparation. In particular, a revocation while
+      // taking a checkpoint must prevent the queued frame from leaving the Hub.
+      if (effective.kind === 'start_session' || effective.kind === 'prompt') {
+        const binding = store.botConversations.bySession(effective.sessionId);
+        if (binding) {
+          if (effective.kind === 'start_session' ? !botConversations.matchesStart(binding,effective) : !effective.deliveryId) return err(unavailable('Bot 项目会话落点或回执不匹配'));
+          const allowed = await botConversations.check(binding,effective.kind === 'prompt' ? effective.deliveryId : undefined);
+          if (!allowed.ok || !allowed.value()) return err({...unavailable('Bot 项目会话授权已变化，未发送'),...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
+        }
+      }
+      // Keep these connection/start checks synchronous with the actual socket send,
+      // including when the direct grant needs an asynchronous policy lookup.
       const finalGuard = modelResumes.byId(command.sessionId);
       if (finalGuard && !(command.kind === 'start_session' && command.requireModelResume === true && finalGuard.state === 'claimed' && command.startAttemptId === finalGuard.attemptId && command.expectedStartConnectionId === finalGuard.connectionId)) return err(unavailable('模型重启尚未确认'));
       if (preparation && preparingStarts.get(command.sessionId) !== preparation) return err(unavailable('启动请求已被替换'));
@@ -491,6 +515,9 @@ const deps: Deps = {
 };
 
 const log = (message: string) => console.log(`[hub] ${message}`);
+const botConversations = createBotConversationService(deps,store);
+const agentTurnEvidence = createSqliteAgentObserve(store.db);
+const botWork = createBotWorkService(deps, store, createSqliteBotWork(store.db), agentTurnEvidence);
 // 所有常驻定时器登记到一处，关停时统一 clear。
 const schedules = createSchedules();
 
@@ -972,12 +999,7 @@ sessionEnvironment = createSessionEnvironment({
   assetSets: store.assetSets,
   tasks: store.tasks,
   projects: store.projects,
-  containerProject: async (sessionId) => {
-    const session = await store.sessions.byId(sessionId as SessionId);
-    if (!session) return null;
-    const project = await projectOfSession({ tasks: store.tasks, projects: store.projects, bots: store.bots, workspaces: store.workspaces, workspaceGroups: store.workspaceGroups }, session);
-    return project ? { projectId: project.id as ProjectId, ownerId: session.createdBy ?? null } : null;
-  },
+  containerProject: (sessionId) => containerAssetScope(store, sessionId),
   // 预览与下发必须用同一个人（会话发起人）：否则个人资产在勾选列表与真实清单之间分叉。
   sessionOwner: async (sessionId) => (await store.sessions.byId(sessionId as SessionId))?.createdBy ?? null,
   // 会话级资产选择（#226）：显式清单就只带那些，未选的（比如 grill-me）不会下发。
@@ -1517,6 +1539,8 @@ const projectGitProbe = await setupProjectGitProbe({
   secretKey
 });
 const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agentTasks: store.agentTasks, dispatcher, onCreated: enqueueDispatch }, waitOptions: optionWaiters.wait, optionConfirmations: optionWaiters, guard,
+  botConversations,
+  botWork,
   terminalBridge,
   developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port },
   ...(hubCredentials && credentialAdmin ? { hubCredentials: {
@@ -1547,7 +1571,7 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
       }),
       createAgentObserveReader({
         projects: deps.projects, sessions: deps.sessions, tasks: deps.tasks,
-        records: createSqliteAgentObserve(store.db), policy: deps.access
+        records: agentTurnEvidence, policy: deps.access
       }),
       ...createWorkObserveReaders({
         projects: deps.projects, sessions: deps.sessions, tasks: deps.tasks,

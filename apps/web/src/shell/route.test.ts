@@ -21,6 +21,8 @@ test('各种路由 format → parse 往返一致', () => {
     { page: 'project', projectId: 'p1', view: 'canvas', sessionId: null },
     { page: 'project', projectId: 'p1', view: 'list', sessionId: 's9' },
     { page: 'project', projectId: 'p 中文', view: 'focus', sessionId: 's/1' },
+    { page: 'project', projectId: 'p 中文', view: 'focus', sessionId: 's/1', target: 'messages' },
+    { page: 'project', projectId: 'p1', view: 'focus', sessionId: 's1', target: 'timeline' },
     { page: 'observe', source: null, id: null },
     { page: 'observe', source: 'connector', id: 'run/1' },
     { page: 'machines', workerId: null, tab: null },
@@ -58,7 +60,11 @@ test('可观测：列表和一条链', () => {
 
 test('bot 页：#/bots[/<项目>]，/new 不算项目之外的段', () => {
   assert.deepEqual(parseRoute('#/bots'), { page: 'bots', projectId: null });
-  assert.deepEqual(parseRoute('#/bots/p1/new'), { page: 'bots', projectId: 'p1' });
+  assert.deepEqual(parseRoute('#/bots/p1/new'), { page: 'bots', projectId: 'p1', section: 'new' });
+  assert.deepEqual(parseRoute('#/bots/p1/member/b%20x/settings'), { page: 'bots', projectId: 'p1', memberId: 'b x', section: 'settings' });
+  assert.equal(formatRoute({ page: 'bots', projectId: 'p1', memberId: 'b x', section: 'settings' }), '#/bots/p1/member/b%20x/settings');
+  assert.deepEqual(parseRoute('#/bots/p1/member/b%20x/work'), { page: 'bots', projectId: 'p1', memberId: 'b x', section: 'work' });
+  assert.equal(formatRoute({ page: 'bots', projectId: 'p1', memberId: 'b x', section: 'work' }), '#/bots/p1/member/b%20x/work');
   assert.equal(formatRoute({ page: 'bots', projectId: 'p 1' }), '#/bots/p%201');
   assert.equal(formatRoute({ page: 'bots', projectId: null }), '#/bots');
 });

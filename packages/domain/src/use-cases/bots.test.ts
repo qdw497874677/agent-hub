@@ -89,13 +89,14 @@ test('bot 用例：能改字段，不能改 name', async () => {
   assert.equal(same.value.displayName, '质检 v2');
 });
 
-test('bot 用例：删除只删 bot 行', async () => {
+test('bot 用例：删除 Bot 和它的项目授权', async () => {
   const { deps, project } = await withProject();
   const created = await createBotUseCase(deps, alice, project.id, { name: 'qa', agentId: 'pi' });
   assert.ok(created.ok);
   const removed = await removeBotUseCase(deps, alice, created.value.id);
   assert.deepEqual(removed, { ok: true, value: { removed: true } });
   assert.equal(await deps.bots.byId(created.value.id), null);
+  assert.deepEqual(await deps.bots.grantsOf(created.value.id), []);
   assert.ok(!(await getBotUseCase(deps, alice, created.value.id)).ok);
 });
 

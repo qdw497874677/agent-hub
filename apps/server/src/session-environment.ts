@@ -3,6 +3,7 @@ import type {
   AssetEnsureFailure,
   AssetDeps,
   AssetSetRepository,
+  Deps,
   EnvironmentPlanner,
   McpLaunch,
   PreparedStart,
@@ -18,14 +19,24 @@ import type {
   WorkerCommand
 } from '@agent-hub/domain';
 import {
+  asSessionId,
   ensureSessionAssetSnapshot,
   isContainerSession,
+  projectOfSessionOrigin,
   resolveSessionAssets,
   sessionMcpLaunch,
   upgradeSessionAssets
 } from '@agent-hub/domain';
 
 export type { PreparedStart };
+
+/** 只用已持久化的会话认领项目与个人资产；Worker 和公用目录都不是授权凭据。 */
+export async function containerAssetScope(deps: Pick<Deps, 'sessions' | 'tasks' | 'projects' | 'workspaces' | 'workspaceGroups'>, sessionId: string) {
+  const session = await deps.sessions.byId(asSessionId(sessionId));
+  if (!session || !isContainerSession(session)) return null;
+  const project = await projectOfSessionOrigin(deps, session);
+  return project ? { projectId: project.id, ownerId: session.createdBy ?? null } : null;
+}
 
 type StartCommand = Extract<WorkerCommand, { kind: 'start_session' }>;
 

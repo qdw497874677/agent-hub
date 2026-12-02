@@ -449,6 +449,19 @@ test('拒绝派生：提问方收到一条 denied 的失败回复', async () => 
   assert.match(w.delivered[0]?.text ?? '', /failure="denied"/);
 });
 
+test('过期派生 ask 不能批准启动或发送回执，但仍可拒绝清理', async () => {
+  const w = await world({ askTimeoutMs: 1000 });
+  assert.ok((await w.bus.saveConfig(w.project.id, { roles: [{ name:'qa', description:'', ref:{ runtime:'pi',model:'',options:{} }, reuse:'always-new' }], limits:{} })).ok);
+  const session=await w.newSession('olga');
+  const asked=await w.bus.accept({fromSessionId:session.id,kind:'ask',to:'role:qa',body:'test'});
+  assert.ok(asked.ok); w.tick(1000);
+  const before=await w.messages.byId(asked.value.messageId);
+  const result=await w.bus.decideSpawn(asked.value.messageId,w.principal('olga')!,true);
+  assert.equal(result.ok,false); assert.deepEqual(await w.messages.byId(asked.value.messageId),before);
+  assert.equal(w.delivered.length,0); assert.equal(w.messages.audits.some(a=>a.action==='spawn_approved'),false);
+  assert.ok((await w.bus.decideSpawn(asked.value.messageId,w.principal('olga')!,false)).ok);
+});
+
 test('ask 超时：sweep 判 timeout 并通知提问方；投递失败判 target_offline（只判一次）', async () => {
   const w = await world({ askTimeoutMs: 1000 });
   const a = await w.newSession('alice');

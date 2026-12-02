@@ -13,6 +13,7 @@ import type { WorkerStatus } from '../worker.ts';
 import type { Workspace } from '../workspace.ts';
 import { asProjectId, asSessionId, asTaskId, asWorkspaceId } from '../ids.ts';
 import type { Deps } from './deps.ts';
+import type { ProjectLookupDeps } from './workspaces.ts';
 
 /**
  * 把「资源是谁的」查出来交给 can()（ADR 0011）。路由和用例都只问它，不自己比角色。
@@ -221,10 +222,10 @@ export type ResourceRef =
  * 长期工作空间的 `projectId` 只是「最早为哪个项目建的」记录，关联表（ProjectWorkspaceLink）
  * 之后也能改；拿它们当授权依据等于允许事后把会话转手，所以一律不算来源，返回 null 由调用方拒绝。
  *
- * 授权专用：不要拿它做放置 / 列表归属（那仍走 `projectOfSession`）。
+ * 用于授权、资产与 bot 身份等需要可信来源的场合；放置 / 列表归属仍走 `projectOfSession`。
  */
 export async function projectOfSessionOrigin(
-  deps: Pick<Deps, 'projects' | 'tasks' | 'workspaces' | 'workspaceGroups'>,
+  deps: Omit<ProjectLookupDeps, 'bots'>,
   session: Session
 ): Promise<Project | null> {
   if (session.taskId !== null) {

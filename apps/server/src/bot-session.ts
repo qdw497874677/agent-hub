@@ -1,9 +1,8 @@
 import {
-  projectOfSession,
+  projectOfSessionOrigin,
   type BotId,
   type BotRepository,
   type ProjectRepository,
-  type Session,
   type SessionId,
   type SessionRepository,
   type TaskRepository,
@@ -24,9 +23,8 @@ export interface BotOfSessionDeps {
   readonly sessions: Pick<SessionRepository, 'byId'>;
   readonly tasks: Pick<TaskRepository, 'byId'>;
   readonly bots: Pick<BotRepository, 'byId' | 'byName'>;
-  /** 组合工作空间：容器会话的项目优先从它反推。 */
+  /** 没有不可变来源的旧容器会话才需要固定组合 / 临时工作空间作证。 */
   readonly workspaceGroups: Pick<WorkspaceGroupRepository, 'byId'>;
-  /** 容器会话的项目从实际落的工作空间反推（bot 不再隶属项目）。 */
   readonly workspaces: Pick<WorkspaceRepository, 'byId'>;
   /** 按名字反查老会话时，名字在团队内唯一，要先由项目找到团队。 */
   readonly projects: Pick<ProjectRepository, 'byId'>;
@@ -47,30 +45,23 @@ export interface BotOfSessionDeps {
  * 存的是 @id。反查只是过渡，等老会话都过期 / 迁移后可删。
  */
 export function createBotOfSession(deps: BotOfSessionDeps): (sessionId: SessionId) => Promise<BotOfSession | null> {
-  // 项目归属只有一套判据：任务 → 组合工作空间 → 工作空间（`projectOfSession`）。
-  const projectOf = (session: Session) =>
-    projectOfSession(
-      { tasks: deps.tasks, projects: deps.projects, workspaceGroups: deps.workspaceGroups, bots: deps.bots, workspaces: deps.workspaces },
-      session
-    );
   return async (sessionId) => {
     const session = await deps.sessions.byId(sessionId);
     if (!session) return null;
-    // 容器会话（群/bot 常驻）没有任务，项目从群/工作空间反推（#221 步骤 7）。
-    const project = await projectOf(session);
+    const project = await projectOfSessionOrigin(deps, session);
     if (project === null) return null;
     const projectId = project.id;
+    const teamId = project.teamId ?? 'team_legacy';
 
     if (session.botId) {
       const bot = await deps.bots.byId(session.botId);
-      // bot 已删：会话仍可能在跑，但不再代表任何 bot（bindings 删除时也清过了）。
-      return bot ? { projectId, name: bot.name, botId: bot.id } : null;
+      // 已删 / 不是来源项目所在团队的 bot：会话仍可能在跑，但不能用这个身份。
+      return bot?.teamId === teamId ? { projectId, name: bot.name, botId: bot.id } : null;
     }
 
     // --- 兼容路径：没有 bot_id 的老会话，只能按名字推导 ---
     const role = (await deps.spawnOf(sessionId))?.role ?? (await deps.memberOfSession(sessionId))?.role ?? null;
     if (!role) return null;
-    const teamId = project.teamId ?? 'team_legacy';
     const bot = await deps.bots.byName(teamId, role);
     return { projectId, name: role, botId: bot?.id ?? null };
   };

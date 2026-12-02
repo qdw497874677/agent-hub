@@ -3,6 +3,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, connectorApi, type BindingDto, type TriggerRunDto } from '../../shell/api.ts';
 import { formatRoute } from '../../shell/route.ts';
 import { INPUT, SMALL, DANGER, errorText } from '../../shell/admin/shared.tsx';
+import { DialogShell } from '../../shell/dialog-shell.tsx';
+import { useAccount } from '../../shell/auth.tsx';
 
 /**
  * Bot 页里每个 bot 的「关联项目」和「触发」（ADR 0032 R1）。
@@ -12,18 +14,18 @@ import { INPUT, SMALL, DANGER, errorText } from '../../shell/admin/shared.tsx';
 const STATE: Record<TriggerRunDto['state'], string> = { waiting: '等待中', delivered: '已投递', done: '完成', failed: '失败', timeout: '超时', skipped: '跳过', posting: '入群中', posted: '已入群' };
 const time = (ms: number | null) => (ms ? new Date(ms).toLocaleString(undefined, { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—');
 
-export function BotConnectors({ projectId, name }: { projectId: string; name: string }) {
+export function BotConnectors({ projectId, name, mode }: { projectId: string; name: string; mode: 'projects' | 'triggers' }) {
   return (
     <div className="mt-2 flex flex-col gap-2 border-t border-hair pt-2" data-testid="bot-connectors">
-      <AgentProjects projectId={projectId} name={name} />
-      <Triggers projectId={projectId} name={name} />
+      {mode === 'projects' ? <AgentProjects projectId={projectId} name={name} /> : <Triggers projectId={projectId} name={name} />}
     </div>
   );
 }
 
 function AgentProjects({ projectId, name }: { projectId: string; name: string }) {
   const qc = useQueryClient();
-  const key = ['agent-projects', projectId, name];
+  const account = useAccount();
+  const key = ['agent-projects', account?.id, projectId, name];
   const all = useQuery({ queryKey: ['projects'], queryFn: api.projects });
   const mine = useQuery({ queryKey: key, queryFn: () => connectorApi.projects(projectId, name) });
   const save = useMutation({ mutationFn: (ids: string[]) => connectorApi.setProjects(projectId, name, ids), onSuccess: () => qc.invalidateQueries({ queryKey: key }) });
@@ -31,9 +33,11 @@ function AgentProjects({ projectId, name }: { projectId: string; name: string })
   const toggle = (id: string) => { const next = new Set(linked); if (next.has(id)) next.delete(id); else next.add(id); save.mutate([...next]); };
   return (
     <div data-testid="agent-projects">
-      <p className="text-meta text-secondary" title="它能看见、能建任务的项目；没关联的看不见">关联项目</p>
+      <p className="text-meta text-secondary">关联项目</p><p className="text-meta text-tertiary">关联项目控制可见与可建任务的范围，不等于项目授权。</p>
+      {all.isLoading || mine.isLoading ? <p className="text-meta text-tertiary">加载中…</p> : null}
+      {all.error || mine.error ? <p role="alert" className="text-meta text-rust">加载失败：{errorText(all.error ?? mine.error)}</p> : null}
       <div className="mt-1 flex flex-wrap gap-1">
-        {(all.data ?? []).map((p) => {
+        {(all.data && mine.data && !all.isError && !mine.isError ? all.data : []).map((p) => {
           const isDefault = p.id === projectId;
           const on = isDefault || linked.has(p.id);
           return (
@@ -67,10 +71,12 @@ function Triggers({ projectId, name }: { projectId: string; name: string }) {
       </div>
       {adding === 'timer' ? <TimerForm projectId={projectId} name={name} onDone={() => setAdding(false)} /> : null}
       {adding === 'github' ? <GithubForm projectId={projectId} name={name} onDone={() => setAdding(false)} /> : null}
+      {list.isLoading ? <p className="text-meta text-tertiary">加载中…</p> : null}
+      {list.isError ? <p role="alert" className="text-meta text-rust">加载失败：{errorText(list.error)}</p> : null}
       <ul className="mt-1 flex flex-col gap-1">
-        {items.map((b) => <TriggerRow key={b.id} b={b} listKey={key} />)}
+        {items.map((b) => <TriggerRow key={b.id} b={b} listKey={key} projectId={projectId} />)}
       </ul>
-      {!items.length && !adding ? <p className="text-meta text-tertiary" data-testid="trigger-empty">还没有触发。</p> : null}
+      {!list.isLoading && !list.isError && !items.length && !adding ? <p className="text-meta text-tertiary" data-testid="trigger-empty">还没有触发。</p> : null}
     </div>
   );
 }
@@ -147,12 +153,13 @@ function GithubForm({ projectId, name, onDone }: { projectId: string; name: stri
   );
 }
 
-function TriggerRow({ b, listKey }: { b: BindingDto; listKey: unknown[] }) {
+function TriggerRow({ b, listKey, projectId }: { b: BindingDto; listKey: unknown[]; projectId: string }) {
   const qc = useQueryClient();
   const [open, setOpen] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const refresh = () => qc.invalidateQueries({ queryKey: listKey });
   const toggle = useMutation({ mutationFn: () => connectorApi.update(b.id, { enabled: !b.enabled }), onSuccess: refresh });
-  const remove = useMutation({ mutationFn: () => connectorApi.remove(b.id), onSuccess: refresh });
+  const remove = useMutation({ mutationFn: () => connectorApi.remove(b.id), onSuccess: () => { setConfirming(false); void refresh(); } });
   const runs = useQuery({ queryKey: ['runs', b.id], queryFn: () => connectorApi.runs(b.id), enabled: open, refetchInterval: open ? 15_000 : false });
   return (
     <li className="rounded-md border border-hair bg-card p-2" data-testid="trigger-item" data-id={b.id}>
@@ -160,27 +167,31 @@ function TriggerRow({ b, listKey }: { b: BindingDto; listKey: unknown[] }) {
         <span className="text-body text-primary">{b.connector === 'github' ? '🐙' : '⏰'} {b.name}</span>
         <span className="text-meta text-tertiary">{b.summary} · {b.target === 'main' ? '主会话' : '新会话'}</span>
         <span className={`text-meta ${b.pausedReason ? 'text-rust' : b.enabled ? 'text-sage' : 'text-tertiary'}`} data-testid="trigger-state">
-          {b.pausedReason ? '已暂停' : b.enabled ? `下次 ${time(b.nextRunAt)}` : '已停用'}
+          {b.pausedReason ? '已暂停' : b.enabled ? (b.nextRunAt ? `下次 ${time(b.nextRunAt)}` : '已启用 · 下次时间未知') : '已停用'}
         </span>
         <div className="ml-auto flex flex-wrap gap-1">
-          <a className={SMALL} data-testid="trigger-observe" href={formatRoute(b.lastRun ? { page: 'observe', source: 'connector', id: b.lastRun.id } : { page: 'observe', source: null, id: null })}>运行记录</a>
+          {b.lastRun ? <a className={`${SMALL} inline-flex min-h-[44px] items-center`} data-testid="trigger-observe" href={formatRoute({ page: 'observe', source: 'connector', id: b.lastRun.id })}>运行记录</a> : null}
           <button className={SMALL} data-testid="trigger-runs" onClick={() => setOpen(!open)}>{open ? '收起' : '记录'}</button>
           <button className={SMALL} data-testid="trigger-toggle" disabled={toggle.isPending} onClick={() => toggle.mutate()}>{b.enabled ? '暂停' : '恢复'}</button>
-          <button className={DANGER} data-testid="trigger-delete" disabled={remove.isPending} onClick={() => remove.mutate()}>删除</button>
+          <button className={DANGER} data-testid="trigger-delete" disabled={remove.isPending} onClick={() => setConfirming(true)}>删除</button>
         </div>
       </div>
+      {toggle.error ? <p role="alert" className="text-meta text-rust">操作失败：{errorText(toggle.error)}</p> : null}
+      {confirming ? <DialogShell title="删除自动化规则" onClose={() => { if (!remove.isPending) setConfirming(false); }}><p className="text-sub text-secondary">删除「{b.name}」？已有运行记录不会在此处被改写。</p><div className="mt-3 flex gap-2"><button type="button" className={`${DANGER} min-h-[44px]`} data-testid="trigger-delete-confirm" disabled={remove.isPending} onClick={() => remove.mutate()}>确认删除</button><button type="button" className={`${SMALL} min-h-[44px]`} disabled={remove.isPending} onClick={() => setConfirming(false)}>取消</button></div>{remove.error ? <p role="alert" className="mt-2 text-meta text-rust">{errorText(remove.error)}</p> : null}</DialogShell> : null}
       {b.pausedReason ? <p className="text-meta text-rust">{b.pausedReason}</p> : null}
       {b.lastRun ? <p className="text-meta text-tertiary">上次 {time(b.lastRun.createdAt)} · {STATE[b.lastRun.state]}{b.lastRun.reason ? ` · ${b.lastRun.reason}` : ''}</p> : null}
       {open ? (
         <ul className="mt-1 flex flex-col gap-0.5" data-testid="trigger-run-list">
+          {runs.isLoading ? <li className="text-meta text-tertiary">加载中…</li> : null}
+          {runs.isError ? <li role="alert" className="text-meta text-rust">加载失败：{errorText(runs.error)}</li> : null}
           {(runs.data?.runs ?? []).map((r) => (
             <li key={r.id} className="flex flex-wrap gap-2 text-meta text-secondary" data-testid="trigger-run" data-state={r.state}>
               <span>{time(r.plannedAt ?? r.createdAt)}</span><span>{STATE[r.state]}{r.catchup ? ' · 补跑' : ''}</span>
               {r.reason ? <span className="text-tertiary">{r.reason}</span> : null}
-              {r.sessionId ? <a className="text-link" href={formatRoute({ page: 'project', projectId: b.agentProjectId, view: 'focus', sessionId: r.sessionId })}>会话</a> : null}
+              {r.sessionId ? <a className="text-link" href={formatRoute({ page: 'project', projectId, view: 'focus', sessionId: r.sessionId })}>会话</a> : null}
             </li>
           ))}
-          {runs.data && !runs.data.runs.length ? <li className="text-meta text-tertiary">还没有运行过</li> : null}
+          {!runs.isError && runs.data && !runs.data.runs.length ? <li className="text-meta text-tertiary">还没有运行过</li> : null}
         </ul>
       ) : null}
     </li>

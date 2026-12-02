@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AttachmentInputDto, CanvasDto, ProjectDto, PromptAckDto, SessionDto, TaskDto } from './api.ts';
 import { api, RequestFailed } from './api.ts';
 import { projectKeys } from './query-keys.ts';
+import { matchingBotContainer } from './bot-container.ts';
 import { HomePage } from '../surfaces/workbench/home.tsx';
 import { AdminPage } from './admin/page.tsx';
 import { MachinesPage } from './machines.tsx';
@@ -128,7 +129,7 @@ function AppPage({ route, ...workbench }: WorkbenchPageProps) {
   if (route?.page === 'workspaces') return <TeamWorkspacesPage />;
   if (route?.page === 'memory') return <MemoryPage scope={route.scope} />;
   if (route?.page === 'access') return <AccessPage />;
-  if (route?.page === 'bots') return <BotsPage projectId={route.projectId} />;
+  if (route?.page === 'bots') return <BotsPage projectId={route.projectId} memberId={route.memberId} section={route.section} />;
   if (route?.page === 'observe') return <ObservePage source={route.source} id={route.id} />;
   if (route?.page === 'messages') return <MessagesPage projectId={route.projectId} groupId={route.groupId} />;
   if (route?.page === 'assets') return <MarketPage tab={route.tab} reviewId={route.reviewId} />;
@@ -436,7 +437,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
       };
       // 已经在会话里换会话用 replace：历史里只留「来源 → 当前会话」，返回键仍然回来源。
       navigate(
-        { ...projectRoute, view: 'focus', sessionId },
+        { ...projectRoute, view: 'focus', sessionId, target: undefined },
         projectRoute.view === 'focus' ? 'replace' : 'push',
         state
       );
@@ -512,17 +513,20 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
     () => canvas.data?.sessions.find((session) => session.id === selected) ?? null,
     [canvas.data, selected]
   );
-  // 侧聊不进画布，单开一条查询取它；其它会话一律以画布为准。
+  // 侧聊与 Bot 容器可能不进画布；从单会话读取确认归属，按账号和项目隔离缓存。
   const sideSession = useQuery({
-    queryKey: ['session', selected],
+    queryKey: ['session', selected, 'route-read', account?.id, projectRoute?.projectId],
     queryFn: () => api.session(selected ?? ''),
     enabled: selected !== null && canvas.data !== undefined && inCanvas === null,
     retry: false
   });
   const outsideSession = sideSession.isSuccess ? sideSession.data : null;
-  const outsideBelongsHere = outsideSession !== null && (
+  const routeBotContainer = projectRoute?.view === 'focus' && projectRoute.sessionId === selected
+    ? matchingBotContainer(outsideSession, projectRoute.projectId, selected) : null;
+  const outsideBelongsHere = outsideSession !== null && outsideSession.id === selected && (
     (outsideSession.taskId && canvas.data?.tasks.some((task) => task.id === outsideSession.taskId)) ||
-    (outsideSession.kind === 'side' && canvas.data?.sessions.some((session) => session.id === outsideSession.parentSessionId))
+    (outsideSession.kind === 'side' && canvas.data?.sessions.some((session) => session.id === outsideSession.parentSessionId)) ||
+    routeBotContainer !== null
   );
   const selectedSession = inCanvas ?? (outsideBelongsHere ? outsideSession : null);
   const sessionOutsideProject = Boolean(outsideSession && !outsideBelongsHere && !sideSession.isFetching && !canvas.isFetching);
@@ -785,7 +789,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
             </div>
           </div>
         </div>} renderSession={(id, navigation) => selectedSession?.id === id ? <FocusView
-          key={id} documentTabs={navigation} documentHost="focus"
+          key={`${id}:${projectRoute?.target ?? ""}`} initialTarget={projectRoute?.target} directBotId={routeBotContainer?.direct === true ? routeBotContainer.botId : undefined} documentTabs={navigation} documentHost="focus"
           globalNav={globalMenu} projectNav={reopenTree} streamState={stream} isOriginActive={isProjectRouteActive}
           canvas={canvas.data}
           session={selectedSession}

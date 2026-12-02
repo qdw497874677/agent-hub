@@ -1,5 +1,6 @@
 import type { Session } from '../session.ts';
-import { defaultWorkspaceFor, locationOf, projectOfSession } from './workspaces.ts';
+import { defaultWorkspaceFor, locationOf } from './workspaces.ts';
+import { projectOfSessionOrigin } from './authorization.ts';
 import type { DomainError } from '../errors.ts';
 import { conflict, notFound } from '../errors.ts';
 import { err, ok, type Result } from '../result.ts';
@@ -82,6 +83,9 @@ async function ensureHostedAdmitted(
   session: Session,
   options: { readonly requireFresh?: boolean }
 ): Promise<Result<void, DomainError>> {
+  // 托管会发出真实命令，不能靠公用工作空间的登记项目认领会话（包括已有进程的快路径）。
+  const project = await projectOfSessionOrigin(deps, session);
+  if (!project) return err(notFound('会话所属任务或项目不存在'));
   // 环境版本只比较，不在这里解释资产/MCP；算不出来就维持旧行为。
   const currentRevision = deps.environment
     ? await deps.environment.revision(session).catch(() => null)
@@ -104,8 +108,6 @@ async function ensureHostedAdmitted(
   const admission = await admitPlannedPlacement(deps, session);
   if (!admission.ok) return admission;
   if (deps.hosting.has(session.id)) deps.hosting.drop(session.id);
-  const project = await projectOfSession(deps, session);
-  if (!project) return err(notFound('会话所属任务或项目不存在'));
   if (session.workspaceId && deps.plannedWorktreeGuard?.forOutput(session.workspaceId)) {
     const group = session.groupId ? await deps.workspaceGroups.byId(session.groupId) : null;
     const ids = group ? group.members.map((member) => member.workspaceId) : [session.workspaceId];

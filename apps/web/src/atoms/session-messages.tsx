@@ -23,6 +23,11 @@ const HOLD_TEXT: Record<string, string> = {
   privilege: '要审批的会话发给免审批的会话（可能借它绕过审批）'
 };
 const REPLY_STATUS: Record<string, string> = { ok: '完成', failed: '失败', refused: '拒绝' };
+const requestedTarget = (to: string) => {
+  const value = to?.trim() ?? '';
+  const separator = value.indexOf(':');
+  return separator > 0 && value.slice(separator + 1).trim() ? value : '无法确认';
+};
 
 /**
  * 检查器 · 协作消息（ADR 0018）：这条会话和别的 agent 之间的往来、等人批的派生请求（批准卡片），
@@ -57,10 +62,11 @@ export function SessionMessages({ sessionId }: { sessionId: string }) {
       {pending.map((m) => (
         <div key={m.messageId} data-testid="spawn-approval" className="mb-2 rounded border border-warning/50 bg-card-raised p-2 text-meta">
           <p className="text-primary">要派生新会话来{KIND_TEXT[m.kind]}：</p>
+          <p className="my-1 break-all text-secondary">请求目标：{requestedTarget(m.to)}</p>
           <p className="my-1 line-clamp-3 break-words text-secondary">{m.body}</p>
           <div className="flex flex-wrap gap-2">
-            <button type="button" data-testid="spawn-approve" className="min-h-9 rounded bg-action px-3 text-action-fg" disabled={decide.isPending} onClick={() => decide.mutate({ id: m.messageId, approve: true })}>批准</button>
-            <button type="button" data-testid="spawn-reject" className="min-h-9 rounded border border-strong px-3 text-secondary" disabled={decide.isPending} onClick={() => decide.mutate({ id: m.messageId, approve: false })}>拒绝</button>
+            <button type="button" data-testid="spawn-approve" className="min-h-[44px] min-w-[44px] rounded bg-action px-3 text-action-fg" disabled={decide.isPending} onClick={() => decide.mutate({ id: m.messageId, approve: true })}>批准</button>
+            <button type="button" data-testid="spawn-reject" className="min-h-[44px] min-w-[44px] rounded border border-strong px-3 text-secondary" disabled={decide.isPending} onClick={() => decide.mutate({ id: m.messageId, approve: false })}>拒绝</button>
           </div>
         </div>
       ))}

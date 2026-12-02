@@ -14,6 +14,7 @@ import { useDisplaySettings } from '../../atoms/display-preferences.tsx';
 import { groupTimeline } from '../../atoms/timeline-groups.ts';
 import { DisplaySettingsDialog } from '../../atoms/display-settings-dialog.tsx';
 import { Composer } from '../../atoms/composer.tsx';
+import { formatRoute } from '../../shell/route.ts';
 import { HandoffGate } from '../../atoms/agent-handoff.tsx';
 import { CONTINUE_DISABLED_HINT, ContinueDialog, canContinueElsewhere } from './continue-elsewhere.tsx';
 import { SessionDetails } from './inspector.tsx';
@@ -106,6 +107,8 @@ interface Props {
   readonly streamState?: StreamState;
   readonly documentHost?: string;
   readonly isOriginActive?: () => boolean;
+  readonly initialTarget?: 'messages' | 'timeline';
+  readonly directBotId?: string;
 }
 
 /**
@@ -167,7 +170,7 @@ export function FocusView({
   onChangeOption,
   windowChrome,
   independentWorkdir = false,
-  documentTabs, globalNav, projectNav, streamState, documentHost, isOriginActive
+  documentTabs, globalNav, projectNav, streamState, documentHost, isOriginActive, initialTarget, directBotId
 }: Props) {
   const account = useAccount();
   const originLife = useRef<object | null>(null);
@@ -214,7 +217,7 @@ export function FocusView({
     setFindOpen(false);
   }, [session.id]);
   const queries = useQueryClient();
-  const [tab, setTab] = useState<SessionTab>(() => readStoredTab(documentHost ? `${documentHost}:${session.id}` : session.id) ?? 'chat');
+  const [tab, setTab] = useState<SessionTab>(() => initialTarget === 'messages' ? 'details' : initialTarget === 'timeline' ? 'chat' : readStoredTab(documentHost ? `${documentHost}:${session.id}` : session.id) ?? 'chat');
   const [expandedChanges, setExpandedChanges] = useState(false);
   const tabStorageKey = documentHost ? `${documentHost}:${session.id}` : session.id;
   const [viewWidth, setViewWidth] = useState(0);
@@ -233,6 +236,11 @@ export function FocusView({
   const splitChanges = splitAvailable && tab === 'changes' && !expandedChanges;
   // 访问过的页签保持挂载；单独记住并排偏好，窄屏暂时无法并排时也不清除它。
   const [visited, setVisited] = useState<ReadonlySet<SessionTab>>(() => new Set(['chat', tab]));
+  useEffect(() => {
+    if (initialTarget !== 'messages') return;
+    const frame = requestAnimationFrame(() => viewRef.current?.querySelector('[data-testid="session-messages"]')?.scrollIntoView({ block: 'start' }));
+    return () => cancelAnimationFrame(frame);
+  }, [initialTarget]);
   const [reveal, setReveal] = useState<Reveal | null>(null);
   const [changesJump, setChangesJump] = useState<ChangesJump | null>(null);
   const showChanges = useCallback((jump: ChangesJump | null) => {
@@ -1451,7 +1459,7 @@ export function FocusView({
               <span className="min-w-0">{envNotice.text}</span>
             </p>
           ) : null}
-          <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
+          {directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
             large
             allowOfflineSend
             session={{ ...session, status }}
@@ -1475,7 +1483,7 @@ export function FocusView({
             commands={sessionCommands(session, runtimeCommands, forkHint, canInterrupt)}
             projectId={canvas.project.id}
             quote={quote}
-          /></HandoffGate>
+          /></HandoffGate>}
           {/* 环境信息留在输入面板下方，和可编辑内容区分开。 */}
           {showStatusRow ? (
             <div className="flex min-h-6 items-center justify-end gap-3 px-1 pt-1" data-testid="composer-status">

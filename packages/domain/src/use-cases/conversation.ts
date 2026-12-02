@@ -10,7 +10,7 @@ import type { SessionId } from '../ids.ts';
 import { asSessionId } from '../ids.ts';
 import type { DomainError } from '../errors.ts';
 import type { Delivery } from '../delivery.ts';
-import { invalid, notFound, unavailable } from '../errors.ts';
+import { forbidden, invalid, notFound, unavailable } from '../errors.ts';
 import { promptOpening } from '../messaging.ts';
 import type { AttachmentInput, PromptPart, StoredAttachment } from '../attachment.ts';
 import { attachmentPath, base64Bytes, validateAttachments } from '../attachment.ts';
@@ -156,7 +156,7 @@ async function peerBriefingFor(
 }
 
 /** 发消息：先记下「用户说了什么」，再确保有人托管，最后才叫 agent。 */
-type PromptSessionDeps = Pick<
+type PromptSessionDeps = Pick<Deps,'botDirect'> & Pick<
   Deps,
   'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workspaceGroups' | 'bots'
 > & Partial<Pick<Deps, 'workLog' | 'memoryGuidance' | 'sessionInstructions' | 'deliveries' | 'links' | 'peerBriefing' | 'branchAttempts' | 'agentHandoffs' | 'plannedWorktreeGuard' | 'modelResumes'>>;
@@ -166,6 +166,7 @@ export async function promptSessionUseCase(
   command: PromptCommand,
   admission?: (input: { event: Extract<SessionEvent, { kind: 'prompt' }>; payload: Delivery['payload']; now: number }) => Promise<Result<{ ack: PromptAck; publishedSession: Session | null; publishedEvent?: Extract<SessionEvent, { kind: 'prompt' }> }, DomainError>>
 ): Promise<Result<PromptAck, DomainError>> {
+  if (deps.botDirect?.isBound(command.sessionId)) return err(forbidden('请通过本人获准的 Bot 项目会话发送'));
   if (command.messageOrigin !== undefined && typeof command.messageBody !== 'string') return err(invalid('消息正文缺失'));
   // Reserved for internally admitted reviews; public prompt IDs cannot impersonate them.
   if (!admission && command.clientMessageId?.startsWith('diff-review:')) return err(invalid('clientMessageId 使用了保留前缀'));

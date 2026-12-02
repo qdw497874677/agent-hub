@@ -40,6 +40,9 @@ process.stderr.write('fake agent booting\n');
 // 用文件而不是 sleep：测试能确定「这一轮开始了没有」，也能自己决定它什么时候结束。
 const gateFlag = process.argv.indexOf('--gate-dir');
 const GATE_DIR = gateFlag >= 0 ? process.argv[gateFlag + 1] : null;
+// #293：只有带标记的主持回合给出 JSON 分派；普通成员仍像真实 ACP 一样回文字。
+const dispatchFlag = process.argv.indexOf('--group-assignee');
+const GROUP_ASSIGNEE = dispatchFlag >= 0 ? process.argv[dispatchFlag + 1] : null;
 const startupGateFlag = process.argv.indexOf('--startup-gate');
 const STARTUP_GATE = startupGateFlag >= 0 ? process.argv[startupGateFlag + 1] : null;
 const sessionRefFlag = process.argv.indexOf('--session-ref');
@@ -277,7 +280,8 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         // 追加而不是覆盖：同一个 key 进来两次会留两行，测试能看出来
         appendFileSync(join(GATE_DIR, `${how}-${key}.started`), `${Date.now()}\n`);
         if (how === 'mark') {
-          say(sessionId, `marked:${key} 开跑`);
+          const host = GROUP_ASSIGNEE && all.includes('You are the host (@');
+          say(sessionId, host ? JSON.stringify({ assignees: [GROUP_ASSIGNEE] }) : `marked:${key} 开跑`);
           return send({ id: msg.id, result: { stopReason: 'end_turn' } });
         }
         say(sessionId, `hold:${key} 开始`);

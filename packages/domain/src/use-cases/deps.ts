@@ -67,6 +67,11 @@ export interface AgentCatalog {
  * 所以不进 Deps——等调度/下发真的落地时再接进来，不提前养空实现。
  */
 export interface Deps {
+  /** Only durable human→Bot bindings use a dedicated account ingress and live grant check. */
+  readonly botDirect?: {
+    isBound(sessionId:string): boolean;
+    allowDelivery(sessionId:string, deliveryId:string): Promise<Result<void,DomainError>>;
+  };
   readonly plannedWorktreeGuard?: PlannedWorktreeGuard;
   readonly workdirSafety?: WorkdirSafety;
   /** 交接简报的 token 上限（HUB_HANDOFF_TOKEN_CAP，默认 16k）。 */

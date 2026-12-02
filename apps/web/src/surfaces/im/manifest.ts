@@ -14,7 +14,12 @@ export const IM_NAV: readonly SurfaceNavItem[] = [
 ];
 
 export function parseImRoute(parts: readonly string[]): Route | null {
-  if (parts[0] === 'bots') return { page: 'bots', projectId: parts[1] ?? null };
+  if (parts[0] === 'bots') {
+    const projectId = parts[1] ?? null;
+    if (projectId && parts[2] === 'new') return { page: 'bots', projectId, section: 'new' };
+    if (projectId && parts[2] === 'member' && parts[3]) return { page: 'bots', projectId, memberId: parts[3], ...(parts[4] === 'settings' || parts[4] === 'work' ? { section: parts[4] } : {}) };
+    return { page: 'bots', projectId };
+  }
   if (parts[0] === 'messages') {
     const projectId = parts[1] ?? null;
     return { page: 'messages', projectId, groupId: projectId ? (parts[2] ?? null) : null };
@@ -23,7 +28,12 @@ export function parseImRoute(parts: readonly string[]): Route | null {
 }
 
 export function formatImRoute(route: Route): string | null {
-  if (route.page === 'bots') return route.projectId ? `#/bots/${encodeURIComponent(route.projectId)}` : '#/bots';
+  if (route.page === 'bots') {
+    if (!route.projectId) return '#/bots';
+    const base = `#/bots/${encodeURIComponent(route.projectId)}`;
+    if (route.memberId) return `${base}/member/${encodeURIComponent(route.memberId)}${route.section === 'settings' || route.section === 'work' ? `/${route.section}` : ''}`;
+    return route.section === 'new' ? `${base}/new` : base;
+  }
   if (route.page === 'messages') {
     if (!route.projectId) return '#/messages';
     return `#/messages/${encodeURIComponent(route.projectId)}${route.groupId ? `/${encodeURIComponent(route.groupId)}` : ''}`;

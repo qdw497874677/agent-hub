@@ -53,6 +53,9 @@ import type { CleanupPolicyDto, CleanupRecordsDto } from './workspaces.ts';
 
 export interface WorkdirTerminal { id: string; title: string; state: 'pending' | 'running' | 'closing' | 'ended'; createdAt: number }
 
+import type { BotContainer } from '../bot-container.ts';
+type SessionReadDto = SessionDto & { readonly botContainer?: BotContainer };
+
 export type HubCredentialDetails = {
   readonly binding: { readonly credentialId: string; readonly name: string; readonly version: number } | null;
   readonly credentials: readonly { readonly id: string; readonly name: string; readonly version: number }[];
@@ -231,7 +234,7 @@ export const api = {
   canvas: (projectId: string, signal?: AbortSignal) =>
     call<CanvasDto>(`/api/projects/${projectId}/canvas`, signal ? { signal } : undefined),
   /** 单条会话：侧聊这类不进画布的会话要单独取。 */
-  session: (id: string) => call<SessionDto>(`/api/sessions/${id}`),
+  session: (id: string) => call<SessionReadDto>(`/api/sessions/${encodeURIComponent(id)}`),
   agentHandoff: (id: string) => call<{ handoff: null | { sourceSessionId: string; firstAccepted: boolean; firstCompleted?: true; startup: 'pending' | 'claimed' | 'ready' | 'failed' | 'unknown'; historyAvailable: boolean } }>(`/api/sessions/${encodeURIComponent(id)}/agent-handoff`),
   createAgentHandoff: (id: string, input: { agentId: string; model: string; requestId: string }) => post<{ sessionId: string }>(`/api/sessions/${encodeURIComponent(id)}/agent-handoff`, input),
   firstAgentHandoff: (id: string, input: { text: string; clientMessageId: string; withHistory: boolean }) => post<PromptAckDto>(`/api/sessions/${encodeURIComponent(id)}/agent-handoff/first`, input),

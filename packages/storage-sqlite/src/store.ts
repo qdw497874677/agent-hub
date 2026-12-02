@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { upsertSql } from './upsert.ts';
 import { inTransaction } from './tx.ts';
+import { createBotConversations } from './bot-conversations.ts';
 import type {
   Artifact,
   CanvasLayout,
@@ -64,6 +65,7 @@ import { toTaskWithParent as toTask } from './task-mappers.ts';
 import type { RepositorySet } from './mappers.ts';
 
 export interface SqliteStore extends RepositorySet {
+  readonly botConversations: ReturnType<typeof createBotConversations>;
   readonly plannedWorktrees: import('@agent-hub/domain').PlannedWorktreeStore;
   readonly workdirTerminals: import('@agent-hub/domain').WorkdirTerminalStore;
   readonly workdirSafety: import('@agent-hub/domain').WorkdirSafety;
@@ -679,6 +681,7 @@ export function openSqliteStore(file: string): SqliteStore {
     mcpReplays: createMcpReplays(db),
     agentProfiles: createSqliteAgentProfiles(db),
     bots: createSqliteBotRepository(db),
+    botConversations: createBotConversations(db, saveSession),
     workerAgents: createSqliteWorkerAgents(db),
     search: createSearch(db),
     metadataSearch: createMetadataSearch(db),

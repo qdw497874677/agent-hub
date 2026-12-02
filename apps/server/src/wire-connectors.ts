@@ -19,7 +19,7 @@ import {
   ok,
   promptSessionUseCase,
   recordProvenance,
-  releaseAfterTurn,
+  releaseAfterTurnResult,
   setTaskStatusUseCase,
   type AgentTaskRequest,
   type Deps,
@@ -69,6 +69,17 @@ export interface ConnectorWiring {
   readonly taskProgress: ReturnType<typeof createTaskProgress>;
   readonly dispatcher: ReturnType<typeof createDispatcher>;
   readonly enqueueDispatch: (request: AgentTaskRequest) => Promise<void>;
+}
+
+export function createReleaseDelivery(
+  release: (sessionId: SessionId, deliveryId?: string) => Promise<{ released: boolean; attempted: boolean }>,
+  pump: (sessionId: SessionId) => Promise<void>
+): ConnectorWiring['releaseDelivery'] {
+  return async (sessionId, deliveryId) => {
+    const result = await release(sessionId, deliveryId);
+    if (result.released) await pump(sessionId);
+    return result.attempted;
+  };
 }
 
 /** 消息总线 / 群聊 / 收件箱 / 连接器 / 调度器 / 出站泵：按原顺序装配，对外只暴露 main 后续用得到的句柄。 */
@@ -128,8 +139,11 @@ export function wireConnectors(input: ConnectorWiringInput): ConnectorWiring {
 
   // 会话来件的送达队列收尾：expectedDeliveryId 由回合总闸从 ended 事件原样带下来。
   // 旧协议没有 key 时只放行已排队的队首，不拿「当前 inFlight」替任何持久 sending 对账。
-  const releaseDelivery = (sessionId: SessionId, deliveryId?: string) =>
-    releaseAfterTurn({ ...deps, deliveries: store.deliveries }, sessionId, deliveryId);
+  // The release finishes its durable head attempt before pump acquires the lane.
+  const releaseDelivery = createReleaseDelivery(
+    (sessionId, deliveryId) => releaseAfterTurnResult({ ...deps, deliveries: store.deliveries }, sessionId, deliveryId),
+    (sessionId) => messageBus.pump(sessionId)
+  );
 
   // 会话收件箱（#221 步骤 5）：各投递来源共用「占用」判断与回合结束归属。
   // 顺序即优先级：P2P / 群聊先收（它们要在本轮文字上做判断），连接器与调度随后。

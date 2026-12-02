@@ -9,7 +9,7 @@ import { createProjectUseCase } from './projects.ts';
 import { createTaskUseCase } from './tasks.ts';
 import { deriveSessionUseCase } from './sessions.ts';
 import { ingestWorkerEvent, promptSessionUseCase } from './conversation.ts';
-import { cancelDelivery, attemptDelivery, findDeliveryEnded, pumpDeliveries, reconcileInFlightDelivery, reconcileSendingDeliveries, recoverOrphanedTurns, releaseAfterTurn, requeueRefusedPrompt, resolveOrphanTurnMs, retryDeliveryNow, turnInProgress, ORPHAN_TURN_MS, TURN_STALE_MS, TURN_WAIT_MS } from './delivery.ts';
+import { cancelDelivery, attemptDelivery, findDeliveryEnded, pumpDeliveries, reconcileInFlightDelivery, reconcileSendingDeliveries, recoverOrphanedTurns, releaseAfterTurn, releaseAfterTurnResult, requeueRefusedPrompt, resolveOrphanTurnMs, retryDeliveryNow, turnInProgress, ORPHAN_TURN_MS, TURN_STALE_MS, TURN_WAIT_MS } from './delivery.ts';
 import { recordEvent } from './sessions.ts';
 import { flagStalledSessions } from './stall.ts';
 import type { SessionStartReadiness, WorkerCommand } from '../ports/node-gateway.ts';
@@ -86,6 +86,64 @@ async function world(overrides: Parameters<typeof inMemoryDeps>[0] = {}) {
 }
 
 type World = Awaited<ReturnType<typeof world>>;
+
+test('release result requires exact terminal evidence and successful CAS, including concurrent and out-of-order callbacks', async () => {
+  const w = await world({ queue: serialQueue() });
+  w.online();
+  const a = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'A' });
+  const b = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'B' });
+  assert.ok(a.ok && b.ok && a.value.deliveryId && b.value.deliveryId);
+  const aId = a.value.deliveryId;
+  await settle();
+  const no = { released: false, attempted: false };
+  assert.deepEqual(await releaseAfterTurnResult(w.deps, w.sid), no);
+  assert.deepEqual(await releaseAfterTurnResult(w.deps, w.sid, b.value.deliveryId), no);
+  assert.deepEqual(await releaseAfterTurnResult(w.deps, w.sid, a.value.deliveryId), no);
+  const session = await w.deps.sessions.byId(w.sid);
+  assert.ok(session);
+  const unknown = { kind: 'ended', outcome: 'interrupted', outcomeUnknown: true, deliveryId: a.value.deliveryId } as const;
+  await w.deps.sessions.append(applyEvent(session, unknown, 1001), unknown, 1001);
+  assert.deepEqual(await releaseAfterTurnResult(w.deps, w.sid, a.value.deliveryId), no);
+  await ingestWorkerEvent(w.deps, w.sid, { kind: 'ended', outcome: 'done', deliveryId: a.value.deliveryId });
+  const failedCas = { ...w.deps, deliveries: { ...w.deliveries, finishSending: async () => false } };
+  assert.deepEqual(await releaseAfterTurnResult(failedCas, w.sid, a.value.deliveryId), no);
+  const results = await Promise.all(Array.from({ length: 5 }, () => releaseAfterTurnResult(w.deps, w.sid, aId)));
+  assert.equal(results.filter(r => r.released).length, 1);
+  assert.equal(results.filter(r => r.attempted).length, 1);
+  assert.equal((await w.deliveries.inFlight(w.sid))?.id, b.value.deliveryId);
+  assert.equal(w.sent.length, 2);
+  assert.deepEqual(await releaseAfterTurnResult(w.deps, w.sid, a.value.deliveryId), no);
+});
+
+test('released is distinct from attempted with no head or a waiting head', async () => {
+  for (const waiting of [false, true]) {
+    const w = await world({ queue: serialQueue() });
+    w.online();
+    const a = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'A' });
+    assert.ok(a.ok && a.value.deliveryId);
+    if (waiting) assert.ok((await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'B' })).ok);
+    await settle();
+    await ingestWorkerEvent(w.deps, w.sid, { kind: 'ended', outcome: 'done', deliveryId: a.value.deliveryId });
+    const deps = waiting ? { ...w.deps, gateway: { ...w.deps.gateway, sessionStartReadiness: () => ({ state: 'starting' as const }) } } : w.deps;
+    assert.deepEqual(await releaseAfterTurnResult(deps, w.sid, a.value.deliveryId), { released: true, attempted: waiting });
+    assert.equal(w.sent.length, 1);
+    if (waiting) assert.equal((await w.deliveries.pendingFor(w.sid))[0]?.state, 'queued');
+  }
+});
+
+test('a failed durable head remains pending after exact release, ahead of other sources', async () => {
+  const w = await world({ queue: serialQueue() });
+  w.online();
+  const a = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'A' });
+  const b = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'B' });
+  assert.ok(a.ok && b.ok && a.value.deliveryId && b.value.deliveryId);
+  await settle();
+  await ingestWorkerEvent(w.deps, w.sid, { kind: 'ended', outcome: 'done', deliveryId: a.value.deliveryId });
+  const deps = { ...w.deps, gateway: { ...w.deps.gateway, dispatch: async () => err(invalid('head refused')) } };
+  assert.deepEqual(await releaseAfterTurnResult(deps, w.sid, a.value.deliveryId), { released: true, attempted: true });
+  assert.deepEqual((await w.deliveries.pendingFor(w.sid)).map(row => [row.id, row.state]), [[b.value.deliveryId, 'undelivered']]);
+  assert.equal(w.sent.length, 1);
+});
 
 test('atomic bus admission receives safe exact body and durable internal provenance', async () => {
   const w = await world();

@@ -213,6 +213,16 @@ export function createSqliteBotRepository(db: DatabaseSync): BotRepository {
     upsertSql('bots', ['id', 'team_id', 'name', 'doc', 'created_at', 'updated_at'], 'id')
   );
   const removeById = db.prepare('DELETE FROM bots WHERE id = ?');
+  const clearGrants = db.prepare('DELETE FROM bot_grants WHERE bot_id = ?');
+  // 凭据按 (team, @name, project) 签发，不引用 bot_id，也不随 grant 自动失效。
+  // api_tokens 在 Hub 组合根单独建表；只用 BotRepository 的库没有这张表。
+  const hasTokenTable = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='api_tokens'");
+  const revokeCredentials = (teamId: string, name: string, orphanId?: string) => {
+    if (!hasTokenTable.get()) return;
+    const scope = orphanId === undefined ? '' : ' AND bot_project_id IN (SELECT project_id FROM bot_grants WHERE bot_id = ?)';
+    db.prepare("UPDATE api_tokens SET revoked_at = ? WHERE kind = 'bot' AND revoked_at IS NULL AND team_id = ? AND bot_name = ?" + scope)
+      .run(Date.now(), teamId, name, ...(orphanId === undefined ? [] : [orphanId]));
+  };
   const selectGrantsOf = db.prepare(
     'SELECT * FROM bot_grants WHERE bot_id = ? ORDER BY created_at, project_id'
   );
@@ -249,10 +259,22 @@ export function createSqliteBotRepository(db: DatabaseSync): BotRepository {
         description: bot.description,
         reuse: bot.reuse
       };
-      upsert.run(bot.id, bot.teamId, bot.name, JSON.stringify(doc), bot.createdAt, bot.updatedAt);
+      inTransaction(db, () => {
+        // 老版本删除时可能留下授权。只在这个 id 确实不存在时处理；普通编辑和合法采用不扫其它项目。
+        if (!selectById.get(bot.id) && selectGrantsOf.get(bot.id)) {
+          revokeCredentials(bot.teamId, bot.name, bot.id);
+          clearGrants.run(bot.id);
+        }
+        upsert.run(bot.id, bot.teamId, bot.name, JSON.stringify(doc), bot.createdAt, bot.updatedAt);
+      });
     },
     async remove(id) {
-      removeById.run(id);
+      inTransaction(db, () => {
+        const current = selectById.get(id) as unknown as BotRow | undefined;
+        if (current) revokeCredentials(current.team_id, current.name);
+        clearGrants.run(id);
+        removeById.run(id);
+      });
     },
     async grantsOf(botId) {
       return (selectGrantsOf.all(botId) as unknown as GrantRow[]).map(toGrant);

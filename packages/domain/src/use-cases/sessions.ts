@@ -12,6 +12,7 @@ import { err, ok, type Result } from '../result.ts';
 import { createArtifact } from '../artifact.ts';
 import type { SessionEvent } from '../event.ts';
 import type { Deps } from './deps.ts';
+import type { Project } from '../project.ts';
 import { admitPlannedPlacement, ensureHosted } from './hosting.ts';
 import { startSessionUseCase } from './start-session.ts';
 import { parseHubModel, type ProviderProtocol } from '../provider.ts';
@@ -88,9 +89,25 @@ export async function deriveSessionUseCase(
 }
 
 async function deriveSessionAdmitted(
-  deps: Pick<Deps, 'agents' | 'gateway' | 'hosting' | 'now' | 'projects' | 'sessions' | 'tasks' | 'workLog' | 'workspaces' | 'access' | 'agentProfiles' | 'workspaceGroups' | 'agentDefaults' | 'plannedWorktreeGuard'>,
-  command: DeriveCommand
+  deps: DeriveSessionDeps, command: DeriveCommand
 ): Promise<Result<Session, DomainError>> {
+  const prepared = await prepareDerivedSession(deps, command);
+  if (!prepared.ok) return prepared;
+  const { session, project, exactRoot, planned } = prepared.value;
+  await deps.sessions.save(session);
+  const root = exactRoot ?? (await locationOf(deps, project, session)).root;
+  const started = await startSessionUseCase(deps, { session, workspaceRoot: root, resume: null });
+  if (!started.ok) return started;
+  if (planned && session.workspaceId) deps.plannedWorktreeGuard?.noteStarted(session.workspaceId);
+  await noteSessionStarted(deps, session, `开了 ${session.agentId} 会话${session.model ? `（${session.model}）` : ''}`);
+  return ok(session);
+}
+
+/** Validate and construct a candidate. No repository save, runtime start or journal append. */
+export async function prepareDerivedSession(
+  deps: Omit<DeriveSessionDeps, 'taskGate' | 'workLog' | 'hosting'>,
+  command: DeriveCommand
+): Promise<Result<{ session: Session & { workerId: string }; project: Project; exactRoot: string | null; planned: boolean }, DomainError>> {
   if (command.tabPlacement && (!command.taskId || !command.agentId || !command.workerId || command.projectId || command.workspaceId || command.groupId || command.boundedPlacement || command.kind || command.parentSessionId || command.profileId || command.ref || command.options || command.sessionId || command.requires || command.assetIds || command.assetSetIds || command.createdBy || command.botId || command.workerId !== command.tabPlacement.workerId)) return err(invalid('标签页启动参数不合法'));
   if (command.boundedPlacement && (!command.taskId || !command.workerId || !command.workspaceId ||
       !command.agentId || !command.model?.trim() || command.projectId || command.groupId || command.kind ||
@@ -310,14 +327,7 @@ async function deriveSessionAdmitted(
     exactRoot = group ? groupSessionRoot(group) : current.path;
     if (!exactRoot) return err(conflict('指定的工作目录不可用'));
   }
-  await deps.sessions.save(session);
-  // 组合会话的 cwd 是主仓库目录（locationOf；老组是容器根）；单仓仍是 workspace.path。
-  const root = exactRoot ?? (await locationOf(deps, project, session)).root;
-  const started = await startSessionUseCase(deps, { session, workspaceRoot: root, resume: null });
-  if (!started.ok) return started;
-  if (planned) deps.plannedWorktreeGuard?.noteStarted(workspace.id);
-  await noteSessionStarted(deps, session, `开了 ${session.agentId} 会话${session.model ? `（${session.model}）` : ''}`);
-  return ok(session);
+  return ok({ session, project, exactRoot, planned: !!planned });
 }
 
 /** 会话开跑：todo 推到 in_progress，并记一条系统日志。容器会话没有任务，什么都不做。 */

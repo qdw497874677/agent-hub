@@ -224,6 +224,7 @@ export interface PeerDiscoveryOptions {
 }
 
 export interface MessageBus {
+  pump(targetId: SessionId): Promise<void>;
   accept(command: SendCommand, metadata?: { readonly initiator: AgentMessageInitiator }): Promise<Result<Accepted, DomainError>>;
   /**
    * 可信项目内交接：同一项目、明确目标会话、默认只进收件箱。
@@ -1033,6 +1034,7 @@ export function createMessageBus(deps: MessageBusDeps): MessageBus {
   };
 
   const bus: MessageBus = {
+    pump,
     async accept(command, metadata) {
       const body = command.body;
       if (typeof body !== 'string' || body.trim() === '') return err(invalid('消息不能为空'));
@@ -1283,6 +1285,8 @@ export function createMessageBus(deps: MessageBusDeps): MessageBus {
       if (!(await allowed(actor.user.id, 'agent.spawn', project))) return err(forbidden('你没有 agent.spawn 权限，不能批准派生新会话'));
       // 批准用的就是 actor 的 Principal（带 grants），allowed() 再按库里的授权查一遍
       const now = deps.now();
+      if (approve && message.kind === 'ask' && message.deadlineAt !== null && message.deadlineAt <= now)
+        return err(conflict('这条派生请求已经超时'));
       if (!approve) {
         const denied = { ...message, status: 'denied' as const, failure: 'denied' as const, failureDetail: `${actor.user.displayName || actor.user.email} 拒绝了派生`, updatedAt: now };
         await deps.messages.save(denied);

@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { asProjectId, asWorkspaceId, type Bot, type BotGrant } from '@agent-hub/domain';
+import { asProjectId, asTeamId, asUserId, asWorkspaceId, authenticateApiToken, type ApiToken, type Bot, type BotGrant, type User } from '@agent-hub/domain';
+import { fakeBots } from '@agent-hub/domain/testing';
+import { createSqliteApiTokens } from './api-tokens.ts';
 import { openSqliteStore } from './store.ts';
 import { createSqliteBotRepository, migrateBotsToTeamScope } from './bots.ts';
 
@@ -16,6 +18,96 @@ const bot = (id: string, teamId: string, name: string, createdAt = 10): Bot => (
   reuse: 'per-trace',
   createdAt,
   updatedAt: createdAt
+});
+
+const grant = (botId: string, project: string): BotGrant => ({
+  botId, projectId: asProjectId(project), workspaceId: null, createdAt: 1, createdBy: null
+});
+
+for (const implementation of ['SQLite', 'in-memory'] as const) {
+  test(`${implementation}: explicit delete removes all and only this bot's grants; a fresh insert cannot adopt old orphan grants`, async (t) => {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    const repo = implementation === 'SQLite' ? createSqliteBotRepository(db) : fakeBots();
+    const qa = bot('bot_a', 'team_a', 'qa');
+    const other = bot('bot_b', 'team_b', 'qa');
+    await repo.save(qa);
+    await repo.save(other);
+    await repo.grant(grant(qa.id, 'p1'));
+    await repo.grant(grant(qa.id, 'p2'));
+    await repo.grant(grant(other.id, 'other'));
+    await repo.save({ ...qa, description: 'updated' });
+    const moved = { ...grant(qa.id, 'p2'), workspaceId: asWorkspaceId('alternate') };
+    await repo.grant({ ...moved, createdAt: 99, createdBy: 'later-editor' });
+    assert.deepEqual(await repo.grantsOf(qa.id), [grant(qa.id, 'p1'), moved]);
+    await repo.remove(qa.id);
+    assert.deepEqual(await repo.grantsForProject(asProjectId('p1')), []);
+    assert.deepEqual(await repo.grantsForProject(asProjectId('p2')), []);
+    // A row left behind by an older binary; unrelated saves must not perform a global sweep.
+    await repo.grant(grant(qa.id, 'orphan'));
+    await repo.save(other);
+    assert.deepEqual(await repo.grantsOf(qa.id), [grant(qa.id, 'orphan')]);
+    await repo.save(qa);
+    assert.deepEqual(await repo.grantsOf(qa.id), []);
+    assert.deepEqual(await repo.listForProject(asProjectId('orphan')), []);
+    assert.deepEqual(await repo.grantsOf(other.id), [grant(other.id, 'other')]);
+  });
+}
+
+test('explicit delete revokes old bot bearers transactionally, even after same-name recreation', async (t) => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const bots = createSqliteBotRepository(db);
+  const apiTokens = createSqliteApiTokens(db);
+  const qa = bot('bot_qa', 'team_a', 'qa');
+  const user: User = {
+    id: asUserId('issuer'), teamId: asTeamId('team_a'), clusterAdmin: false, role: 'member', email: 'u@example.test',
+    displayName: 'Issuer', disabledAt: null, deletedAt: null, createdAt: 1, emailVerifiedAt: 1, passwordHash: null
+  };
+  const credential = (id: string, projectId: string): ApiToken => ({
+    id, kind: 'bot', teamId: qa.teamId, userId: user.id, bot: {projectId, name: qa.name}, name: 'integration',
+    scopes: ['projects:read'], prefix: 'ahb_', tokenHash: `hash:ahb_${id}`, createdBy: user.id,
+    expiresAt: null, revokedAt: null, createdAt: 1, lastUsedAt: null
+  });
+  const authenticate = (id: string) => authenticateApiToken({
+    apiTokens, users: {byId: async () => user, save: async () => {}},
+    tokens: {hashOf: raw => `hash:${raw}`, issue: () => {throw Error('not issuing');}}, now: () => 10
+  }, `ahb_${id}`);
+  await bots.save(qa);
+  for (const project of ['p1', 'p2']) {
+    await bots.grant(grant(qa.id, project));
+    await apiTokens.save(credential(project, project));
+    assert.ok((await authenticate(project))?.via?.bot);
+  }
+  await apiTokens.save({...credential('other-team','p3'), teamId: 'other'});
+  await apiTokens.save({...credential('other-name','p1'), bot: {projectId:'p1', name:'other'}});
+  // A late failure must roll back both grant deletion and bearer revocation.
+  db.exec(`CREATE TRIGGER reject_delete BEFORE DELETE ON bots BEGIN SELECT RAISE(ABORT, 'test rollback'); END`);
+  await assert.rejects(bots.remove(qa.id), /test rollback/);
+  assert.ok(await bots.byId(qa.id));
+  assert.equal((await bots.grantsOf(qa.id)).length, 2);
+  assert.ok(await authenticate('p1'));
+  db.exec('DROP TRIGGER reject_delete');
+  await bots.remove(qa.id);
+  await bots.save(qa);
+  await bots.grant(grant(qa.id, 'p1'));
+  for (const project of ['p1','p2']) {
+    assert.equal(await authenticate(project), null);
+    assert.equal(typeof (await apiTokens.byId(project))?.revokedAt, 'number');
+  }
+  assert.ok(await authenticate('other-name'));
+  assert.equal((await apiTokens.byId('other-team'))?.revokedAt, null);
+
+  // Reopen/old-version state: before this fix a deleted bot left its grant and
+  // bearer behind. An actual insert for that ID may revoke only proven orphans.
+  db.prepare('DELETE FROM bots WHERE id = ?').run(qa.id);
+  await apiTokens.save(credential('orphan-p1','p1'));
+  await apiTokens.save(credential('legacy-elsewhere','p3'));
+  assert.ok(await authenticate('orphan-p1'));
+  await bots.save(qa);
+  assert.deepEqual(await bots.grantsOf(qa.id), []);
+  assert.equal(await authenticate('orphan-p1'), null);
+  assert.ok(await authenticate('legacy-elsewhere'));
 });
 
 test('团队级 bot：两个团队同名互不影响、byName 按团队、listByTeam 排序', async () => {

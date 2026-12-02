@@ -1,12 +1,14 @@
 import { useMemo, useRef, useState } from 'react';
 import { AppShell, PageBody, PageHeader, type PageTab } from '../../shell/page-shell.tsx';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, botsApi, groupApi, teamApi, tokensApi, type BotColorDto, type BotRecordDto, type BotTriggerDto, type BotTriggerSourceDto, type MessagingRoleDto, type WorkerInfoDto } from '../../shell/api.ts';
+import { api, botsApi, botWorkApi, groupApi, teamApi, tokensApi, type BotColorDto, type BotRecordDto, type BotTriggerDto, type BotTriggerSourceDto, type MessagingRoleDto, type WorkerInfoDto } from '../../shell/api.ts';
 import { useAccount } from '../../shell/auth.tsx';
 import { formatRoute } from '../../shell/route.ts';
 import { INPUT, SMALL, DANGER, errorText, Empty } from '../../shell/admin/shared.tsx';
 import { DialogShell } from '../../shell/dialog-shell.tsx';
 import { BotConnectors } from './bot-connectors.tsx';
+import { BotDirect } from './bot-direct.tsx';
+import { BotWork, sources, deliveries, outcomes } from './bot-work.tsx';
 import { ModelPicker } from '../../atoms/model-picker.tsx';
 import { modelsFor } from '../../shell/dialogs.tsx';
 import { useWorkers } from '../../shell/workers.tsx';
@@ -202,12 +204,12 @@ function BotCredential({ projectId, bot }: { projectId: string; bot: BotRecordDt
 
 /**
  * 触发器（只读）：`GET /api/bots/:id/triggers` 回来的绑定 + 最近一次 run。
- * 创建 / 暂停在连接器页；这里只读。接口没上线（404/501）时 api 层给空表，落空态。
+ * 创建 / 暂停在本项目自动化中；这里只读，读取失败保留错误。
  * 窄屏靠 flex-wrap + min-w-0 + break-words 分行，不出现横向滚动。
  */
-function BotTriggers({ bot }: { bot: BotRecordDto }) {
+function BotTriggers({ bot, projectId, accountId }: { bot: BotRecordDto; projectId: string; accountId: string }) {
   const now = Date.now();
-  const triggers = useQuery({ queryKey: ['bot-triggers', bot.id], queryFn: () => botsApi.triggers(bot.id), refetchInterval: 30_000 });
+  const triggers = useQuery({ queryKey: ['bot-triggers', accountId, projectId, bot.id], queryFn: () => botsApi.triggers(bot.id, projectId), refetchInterval: 30_000 });
   const bindings = triggers.data?.bindings ?? [];
   return (
     <div data-testid="bot-triggers" className="flex min-w-0 flex-col gap-2 rounded-sm border border-hair bg-card p-2">
@@ -223,7 +225,7 @@ function BotTriggers({ bot }: { bot: BotRecordDto }) {
       ) : null}
       {bindings.length ? (
         <ul className="flex min-w-0 flex-col gap-1.5">
-          {bindings.map((t) => <BotTriggerRow key={t.id} trigger={t} projectId={bot.projectId ?? ''} now={now} sources={triggers.data?.sources} />)}
+          {bindings.map((t) => <BotTriggerRow key={t.id} trigger={t} projectId={projectId} now={now} sources={triggers.data?.sources} />)}
         </ul>
       ) : null}
       {triggers.error ? <p className="text-meta text-rust">{errorText(triggers.error)}</p> : null}
@@ -312,7 +314,7 @@ function BotGrants({ bot, projectId }: { bot: BotRecordDto; projectId: string })
         <p className="min-w-0 text-meta text-tertiary">{BOT_GRANTS_HINT}</p>
       </div>
       {grants.isLoading ? <p className="text-meta text-tertiary">加载中…</p> : null}
-      {!grants.isLoading && !rows.length ? (
+      {!grants.isLoading && !grants.isError && !rows.length ? (
         <p data-testid="bot-grants-empty" className="text-meta text-tertiary">{BOT_GRANTS_EMPTY}</p>
       ) : null}
       {rows.length ? (
@@ -348,7 +350,7 @@ function BotGrants({ bot, projectId }: { bot: BotRecordDto; projectId: string })
         </ul>
       ) : null}
       {grants.error ? <p className="text-meta text-rust">{errorText(grants.error)}</p> : null}
-      {!here && !grants.isLoading ? (
+      {!here && !grants.isLoading && !grants.isError ? (
         <button type="button" data-testid="bot-grant-add" className={`${SMALL} self-start`} disabled={add.isPending} onClick={() => add.mutate()}>
           {add.isPending ? '授权中…' : `授权到「${hereName}」`}
         </button>
@@ -452,6 +454,10 @@ function BotForm({ projectId, bot, onDone }: { projectId: string; bot: BotRecord
         <input data-testid="bot-display-name" className={INPUT} maxLength={40} placeholder="比如：代码审查" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
       </label>
       <label className="flex flex-col gap-1 text-meta text-secondary">
+        <span className="flex">职责说明<span className="ml-auto text-tertiary" data-testid="bot-description-count">{description.length} / {DESCRIPTION_MAX}</span></span>
+        <textarea data-testid="bot-description" className={`${INPUT} min-h-28`} maxLength={DESCRIPTION_MAX} placeholder="它负责什么、怎么说话" title="会作为它的系统提示" value={description} onChange={(e) => setDescription(e.target.value)} />
+      </label>
+      <label className="flex flex-col gap-1 text-meta text-secondary">
         @id {bot ? <span className="text-tertiary">（建好后不能改）</span> : <span className="text-tertiary">（小写字母、数字、- _，群里用 @它 叫它）</span>}
         <input data-testid="bot-name" className={INPUT} maxLength={40} placeholder="reviewer" value={name} disabled={!!bot} onChange={(e) => setName(e.target.value.toLowerCase())} />
         {bot ? <span className="text-tertiary">@id 建好后只读；要换名字请另建一个 bot，再把旧的删掉。</span> : null}
@@ -468,10 +474,6 @@ function BotForm({ projectId, bot, onDone }: { projectId: string; bot: BotRecord
         </div>
       </fieldset>
       <BotModelField agentId={agentId} model={model} onChange={setModel} />
-      <label className="flex flex-col gap-1 text-meta text-secondary">
-        <span className="flex">职责说明<span className="ml-auto text-tertiary" data-testid="bot-description-count">{description.length} / {DESCRIPTION_MAX}</span></span>
-        <textarea data-testid="bot-description" className={`${INPUT} min-h-28`} maxLength={DESCRIPTION_MAX} placeholder="它负责什么、怎么说话" title="会作为它的系统提示" value={description} onChange={(e) => setDescription(e.target.value)} />
-      </label>
       <button type="button" className="self-start text-meta text-tertiary hover:text-secondary" data-testid="bot-more" aria-expanded={more} onClick={() => setMore((m) => !m)}>
         {more ? '▾' : '▸'} 高级 · 会话复用：{reuse === 'sticky' ? '一直用同一个会话' : reuse === 'per-trace' ? '每条对话链一个' : '每次新开'}
       </button>
@@ -553,11 +555,6 @@ function BotForm({ projectId, bot, onDone }: { projectId: string; bot: BotRecord
           </div>
         </>
       ) : null}
-      {/* 触发器与凭据只在编辑已有 bot 时给：新建时还没有 bot 记录。 */}
-      {/* 授权段要有团队上下文：拿不到 teamId 就整段不出现，不留死按钮。 */}
-      {bot && bot.teamId ? <BotGrants bot={bot} projectId={projectId} /> : null}
-      {bot ? <BotTriggers bot={bot} /> : null}
-      {bot ? <BotCredential projectId={projectId} bot={bot} /> : null}
       <div className="flex items-center gap-2">
         <button type="submit" data-testid="bot-save" className={SMALL} disabled={save.isPending || (!bot && !name.trim()) || optionsError !== null}>{bot ? '保存' : '新建 bot'}</button>
         <button type="button" className={SMALL} onClick={onDone}>取消</button>
@@ -577,113 +574,110 @@ function DeleteConfirm({ bot, groups, onDone }: { bot: BotRecordDto; groups: Bot
     onSuccess: () => { void client.invalidateQueries({ queryKey: BOTS_KEY }); void client.invalidateQueries({ queryKey: ['groups'] }); onDone(); }
   });
   return (
-    <div className="fixed inset-0 z-40 flex items-end bg-black/30 md:items-center md:justify-center" onClick={onDone}>
-      <div data-testid="bot-delete-dialog" role="dialog" aria-label="删除 bot" className="w-full rounded-t-md border border-strong bg-panel p-4 md:w-[420px] md:rounded-md" onClick={(e) => e.stopPropagation()}>
-        <p className="text-body text-primary">删除 bot「{botLabel(bot)}」（@{bot.name}）？</p>
-        {groups.length ? (
-          <>
-            <p className="mt-2 text-meta text-secondary">它会从这些群里移出：</p>
-            <ul data-testid="bot-delete-groups" className="mt-1 list-disc pl-5 text-meta text-secondary">
-              {groups.map((g) => <li key={g.id}>{g.name}{g.host ? '（主持人，删除后这个群没有主持人）' : ''}</li>)}
-            </ul>
-          </>
-        ) : <p className="mt-2 text-meta text-tertiary">它不在任何群里。</p>}
-        <p className="mt-2 text-meta text-tertiary">已有的会话和聊天记录会保留。</p>
-        <div className="mt-3 flex gap-2">
-          <button className={DANGER} data-testid="bot-delete-confirm" disabled={remove.isPending} onClick={() => remove.mutate()}>删除</button>
-          <button className={SMALL} onClick={onDone}>取消</button>
-          {remove.error ? <p className="text-meta text-rust">{errorText(remove.error)}</p> : null}
-        </div>
+    <DialogShell title="删除团队成员" onClose={() => { if (!remove.isPending) onDone(); }} testId="bot-delete-dialog">
+      <p className="text-body text-primary">删除团队成员「{botLabel(bot)}」（@{bot.name}）？这不是撤销本项目授权。</p>
+      {groups.length ? <><p className="mt-2 text-meta text-secondary">本项目中可见的群：</p><ul data-testid="bot-delete-groups" className="mt-1 list-disc pl-5 text-meta text-secondary">{groups.map((g) => <li key={g.id}>{g.name}{g.host ? '（主持人）' : ''}</li>)}</ul></> : <p className="mt-2 text-meta text-tertiary">本项目中没有可见的相关群。</p>}
+      <p className="mt-2 text-meta text-tertiary">团队删除可能影响其他项目；此处未列出全部影响。已有会话和聊天记录会保留。</p>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <button type="button" className={`${DANGER} min-h-[44px]`} data-testid="bot-delete-confirm" disabled={remove.isPending} onClick={() => remove.mutate()}>删除团队成员</button>
+        <button type="button" className={`${SMALL} min-h-[44px]`} disabled={remove.isPending} onClick={onDone}>取消</button>
       </div>
-    </div>
+      {remove.error ? <p role="alert" className="mt-2 text-meta text-rust">{errorText(remove.error)}</p> : null}
+    </DialogShell>
   );
 }
 
-export function BotsPage({ projectId }: { projectId: string | null }) {
+type SettingsSection = 'identity' | 'grants' | 'projects' | 'automation' | 'credential' | 'shared' | 'governance';
+const SETTINGS: { id: SettingsSection; label: string; hint: string }[] = [
+  { id: 'identity', label: '团队身份', hint: '名称、职责与运行配置' },
+  { id: 'grants', label: '本项目授权', hint: '授权与工作目录' },
+  { id: 'projects', label: '关联项目', hint: '可见和可建任务的项目' },
+  { id: 'automation', label: '自动化', hint: '定时、GitHub 与运行记录' },
+  { id: 'credential', label: '管理凭据', hint: '签发与吊销' },
+  { id: 'shared', label: '共享资源', hint: '项目记忆与可用能力' },
+  { id: 'governance', label: '团队治理', hint: '删除团队成员' }
+];
+function BotSettings({ bot, projectId, accountId, groups, onDelete, onDone }: { bot: BotRecordDto; projectId: string; accountId: string; groups: string; onDelete: () => void; onDone: () => void }) {
+  const [section, setSection] = useState<SettingsSection | null>(null);
+  const [visited, setVisited] = useState<SettingsSection[]>([]);
+  const [triggersOpen, setTriggersOpen] = useState(false);
+  const open = (id: SettingsSection) => { setVisited((v) => v.includes(id) ? v : [...v, id]); setSection(id); };
+  return <div className="min-w-0 [&_button]:min-h-[44px] [&_button]:min-w-[44px]" data-testid="bot-settings">
+    {!section ? <nav aria-label="设置小节" className="grid gap-2 sm:grid-cols-2">{SETTINGS.map((item) => <button type="button" key={item.id} data-testid={`bot-settings-${item.id}`} onClick={() => open(item.id)} className="flex min-h-[60px] min-w-0 flex-col items-start rounded-md border border-hair bg-panel p-3 text-left hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"><span className="text-body text-primary">{item.label} <span aria-hidden>→</span></span><span className="break-words text-meta text-tertiary">{item.hint}</span></button>)}</nav> : <div className="mb-3 flex items-center gap-3"><button type="button" data-testid="bot-settings-back" className={`${SMALL} min-h-[44px]`} onClick={() => setSection(null)}>← 返回设置</button><h3 className="text-body text-primary">{SETTINGS.find((item) => item.id === section)?.label}</h3></div>}
+    {visited.includes('identity') ? <div hidden={section !== 'identity'}><p data-testid="bot-groups" className="mb-2 break-words text-meta text-secondary">{groups}</p><BotForm projectId={projectId} bot={bot} onDone={onDone} /></div> : null}
+    {visited.includes('grants') ? <div hidden={section !== 'grants'}><BotGrants bot={bot} projectId={projectId} /></div> : null}
+    {visited.includes('projects') ? <div hidden={section !== 'projects'}><BotConnectors projectId={projectId} name={bot.name} mode="projects" /></div> : null}
+    {visited.includes('automation') ? <div hidden={section !== 'automation'}><BotConnectors projectId={projectId} name={bot.name} mode="triggers" /><details className="mt-3" open={triggersOpen} onToggle={(e) => setTriggersOpen(e.currentTarget.open)}><summary className="min-h-[44px] cursor-pointer py-3 text-sub text-secondary">触发概览（只读）</summary>{triggersOpen ? <BotTriggers bot={bot} projectId={projectId} accountId={accountId} /> : null}</details></div> : null}
+    {visited.includes('credential') ? <div hidden={section !== 'credential'}><BotCredential projectId={projectId} bot={bot} /></div> : null}
+    {visited.includes('shared') ? <div hidden={section !== 'shared'} className="flex flex-col gap-3 rounded-md border border-hair bg-panel p-3 text-sub text-secondary"><p>项目记忆由项目共享，不是成员私有记忆。</p><a className={`${SMALL} inline-flex min-h-[44px] items-center self-start`} href={formatRoute({ page: 'memory', scope: `project:${projectId}` })}>打开项目共享记忆</a><p>能力由工作环境与配置决定，此处不表示已启用。</p><a className={`${SMALL} inline-flex min-h-[44px] items-center self-start`} href={formatRoute({ page: 'assets', tab: 'catalog', reviewId: null })}>查看能力与资产</a></div> : null}
+    {visited.includes('governance') ? <div hidden={section !== 'governance'} className="flex flex-col items-start gap-3"><p className="text-sub text-secondary">删除会移除团队成员；如只需移除本项目访问，请使用本项目授权中的撤销。</p><button type="button" data-testid="bot-delete" className={`${DANGER} min-h-[44px]`} onClick={onDelete}>删除团队成员</button></div> : null}
+  </div>;
+}
+
+export function BotsPage({ projectId, memberId, section }: { projectId: string | null; memberId?: string; section?: 'new' | 'settings' | 'work' }) {
   const account = useAccount();
-  const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects, enabled: !!account });
+  const projects = useQuery({ queryKey: ['projects', account?.id], queryFn: api.projects, enabled: !!account });
   const pid = projectId ?? projects.data?.[0]?.id ?? null;
-  const bots = useQuery({ queryKey: [...BOTS_KEY, pid], queryFn: () => botsApi.list(pid!), enabled: !!pid });
-  // 团队上下文（项目授权、团队 bot 清单都要它）：拿不到就不显示任何授权入口。
-  const team = useQuery({ queryKey: ['team'], queryFn: teamApi.team, enabled: !!account });
-  const teamId = team.data?.id ?? null;
-  // bot 接口不再带 groups：从群列表里按成员推导（与消息页共用一个查询键）。
-  const groups = useQuery({ queryKey: ['groups', 'list', pid], queryFn: () => groupApi.list(pid!), enabled: !!pid });
-  const groupsOf = (name: string): BotGroupRef[] =>
-    (groups.data?.groups ?? []).filter((g) => g.members.includes(name)).map((g) => ({ id: g.id, name: g.name, host: g.hostRole === name }));
-  const groupsText = (name: string) => {
-    const gs = groupsOf(name);
-    return gs.length ? `在 ${gs.map((g) => g.name).join('、')}` : '还没进群';
-  };
-  const [editing, setEditing] = useState<'new' | string | null>(() => (window.location.hash.endsWith('/new') ? 'new' : null));
+  const bots = useQuery({ queryKey: [...BOTS_KEY, pid, account?.id], queryFn: () => botsApi.list(pid!), enabled: !!pid && !!account });
+  const summary = useQuery({ queryKey: ['bot-work-summary', account?.id, pid], queryFn: () => botWorkApi.summary(pid!), enabled: !!pid && !!account, retry: false, refetchInterval: 15_000, gcTime: 0 });
+  const team = useQuery({ queryKey: ['team', account?.id], queryFn: teamApi.team, enabled: !!account });
+  const groups = useQuery({ queryKey: ['groups', 'list', pid, account?.id], queryFn: () => groupApi.list(pid!), enabled: !!pid && !!account && !!memberId && section === 'settings' });
   const [deleting, setDeleting] = useState<BotRecordDto | null>(null);
   const [picking, setPicking] = useState(false);
+  const [search, setSearch] = useState('');
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
   if (!account) return null;
-  const list = bots.data?.bots ?? [];
+  const list = bots.isError ? [] : bots.data?.bots ?? [];
+  const selected = list.find((bot) => bot.id === memberId);
+  const filtered = list.filter((bot) => `${botLabel(bot)} ${bot.name} ${bot.description ?? ''}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+  const groupsOf = (name: string): BotGroupRef[] => (groups.data?.groups ?? []).filter((g) => g.members.includes(name)).map((g) => ({ id: g.id, name: g.name, host: g.hostRole === name }));
+  const href = (id?: string, sub?: 'new' | 'settings' | 'work') => formatRoute({ page: 'bots', projectId: pid, ...(id ? { memberId: id } : {}), ...(sub ? { section: sub } : {}) });
   const runtime = (id: string) => RUNTIMES.find((r) => r.id === id)?.label ?? id;
+  const detail = !!memberId || section === 'new';
   return (
     <AppShell>
-      <PageHeader
-        title="Bot"
-        tabsLabel="消息区"
-        tabs={hubTabs(pid)}
-        activeTab="bots"
-        actions={
-          <select aria-label="项目" data-testid="bots-project" className={PROJECT_SELECT} value={pid ?? ''} onChange={(e) => { window.location.hash = formatRoute({ page: 'bots', projectId: e.target.value }); }}>
-            {(projects.data ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select>
-        }
-      />
-      <PageBody className="flex flex-col gap-3">
-        <div className="flex flex-wrap items-start gap-2">
-          <p data-testid="bots-scope-note" className="min-w-0 text-meta text-tertiary">{BOT_SCOPE_NOTE}</p>
-          <div className="ml-auto flex min-w-0 flex-wrap gap-1.5">
-            {/* 列表非空时也要能「把团队里已有的拿过来」，否则第 N 个 bot 没入口。 */}
-            {pid && teamId && !bots.isLoading ? (
-              <button data-testid="bot-grant-open" className={SMALL} onClick={() => setPicking(true)}>
-                {BOT_GRANT_PICKER_TITLE}
-              </button>
-            ) : null}
-            {pid && editing !== 'new' ? <button data-testid="bot-new" className={SMALL} onClick={() => setEditing('new')}>新建 bot</button> : null}
-          </div>
+      <PageHeader title="Bot" tabsLabel="消息区" tabs={hubTabs(pid)} activeTab="bots" actions={
+        <select aria-label="项目" data-testid="bots-project" className={`${PROJECT_SELECT} [@media(any-pointer:coarse)]:min-h-[44px]`} value={pid ?? ''} onChange={(e) => { window.location.hash = formatRoute({ page: 'bots', projectId: e.target.value }); }}>
+          {(projects.data ?? []).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+        </select>
+      } />
+      <PageBody wide className="flex min-w-0 flex-col gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <p data-testid="bots-scope-note" className="min-w-0 flex-1 text-meta text-tertiary">{BOT_SCOPE_NOTE}</p>
+          {pid && team.data?.id && !bots.isLoading ? <button data-testid="bot-grant-open" className={SMALL} onClick={() => setPicking(true)}>{BOT_GRANT_PICKER_TITLE}</button> : null}
+          {pid && section !== 'new' ? <a data-testid="bot-new" className={`${SMALL} inline-flex items-center`} href={href(undefined, 'new')}>新建 bot</a> : null}
         </div>
-        {editing === 'new' && pid ? (
-          <BotForm projectId={pid} bot={null} onDone={() => {
-            setEditing(null);
-            // 从「新建 bot」链接进来的（#/bots/<项目>/new），关掉表单后去掉 /new，刷新不再弹出
-            if (window.location.hash.endsWith('/new')) window.history.replaceState(null, '', formatRoute({ page: 'bots', projectId: pid }));
-          }} />
-        ) : null}
-        <ul data-testid="bot-list" className="flex flex-col gap-2">
-          {list.map((b) => editing === b.id && pid ? (
-            <li key={b.id}><BotForm projectId={pid} bot={b} onDone={() => setEditing(null)} /></li>
-          ) : (
-            <li key={b.id} data-testid="bot-item" data-name={b.name} className="flex min-w-0 items-start gap-3 rounded-md border border-hair bg-panel p-3">
-              <BotAvatar bot={b} size={36} />
-              <div className="min-w-0 flex-1">
-                <p className="text-body text-primary">{botLabel(b)} <span className="text-meta text-tertiary">@{b.name}</span></p>
-                <p className="text-meta text-secondary">{runtime(b.agentId)} · {b.model || '默认模型'}</p>
-                {b.description ? <p className="mt-1 line-clamp-2 text-meta text-tertiary">{b.description}</p> : null}
-                <p className="mt-1 text-meta text-tertiary" data-testid="bot-groups">{groupsText(b.name)}</p>
-                {pid ? <BotConnectors projectId={pid} name={b.name} /> : null}
-              </div>
-              <div className="flex shrink-0 flex-col gap-1 sm:flex-row">
-                <button className={SMALL} data-testid="bot-edit" onClick={() => setEditing(b.id)}>编辑</button>
-                <button className={DANGER} data-testid="bot-delete" onClick={() => setDeleting(b)}>删除</button>
-              </div>
-            </li>
-          ))}
-        </ul>
-        {!list.length && editing !== 'new' ? (
-          <div data-testid="bots-empty" className="flex flex-col items-center gap-2 py-10 text-center">
-            <Empty text={bots.isLoading ? '加载中…' : pid ? '还没有 Bot。' : '先建一个项目'} />
-          </div>
-        ) : null}
+        <div className="grid min-w-0 gap-4 md:grid-cols-[minmax(220px,300px)_minmax(0,1fr)]">
+          <section aria-label="Bot 成员" className={`min-w-0 ${detail ? 'hidden md:block' : ''}`}>
+            <label className="sr-only" htmlFor="bot-search">搜索成员</label>
+            <input id="bot-search" data-testid="bot-search" className={`${INPUT} mb-2 w-full`} placeholder="搜索成员" value={search} onChange={(e) => setSearch(e.target.value)} />
+            {bots.isLoading || projects.isLoading ? <p className="py-4 text-meta text-tertiary">加载中…</p> : null}
+            {bots.isError || projects.isError ? <p role="alert" className="break-words py-4 text-meta text-rust">加载失败：{errorText(bots.error ?? projects.error)}</p> : null}
+            {!bots.isLoading && !bots.isError && !projects.isLoading && !projects.isError && !list.length ? <div data-testid="bots-empty" className="py-8"><Empty text={pid ? '还没有 Bot。' : '先建一个项目'} /></div> : null}
+            {list.length > 0 && !filtered.length ? <p className="py-4 text-meta text-tertiary">没有匹配的成员</p> : null}
+            <ul data-testid="bot-list" className="flex min-w-0 flex-col gap-1">
+              {filtered.map((b) => { const recent = summary.isError ? undefined : summary.data?.items.find((item) => item.botId === b.id); const hasPending = !!recent?.pending.length; return <li key={b.id} data-testid="bot-item" data-name={b.name} className="min-w-0">
+                <a href={href(b.id, hasPending ? 'work' : undefined)} aria-current={memberId === b.id ? 'page' : undefined} className={`flex min-h-[60px] min-w-0 items-start gap-3 rounded-md border p-3 hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${memberId === b.id ? 'border-strong bg-selected' : 'border-hair bg-panel'}`}>
+                  <BotAvatar bot={b} size={36} /><span className="min-w-0 flex-1"><span className="block break-words text-body text-primary">{botLabel(b)} <span className="text-meta text-tertiary">@{b.name}</span></span><span className="block break-words text-meta text-secondary">{runtime(b.agentId)} · {b.model || '默认模型'}</span>{b.description ? <span className="mt-1 block line-clamp-2 break-words text-meta text-tertiary">{b.description}</span> : null}<span data-testid="bot-summary" className="mt-1 block break-words text-meta text-secondary">{summary.isLoading ? '工作摘要加载中…' : summary.isError ? '工作摘要暂不可用' : recent ? <>{hasPending ? '待处理工作' : '最近工作'} · {sources[recent.sourceKind]}{recent.state ? ` · ${deliveries[recent.state]}` : ''}{recent.outcome ? ` · ${outcomes[recent.outcome]}` : ''}{hasPending ? <span data-testid="bot-summary-pending" className="ml-1 text-rust">待决定 · 前往工作记录</span> : null}</> : '暂无可查看的最近工作'}</span></span>
+                </a>
+              </li>})}
+            </ul>
+          </section>
+          <section className="min-w-0" aria-label="成员工作区">
+            {detail ? <a href={href()} className="mb-3 inline-flex min-h-[44px] items-center text-sub text-secondary hover:text-primary md:hidden">← 返回成员列表</a> : null}
+            {section === 'new' && pid ? <BotForm projectId={pid} bot={null} onDone={() => { window.location.hash = href(); }} /> : null}
+            {memberId && !selected && !bots.isLoading && !bots.isError ? <p role="status" className="break-words text-meta text-secondary">找不到这个成员，或你无权查看。</p> : null}
+            {selected && pid ? <div className="flex min-w-0 flex-col gap-3">
+              <div className="flex min-w-0 items-center gap-3"><BotAvatar bot={selected} size={40} /><div className="min-w-0 flex-1"><h2 className="break-words text-head text-primary">{botLabel(selected)}</h2><p className="break-all text-meta text-tertiary">@{selected.name} · {runtime(selected.agentId)}</p></div></div>
+              <nav aria-label="成员工作区" className="flex flex-wrap gap-x-5 border-b border-hair">{([{ label: '交办', sub: undefined }, { label: '工作记录', sub: 'work' }, { label: '设置', sub: 'settings' }] as const).map(({ label, sub }) => <a key={label} href={href(selected.id, sub)} aria-current={section === sub ? 'page' : undefined} className={`inline-flex min-h-[44px] items-center border-b-2 text-sub hover:text-primary ${section === sub ? 'border-current text-primary' : 'border-transparent text-secondary'}`}>{label}</a>)}</nav>
+              {section === 'settings' ? <BotSettings key={`${account.id}:${pid}:${selected.id}`} bot={selected} projectId={pid} accountId={account.id} groups={groups.isError ? `群列表加载失败：${errorText(groups.error)}` : groups.isLoading ? '群列表加载中…' : groupsOf(selected.name).length ? `本项目群：${groupsOf(selected.name).map((g) => g.name).join('、')}` : '本项目还没进群'} onDelete={() => setDeleting(selected)} onDone={() => { window.location.hash = href(selected.id); }} /> : section === 'work' ? <BotWork key={`${account.id}:${pid}:${selected.id}`} accountId={account.id} projectId={pid} botId={selected.id} /> : <BotDirect key={`${account.id}:${pid}:${selected.id}`} accountId={account.id} projectId={pid} projectName={projects.data?.find((p) => p.id === pid)?.name ?? pid} bot={selected} draft={drafts[JSON.stringify([account.id, pid, selected.id])] ?? ''} setDraft={(value) => setDrafts((old) => ({ ...old, [JSON.stringify([account.id, pid, selected.id])]: value }))} />}
+            </div> : null}
+            {!detail ? <p className="hidden py-12 text-center text-meta text-tertiary md:block">选择一位成员，开始交办。</p> : null}
+          </section>
+        </div>
       </PageBody>
-      {deleting ? <DeleteConfirm bot={deleting} groups={groupsOf(deleting.name)} onDone={() => setDeleting(null)} /> : null}
-      {picking && pid && teamId ? (
-        <GrantPicker teamId={teamId} projectId={pid} grantedIds={list.map((b) => b.id)} onClose={() => setPicking(false)} />
-      ) : null}
+      {deleting ? <DeleteConfirm bot={deleting} groups={groupsOf(deleting.name)} onDone={() => { setDeleting(null); if (!list.some((b) => b.id === deleting.id)) window.location.hash = href(); }} /> : null}
+      {picking && pid && team.data?.id ? <GrantPicker teamId={team.data.id} projectId={pid} grantedIds={list.map((b) => b.id)} onClose={() => setPicking(false)} /> : null}
     </AppShell>
   );
 }

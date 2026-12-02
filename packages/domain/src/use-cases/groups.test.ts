@@ -281,6 +281,12 @@ test('权限：viewer 能看不能建群、不能说话；外人看不到', asyn
   assert.ok(!(await w.chat.post(w.principal('vicky')!, g.value.id, 'hi')).ok);
   const outsider = await w.chat.view(w.principal('mallory')!, g.value.id);
   assert.ok(!outsider.ok && outsider.error.code === 'not_found');
+  const deniedPost = await w.chat.post(w.principal('mallory')!, g.value.id, '@coder 帮我查一下');
+  assert.ok(!deniedPost.ok && deniedPost.error.code === 'not_found');
+  assert.equal((await w.posts(g.value.id)).filter((p) => p.author.kind === 'user').length, 0);
+  assert.deepEqual(await w.groups.sessionsOf(g.value.id), []);
+  assert.deepEqual(w.groups.deliveriesAll(), []);
+  assert.deepEqual(w.delivered, []);
 });
 
 test('@ 成员直接投递、跳过主持人；常驻会话复用；[SILENT] 记下但不贴', async () => {

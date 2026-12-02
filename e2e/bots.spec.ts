@@ -57,10 +57,13 @@ for (const width of [390, 1280]) {
     await shot('03-bots');
 
     // 编辑：@id 不能改
-    await page.locator(`[data-testid="bot-item"][data-name="critic${tag}"]`).getByTestId('bot-edit').click();
+    await page.locator(`[data-testid="bot-item"][data-name="critic${tag}"] a`).click();
+    await page.getByRole('link', { name: '设置', exact: true }).click();
+    await page.getByTestId('bot-settings-identity').click();
     await expect(page.getByTestId('bot-name')).toBeDisabled();
     await page.getByTestId('bot-display-name').fill('挑刺的');
     await page.getByTestId('bot-save').click();
+    if (width === 390) await page.getByRole('link', { name: '← 返回成员列表' }).click();
     await expect(page.locator(`[data-testid="bot-item"][data-name="critic${tag}"]`)).toContainText('挑刺的');
 
     // 建群：只勾成员，高级设置收起
@@ -95,7 +98,10 @@ for (const width of [390, 1280]) {
 
     // 删除 bot：确认框列出所在的群，删完自动出群
     await page.goto(`/#/bots/${w.project}`);
-    await page.locator(`[data-testid="bot-item"][data-name="writer${tag}"]`).getByTestId('bot-delete').click();
+    await page.locator(`[data-testid="bot-item"][data-name="writer${tag}"] a`).click();
+    await page.getByRole('link', { name: '设置', exact: true }).click();
+    await page.getByTestId('bot-settings-governance').click();
+    await page.getByTestId('bot-delete').click();
     await expect(page.getByTestId('bot-delete-groups')).toContainText('写作组');
     await shot('08-bot-delete');
     await page.getByTestId('bot-delete-confirm').click();

@@ -44,7 +44,7 @@ export interface BotReadDeps extends Pick<Deps, 'bots'> {
 
 export interface BotsDeps extends BotReadDeps, Pick<Deps, 'projects' | 'sessions' | 'now' | 'workspaces'> {
   readonly policy?: AccessPolicy;
-  /** 删除 bot 时顺手清掉的连接器 binding；不给 = 只删 bot 行（老调用方行为不变）。 */
+  /** 删除 bot 时顺手清掉的连接器 binding；不给 = 不处理连接器。 */
   readonly connectors?: Pick<ConnectorStore, 'bindingsOf' | 'deleteBinding'>;
   /** 删除 bot / 撤销授权时清掉它的上下文设置；不给 = 保留（老调用方行为不变）。 */
   readonly contextSettings?: Pick<ContextSettingsStore, 'set'>;
@@ -222,7 +222,7 @@ export async function getBotUseCase(deps: BotsDeps, actor: Principal | null, id:
  * bot 的团队级操作：同一个团队才能看 / 改 / 删；团队管理员也可以。
  * 授权到项目另有 `project.share` 检查（见 `grantBotUseCase`）。
  */
-function authorizeBot(actor: Principal | null, bot: PersistentAgent): Result<true, DomainError> {
+export function authorizeBot(actor: Principal | null, bot: PersistentAgent): Result<true, DomainError> {
   if (!actor) return err(forbidden('要以账号身份管理 bot'));
   const teamId = actor.user.teamId ?? '';
   if (teamId !== '' && teamId === bot.teamId) return ok(true);
@@ -272,7 +272,7 @@ export async function removeBotUseCase(
   if (!allowed.ok) return allowed;
   const grants = await deps.bots.grantsOf(current.id);
   const projects = grants.length > 0 ? grants.map((grant) => grant.projectId) : fallbackProjectId ? [fallbackProjectId] : [];
-  // 有会话 / 群引用也不拦：只删 bot 行，引用由上层决定怎么收尾（群聊会调 detachAgent）。
+  // 仓储同时移除团队 Bot 和授权；保留会话历史，群成员等引用另行收尾。
   await deps.bots.remove(current.id);
   // #221 步骤 4：@id 建好不能改，按 (项目, name) 就能找全剩下的名字引用。
   // 被删的 bot 不该继续触发连接器，也不该留上下文设置（重建同名 bot 用的是同一个确定 id，

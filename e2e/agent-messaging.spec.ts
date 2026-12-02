@@ -56,8 +56,16 @@ test('A ask B：B 这一轮结束后回复排回 A；审计按 traceId 串起来
   const asked = await w.send(a, { kind: 'ask', to: `session:${b}`, body: '只回复四个字母：PONG' });
   expect(asked.status(), await asked.text()).toBe(201);
   const { messageId } = (await asked.json()) as { messageId: string };
-  // B 收到的是一轮带 <agent-message> 包装的提问，作者标成 agent 消息
-  await expect.poll(async () => (await (await page.request.get(`/api/sessions/${b}/events`)).text()).includes('<agent-message'), { timeout: 30_000 }).toBe(true);
+  // 工作台日记保留正文；来源用结构化标记，运行时的包装文本不属于日记契约。
+  await expect.poll(async () => {
+    const journal = await (await page.request.get(`/api/sessions/${b}/events`)).json() as {
+      event: { kind: string; text?: string; messageSource?: { kind: string; messageId: string; messageKind: string } };
+    }[];
+    return journal.filter(({ event }) => event.kind === 'prompt' && event.messageSource?.messageId === messageId).map(({ event }) => event);
+  }, { timeout: 30_000 }).toEqual([expect.objectContaining({
+    text: '只回复四个字母：PONG',
+    messageSource: expect.objectContaining({ kind: 'agent_message', messageId, messageKind: 'ask' })
+  })]);
   await expect.poll(async () => (await w.messages(a)).messages.find((m) => m.messageId === messageId)?.status, { timeout: 200_000, intervals: [2000] }).toMatch(/answered|failed/);
   const ask = (await w.messages(a)).messages.find((m) => m.messageId === messageId)!;
   // 回到 A 的一定有一条 reply（成功是回复正文，失败是带 failure 的通知）
@@ -128,6 +136,15 @@ test('没权限 / 找不到 / 派生要人批：拒绝有审计；批准卡片�
   await page.getByRole('menuitem', { name: /^详情/ }).click();
   const card = page.getByRole('complementary', { name: '会话详情' }).getByTestId('spawn-approval');
   await expect(card).toContainText('role:reviewer');
+  await expect(card).toContainText('请求目标：role:reviewer');
+  await expect(card).toContainText('提问');
+  await expect(card).toContainText('帮我审一下这个改动');
+  for (const button of ['spawn-approve', 'spawn-reject']) {
+    const box = (await card.getByTestId(button).boundingBox())!;
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect(box.width).toBeGreaterThanOrEqual(44);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   await card.scrollIntoViewIfNeeded();
   await page.screenshot({ path: `${SHOTS}/approval-390.png` });
   await card.getByTestId('spawn-reject').click();
@@ -135,4 +152,65 @@ test('没权限 / 找不到 / 派生要人批：拒绝有审计；批准卡片�
   await expect.poll(async () => (await w.messages(a)).messages.find((m) => m.messageId === pending.messageId)?.status).toBe('denied');
   const trace = (await (await page.request.get(`/api/messages/${pending.messageId}/trace`)).json()) as { audit: { action: string }[] };
   expect(trace.audit.map((e) => e.action)).toEqual(expect.arrayContaining(['accepted', 'spawn_requested', 'spawn_rejected']));
+});
+
+test('桌面派生请求区分目标，批准正确请求；空目标不猜测', async ({ page, baseURL }) => {
+  const w = await world(page, baseURL!);
+  const a = await w.session();
+  const longRole = 'reviewer' + 'x'.repeat(32);
+  const saved = await page.request.put(`/api/projects/${w.project}/messaging`, {
+    headers: w.headers,
+    data: { roles: [{ name: 'reviewer', agentId: w.agentId, model: '', reuse: 'sticky' }, { name: longRole, agentId: w.agentId, model: '', reuse: 'sticky' }], limits: {} }
+  });
+  expect(saved.status(), await saved.text()).toBe(200);
+  const first = await w.send(a, { kind: 'ask', to: 'role:reviewer', body: '第一个请求' });
+  expect(first.status(), await first.text()).toBe(201);
+  const firstPending = (await first.json()) as { messageId: string; status: string };
+  expect(firstPending.status).toBe('awaiting_approval');
+  const second = await w.send(a, { kind: 'send', to: `role:${longRole}`, body: '第二个请求' });
+  expect(second.status(), await second.text()).toBe(201);
+  const secondPending = (await second.json()) as { messageId: string; status: string };
+  expect(secondPending.status).toBe('awaiting_approval');
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`/#/p/${w.project}/focus/${a}`);
+  await page.getByRole('toolbar', { name: '会话工具' }).getByRole('button', { name: '详情' }).click();
+  const panel = page.getByRole('complementary', { name: '会话详情' });
+  const firstCard = panel.getByTestId('spawn-approval').filter({ hasText: '第一个请求' });
+  const secondCard = panel.getByTestId('spawn-approval').filter({ hasText: '第二个请求' });
+  await expect(firstCard).toContainText('请求目标：role:reviewer');
+  await expect(secondCard).toContainText(`请求目标：role:${longRole}`);
+  await expect(secondCard).toContainText('通知');
+  expect(await secondCard.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  await secondCard.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: `${SHOTS}/approval-1280.png` });
+  let rejectedDecisions = 0;
+  await page.route(`**/api/messages/${firstPending.messageId}/decision`, async (route) => {
+    rejectedDecisions++;
+    await route.fulfill({ status: 403, json: { error: { code: 'forbidden', message: '你没有 agent.spawn 权限，不能批准派生新会话' } } });
+  });
+  await firstCard.getByTestId('spawn-approve').click();
+  await expect(panel).toContainText('你没有 agent.spawn 权限，不能批准派生新会话');
+  expect(rejectedDecisions).toBe(1);
+  expect((await w.messages(a)).awaitingApproval.some((m) => m.messageId === firstPending.messageId)).toBe(true);
+  await page.unroute(`**/api/messages/${firstPending.messageId}/decision`);
+  await firstCard.getByTestId('spawn-approve').click();
+  await expect(firstCard).toHaveCount(0);
+  await expect(secondCard).toBeVisible();
+  await expect.poll(async () => (await w.messages(a)).awaitingApproval.some((m) => m.messageId === secondPending.messageId)).toBe(true);
+  await expect.poll(async () => {
+    const trace = (await (await page.request.get(`/api/messages/${firstPending.messageId}/trace`)).json()) as { audit: { action: string }[] };
+    return trace.audit.map((entry) => entry.action);
+  }).toContain('spawn_approved');
+
+  // 模拟服务端脱敏后的空目标，只改变响应展示；不能从正文或消息 ID 猜目标。
+  await page.route(`**/api/sessions/${a}/messages`, async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.awaitingApproval = json.awaitingApproval.map((message: Msg) => ({ ...message, to: '' }));
+    await route.fulfill({ response, json });
+  });
+  const redacted = page.getByRole('complementary', { name: '会话详情' }).getByTestId('spawn-approval').filter({ hasText: '第二个请求' });
+  await expect(redacted).toContainText('请求目标：无法确认');
+  await expect(redacted).not.toContainText(`role:${longRole}`);
 });

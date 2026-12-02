@@ -1,4 +1,5 @@
 import { randomUUID, createHash } from 'node:crypto';
+import { admittedPrompt } from './admitted-prompt.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { applyEvent, type DiffReviewBatch, type DiffReviewNote, type DiffReviewScope, type DiffReviewStore } from '@agent-hub/domain';
 import { toSession } from './mappers.ts';
@@ -106,16 +107,7 @@ export function createSqliteDiffReview(db: DatabaseSync): DiffReviewStore {
         }
         // The new review is queued behind this exact in-flight prompt; its
         // admission does not prove the interrupted execution is alive.
-        const sending = target.status === 'interrupted' && db.prepare(`SELECT d.id FROM message_delivery d
-          WHERE d.session_id=? AND d.kind='prompt' AND d.state='sending' AND NOT EXISTS (
-            SELECT 1 FROM journal j WHERE j.session_id=d.session_id AND j.seq>d.seq AND j.type='ended'
-              AND CASE WHEN json_valid(j.payload) THEN
-                json_extract(j.payload,'$.kind')='ended' AND json_extract(j.payload,'$.deliveryId')=d.id
-                AND json_type(j.payload,'$.outcomeUnknown') IS NULL
-                AND NOT (json_extract(j.payload,'$.outcome')='interrupted' AND COALESCE(instr(json_extract(j.payload,'$.reason'),'outcome_unknown'),0)>0)
-              ELSE 0 END
-          ) LIMIT 1`).get(target.id);
-        const event = sending ? { ...input.event, queuedBehindInterrupted: true as const } : input.event;
+        const event = admittedPrompt(db, target, input.event);
         eventJson = JSON.stringify(event);
         if (Buffer.byteLength(eventJson) > 2 * 1024 * 1024) return conflict;
         const next = applyEvent(target, event, input.now);

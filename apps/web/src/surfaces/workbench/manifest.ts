@@ -19,14 +19,15 @@ export function parseWorkbenchRoute(parts: readonly string[]): Route | null {
   const view = VIEWS.find((candidate) => candidate === parts[2]) ?? 'list';
   const sessionId = parts[3] ?? null;
   // 专注对话一定要知道是谁；没有会话 id 的 focus 退回列表。
-  return { page: 'project', projectId: parts[1], view: (view === 'focus' || view === 'workdir') && !sessionId ? 'list' : view, sessionId };
+  const target = view === 'focus' && sessionId && (parts[4] === 'messages' || parts[4] === 'timeline') ? parts[4] : undefined;
+  return { page: 'project', projectId: parts[1], view: (view === 'focus' || view === 'workdir') && !sessionId ? 'list' : view, sessionId, ...(target ? { target } : {}) };
 }
 
 export function formatWorkbenchRoute(route: Route): string | null {
   if (route.page === 'home') return '#/home';
   if (route.page !== 'project') return null;
   const tail = route.sessionId ? `/${encodeURIComponent(route.sessionId)}` : '';
-  return `#/p/${encodeURIComponent(route.projectId)}/${route.view}${tail}`;
+  return `#/p/${encodeURIComponent(route.projectId)}/${route.view}${tail}${route.view === 'focus' && route.sessionId && route.target ? `/${route.target}` : ''}`;
 }
 
 export const workbenchSurface: Surface = {

@@ -193,6 +193,10 @@ import { installTeam } from './team.ts';
 import { installAccessRoutes } from './access-routes.ts';
 import { installMessagingRoutes, type MessagingRouteDeps } from './messaging-routes.ts';
 import { installBotRoutes, type BotsApi } from './bot-routes.ts';
+import { installBotConversationRoutes } from './bot-conversation-routes.ts';
+import type { BotConversationService } from './bot-conversation.ts';
+import { installBotWorkRoutes } from './bot-work-routes.ts';
+import type { BotWorkService } from './bot-work.ts';
 import { agentProfileDto } from './agent-ref-dto.ts';
 import { installMemoryRoutes, type MemoryRouteDeps } from './memory-routes.ts';
 import { installAssetRoutes, type AssetRouteOptions } from './assets.ts';
@@ -289,6 +293,8 @@ export interface AppOptions {
   readonly groups?: GroupRouteDeps;
   /** 一等 bot（C3a）：/api/bots。 */
   readonly bots?: BotsApi;
+  readonly botConversations?: BotConversationService;
+  readonly botWork?: BotWorkService;
   /** 上下文策略（ADR 0020）。 */
   readonly context?: ContextService;
   /** 工作空间文件浏览（ADR 0025）。 */
@@ -469,7 +475,9 @@ export function createApp(options: AppOptions): Hono {
         return fail(c, unavailable('交接记录暂时不可用，请稍后重试'));
       }
     });
-    if (options.bots) installBotRoutes(app, options.bots, subjectOf, options.groups?.agentTokens, options.connectors?.hub);
+    if (options.bots) installBotRoutes(app, options.bots, subjectOf, { deps, groups: options.groups?.groups }, options.groups?.agentTokens, options.connectors?.hub);
+    if (options.botConversations) installBotConversationRoutes(app, options.botConversations, principalOf);
+    if (options.botWork) installBotWorkRoutes(app, options.botWork, principalOf);
     if (options.context) installContextRoutes(app, options.context, subjectOf);
     if (options.files) installFilesRoutes(app, options.files, subjectOf);
     if (options.files && options.diffReview) installReviewRoutes(app, deps, options.files, options.diffReview, principalOf);
@@ -1235,6 +1243,12 @@ export function createApp(options: AppOptions): Hono {
     if (!deliveries) return fail(c, notFound('没有送达队列'));
     const found = await deliveries.byId(c.req.param('deliveryId') ?? '');
     if (!found || found.sessionId !== c.req.param('sessionId')) return fail(c, notFound('没有这条待送达的消息'));
+    if (deps.botDirect?.isBound(found.sessionId)) {
+      const actor = principalOf(c);
+      const session = await deps.sessions.byId(asSessionId(found.sessionId));
+      if (!actor || actor.via || actor.user.id !== session?.createdBy)
+        return fail(c, forbidden('不能代其他人操作 Bot 项目会话的消息'));
+    }
     const result = await run({ ...deps, deliveries }, found.id);
     return result.ok ? c.json({ ok: true }) : fail(c, result.error);
   };
@@ -1441,12 +1455,18 @@ export function createApp(options: AppOptions): Hono {
   });
 
   /** 会话改名。守门中间件按 session.prompt 判权限（能在这条会话里说话的人才能改名）。 */
-  /** 单条会话（侧聊这种不进画布的会话要靠它取）。 */
+  /** 侧聊和 Bot 容器不进画布；深链仍须以持久化归属核对当前项目。 */
   app.get('/api/sessions/:sessionId', async (c) => {
     const sessionId = c.req.param('sessionId');
     const session = await deps.sessions.byId(asSessionId(sessionId));
     // 权限由守门中间件按 session.read 判过了（apps/server/src/access.ts 的 ROUTE 匹配）。
-    return session === null ? fail(c, notFound('会话不存在')) : c.json(sessionSchema.parse(session));
+    c.header('Cache-Control', 'no-store');
+    if (session === null) return fail(c, notFound('会话不存在'));
+    const detail = sessionSchema.parse(session);
+    if (session.taskId !== null || !session.botId || !session.originProjectId || !deps.botDirect) return c.json(detail);
+    return c.json({ ...detail, botContainer: {
+      projectId: session.originProjectId, botId: session.botId, direct: deps.botDirect.isBound(session.id)
+    } });
   });
 
   app.put('/api/sessions/:sessionId/title', async (c) => {

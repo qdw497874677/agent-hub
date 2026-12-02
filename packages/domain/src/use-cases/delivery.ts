@@ -19,7 +19,7 @@ import { handoffFirstEnded, handoffRecord } from './handoff-admission.ts';
  * 送达（ADR 0031 D2）。只有「依赖不在线」（unavailable）才重试：
  * 别的错误（权限、参数）重试也没用，照旧当场收尾。
  */
-export type DeliveryDeps = Pick<
+export type DeliveryDeps = Pick<Deps,'botDirect'> & Pick<
   Deps,
   'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workspaceGroups' | 'bots'
 > & Pick<Deps, 'branchAttempts' | 'agentHandoffs' | 'modelResumes'> & { readonly deliveries: DeliveryQueue; readonly random?: () => number };
@@ -138,6 +138,19 @@ export async function attemptDelivery(deps: DeliveryDeps, delivery: Delivery): P
 /** `attemptDelivery` 的队列内部分；调用方必须已经持有该会话的队列。 */
 async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<Result<void, DomainError>> {
   const sessionId = delivery.sessionId as SessionId;
+  if (deps.botDirect?.isBound(sessionId)) {
+    const head = (await deps.deliveries.pendingFor(sessionId))[0];
+    if (head?.id !== delivery.id || (head.state !== 'queued' && head.state !== 'undelivered')) return ok(undefined);
+    const allowed = await deps.botDirect.allowDelivery(sessionId, delivery.id);
+    if (!allowed.ok) {
+      // Never mark an in-flight turn as unsent. This is an unclaimed FIFO head
+      // under the session lock. Keep its journal; no automatic permission retry.
+      if (head.state === 'queued' && allowed.error.code !== 'unavailable') {
+        await deps.deliveries.save({...head,state:'undelivered',nextAt:null,lastError:allowed.error.message,updatedAt:deps.now()});
+      }
+      return allowed;
+    }
+  }
   // Do not claim, fail, reschedule, or dispatch while branch evidence is unresolved.
   const admitted = await admitBranchSession(deps, sessionId);
   if (!admitted.ok) return admitted;
@@ -335,17 +348,24 @@ export async function pumpDeliveries(deps: DeliveryDeps): Promise<number> {
  * 崩溃 / 升级前的遗留 `sending` 由启动时的 `reconcileSendingDeliveries` 显式对账。
  */
 export async function releaseAfterTurn(deps: DeliveryDeps, sessionId: string, expectedDeliveryId?: string): Promise<boolean> {
+  return (await releaseAfterTurnResult(deps, sessionId, expectedDeliveryId)).attempted;
+}
+
+/** Distinguish an exact CAS release from the legacy return value (head attempted). */
+export async function releaseAfterTurnResult(deps: DeliveryDeps, sessionId: string, expectedDeliveryId?: string): Promise<{ released: boolean; attempted: boolean }> {
+  let released = false;
   if (expectedDeliveryId !== undefined) {
     const inFlight = await deps.deliveries.inFlight(sessionId as SessionId);
-    if (!inFlight || inFlight.id !== expectedDeliveryId) return false;
-    if (!(await findDeliveryEnded(deps, inFlight))) return false;
+    if (!inFlight || inFlight.id !== expectedDeliveryId) return { released: false, attempted: false };
+    if (!(await findDeliveryEnded(deps, inFlight))) return { released: false, attempted: false };
     // 精确对账后仍由 finishSending 的 state='sending' CAS 兜底；收不掉就不放行下一句。
-    if (!(await deps.deliveries.finishSending(sessionId as SessionId, inFlight.id, deps.now()))) return false;
+    if (!(await deps.deliveries.finishSending(sessionId as SessionId, inFlight.id, deps.now()))) return { released: false, attempted: false };
+    released = true;
   }
   const head = (await deps.deliveries.pendingFor(sessionId))[0];
-  if (!head || head.state !== 'queued') return false;
+  if (!head || head.state !== 'queued') return { released, attempted: false };
   await attemptDelivery(deps, head);
-  return true;
+  return { released, attempted: true };
 }
 
 /** 送出去多久还没进展，就认为这一轮可疑。独立于卡顿巡检，可用 `HUB_ORPHAN_TURN_MS` 覆盖。 */

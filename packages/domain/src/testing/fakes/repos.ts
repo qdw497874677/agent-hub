@@ -531,6 +531,9 @@ export function fakeWorkspaceGroups(): WorkspaceGroupRepository & { rows: Map<Wo
   const grants = new Map<string, PersistentAgentGrant>();
   const key = (botId: string, projectId: string) => `${botId}\u0000${projectId}`;
   const granted = (botId: string) => [...grants.values()].filter((grant) => grant.botId === botId);
+  const clearGrants = (botId: string) => {
+    for (const [k, grant] of grants) if (grant.botId === botId) grants.delete(k);
+  };
   return {
     rows,
     grants,
@@ -552,11 +555,12 @@ export function fakeWorkspaceGroups(): WorkspaceGroupRepository & { rows: Map<Wo
         .sort((a, b) => a.createdAt - b.createdAt || a.name.localeCompare(b.name));
     },
     async save(bot) {
+      if (!rows.has(bot.id)) clearGrants(bot.id);
       rows.set(bot.id, bot);
     },
     async remove(id) {
       rows.delete(id);
-      for (const [k, grant] of grants) if (grant.botId === id) grants.delete(k);
+      clearGrants(id);
     },
     async grantsOf(botId) {
       return granted(botId).sort((a, b) => a.createdAt - b.createdAt);
@@ -565,7 +569,9 @@ export function fakeWorkspaceGroups(): WorkspaceGroupRepository & { rows: Map<Wo
       return [...grants.values()].filter((grant) => grant.projectId === projectId).sort((a, b) => a.createdAt - b.createdAt);
     },
     async grant(grant) {
-      grants.set(key(grant.botId, grant.projectId), grant);
+      const k = key(grant.botId, grant.projectId);
+      const old = grants.get(k);
+      grants.set(k, old ? { ...old, workspaceId: grant.workspaceId } : grant);
     },
     async revoke(botId, projectId) {
       grants.delete(key(botId, projectId));

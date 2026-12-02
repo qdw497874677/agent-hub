@@ -5,6 +5,7 @@ import {
   createProject,
   createTask,
   deriveSession,
+  newWorkspace,
   type Bot,
   type Session
 } from '@agent-hub/domain';
@@ -149,4 +150,29 @@ test('会话不存在 / 任务不存在：返回 null', async () => {
     memberOfSession: async () => null
   });
   assert.equal(await resolve('ses_missing' as never), null);
+});
+
+test('#293 群会话按来源项目认 bot，不从同台机器的同名角色或共用目录借身份', async () => {
+  const { w: { deps }, project, bot } = await world();
+  const other = createProject({ name: 'other', teamId: 'other-team', now });
+  assert.ok(other.ok);
+  await deps.projects.save(other.value);
+  const namesake = { ...bot, id: 'bot_other', teamId: 'other-team' };
+  await deps.bots.save(namesake);
+  const shared = newWorkspace({ projectId: other.value.id, workerId: 'w1', path: '/shared', kind: 'long_lived', source: 'linked', now });
+  assert.ok(shared.ok);
+  await deps.workspaces.save(shared.value);
+  const resolve = createBotOfSession({ ...deps, spawnOf: async () => null, memberOfSession: async () => ({ role: bot.name }) });
+  const identity = async (originProjectId: Session['originProjectId'], botId: string | null) => {
+    const made = deriveSession({ task: null, agentId: asAgentId('pi'), model: 'm', now, workerId: 'w1', workspaceId: shared.value.id, originProjectId, botId });
+    assert.ok(made.ok);
+    await deps.sessions.save(made.value);
+    return resolve(made.value.id);
+  };
+  for (const id of [null, bot.id]) {
+    assert.deepEqual(await identity(project.id, id), { projectId: project.id, name: bot.name, botId: bot.id });
+    assert.equal(await identity(null, id), null);
+  }
+  assert.equal(await identity(project.id, namesake.id), null);
+  assert.deepEqual(await identity(other.value.id, null), { projectId: other.value.id, name: bot.name, botId: namesake.id });
 });

@@ -24,7 +24,9 @@ for (const width of [390, 1280]) {
     const botName = `router${tag}${width}`;
     const project = await mk(`e2e conn ${tag}`);
     await mk(`e2e conn other ${tag}`);
-    expect((await page.request.post(`/api/projects/${project}/agents`, { headers, data: { name: botName, displayName: '总管', agentId: 'pi', description: '拆任务' } })).ok()).toBe(true);
+    const created = await page.request.post(`/api/projects/${project}/agents`, { headers, data: { name: botName, displayName: '总管', agentId: 'pi', description: '拆任务' } });
+    expect(created.status(), await created.text()).toBe(201);
+    const botId = ((await created.json()) as { id: string }).id;
 
     // 太短的间隔接口直接拒
     const bad = await page.request.post(`/api/projects/${project}/agents/${botName}/bindings`, { headers, data: { connector: 'timer', kind: 'tick', name: 'x', params: { everyMin: 1, prompt: 'hi' } } });
@@ -32,13 +34,18 @@ for (const width of [390, 1280]) {
 
     await page.goto(`/#/bots/${project}`);
     const bot = page.locator(`[data-testid="bot-item"][data-name="${botName}"]`);
-    const conn = bot.getByTestId('bot-connectors');
+    await bot.locator('a').click();
+    await page.getByRole('link', { name: '设置', exact: true }).click();
+    await page.getByTestId('bot-settings-projects').click();
+    const conn = page.getByTestId('bot-connectors').filter({ visible: true });
     await expect(conn).toBeVisible();
     // 默认项目锁定；关联另一个
     await expect(conn.locator('[data-testid="agent-project"][data-on="1"]')).toHaveCount(1);
     await conn.locator('[data-testid="agent-project"][data-on="0"]', { hasText: `other ${tag}` }).click();
     await expect(conn.locator('[data-testid="agent-project"][data-on="1"]')).toHaveCount(2);
 
+    await page.getByTestId('bot-settings-back').click();
+    await page.getByTestId('bot-settings-automation').click();
     await conn.getByTestId('trigger-new').click();
     await conn.getByTestId('timer-name').fill('巡检');
     await conn.getByTestId('timer-every').fill('3');
@@ -56,10 +63,26 @@ for (const width of [390, 1280]) {
     await expect(item.getByTestId('trigger-toggle')).toHaveText('暂停');
     await item.getByTestId('trigger-runs').click();
     await expect(item.getByTestId('trigger-run-list')).toBeVisible();
+    // The read-only overview must verify this same project binding rather than
+    // silently presenting a failed request as an empty activity history.
+    const overview = page.waitForResponse(r => {
+      const url = new URL(r.url());
+      return r.request().method() === 'GET' && url.pathname === `/api/bots/${botId}/triggers` && url.searchParams.get('projectId') === project;
+    });
+    await page.getByText('触发概览（只读）', { exact: true }).click();
+    const read = await overview;
+    expect(read.status(), await read.text()).toBe(200);
+    const result = await read.json() as { bindings: { id: string; name: string; runs: unknown[] }[] };
+    expect(result.bindings).toEqual([expect.objectContaining({ id: expect.any(String), name: '巡检', runs: [] })]);
+    const overviewRow = page.getByTestId('bot-trigger');
+    await expect(overviewRow).toHaveAttribute('data-id', result.bindings[0]!.id);
+    await expect(overviewRow.getByTestId('bot-trigger-run')).toContainText('还没跑过');
+    await page.getByText('触发概览（只读）', { exact: true }).click();
     const box = await conn.boundingBox();
     expect(box!.x + box!.width).toBeLessThanOrEqual(width + 1);
     await page.screenshot({ path: `${SHOTS}/${width}-list.png`, fullPage: true });
     await item.getByTestId('trigger-delete').click();
+    await page.getByTestId('trigger-delete-confirm').click();
     await expect(conn.getByTestId('trigger-item')).toHaveCount(0);
 
     // GitHub 绑定（R4）：仓库格式不对不能存；存好显示 仓库 · 标签 · 间隔；接口拒绝 5 分钟以下
@@ -77,6 +100,7 @@ for (const width of [390, 1280]) {
     await expect(gh).toContainText('acme/app · 标签 agent · 每 20 分钟');
     await page.screenshot({ path: `${SHOTS}/${width}-github-list.png`, fullPage: true });
     await gh.getByTestId('trigger-delete').click();
+    await page.getByTestId('trigger-delete-confirm').click();
     await expect(conn.getByTestId('trigger-item')).toHaveCount(0);
   });
 }
