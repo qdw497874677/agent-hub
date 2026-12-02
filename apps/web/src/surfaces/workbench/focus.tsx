@@ -228,6 +228,8 @@ export function FocusView({
   }, []);
   const splitAvailable = viewWidth >= 900;
   const veryNarrow = viewWidth > 0 && viewWidth < 420;
+  // #289：<360px 时标签入口和 ＋ 都在第一层，状态胶囊只留点，避免把会话标题挤成一个字。
+  const tightHeader = viewWidth > 0 && viewWidth < 360;
   const splitChanges = splitAvailable && tab === 'changes' && !expandedChanges;
   // 访问过的页签保持挂载；单独记住并排偏好，窄屏暂时无法并排时也不清除它。
   const [visited, setVisited] = useState<ReadonlySet<SessionTab>>(() => new Set(['chat', tab]));
@@ -907,6 +909,7 @@ export function FocusView({
           reason={reason}
           lastSeq={live?.lastSeq ?? session.lastSeq}
           attention={status === 'done' && answerItem ? { possible: answerItem.possible } : null}
+          compact={tightHeader}
         />
         {streamState === 'reconnecting' ? <span role="status" className="shrink-0 text-meta text-tertiary">重新连接中…</span> : null}
         {documentTabs ?? (narrow && !independentWorkdir ? <SessionSwitcher canvas={canvas} session={session} compact status={status} lastSeq={live?.lastSeq ?? session.lastSeq} onOpen={onOpenSession} /> : null)}
