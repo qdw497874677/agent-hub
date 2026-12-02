@@ -67,8 +67,8 @@ export class PiSession implements RuntimeSession {
   private spawnError: NodeJS.ErrnoException | null = null;
   private readonly workspaceRoot: string | null;
   /**
-   * 事件按顺序推，但一轮结束（agent_settled）时要先问 Pi 这一轮的 entryId 再推 ended（ADR 0028：标识要先于 ended 到 hub）。
-   * pump 里不能 await 响应（响应也是 pump 读的），所以推送串成一条链。
+   * 事件按到达顺序推，串成一条链。一轮结束（agent_settled）时的 ended 立即推出；
+   * 这一轮的 entryId（get_fork_messages）在 ended 之后旁路查询，查询丢了 / 迟到都不能挡住终态（#288）。
    */
   private tail: Promise<void> = Promise.resolve();
   private readonly onTurnRef: ((turnRef: string, deliveryId?: string) => void) | undefined;
@@ -173,10 +173,6 @@ export class PiSession implements RuntimeSession {
         // settled 是 armed 那一轮（disposition=started）的确切终态：先把这一轮认下来（到点即清），
         // 之后再推的 ended 才带 deliveryId；空闲 / 归属不明的 settled 拿到 null，不编造归属。
         const settled = head['type'] === 'agent_settled' ? this.consumeTurn() : null;
-        if (head['type'] === 'agent_settled' && this.onTurnRef) {
-          const generation = this.promptGeneration;
-          this.tail = this.tail.then(() => this.reportTurnRef(generation));
-        }
         this.tail = this.tail.then(() => {
           for (const event of mapped) {
             this.queue.push(
@@ -184,6 +180,13 @@ export class PiSession implements RuntimeSession {
             );
           }
         });
+        // #288：分叉标识只是可选的附加信息（hub 不收无 deliveryId 的 Pi 标识），绝不能挡住真实终态。
+        // 以前 ended 串在 get_fork_messages 应答之后：这一次查询丢了 / 迟到，投递就永远停在 sending。
+        // 现在终态先推，查询在旁路跑；generation 守住迟到结果，不会把后一轮的历史算到这一轮。
+        if (head['type'] === 'agent_settled' && this.onTurnRef) {
+          const generation = this.promptGeneration;
+          this.tail = this.tail.then(() => { void this.reportTurnRef(generation); });
+        }
         // 一轮结束 / 压缩结束后问一次真实用量（ADR 0020 L1）。不能在 pump 里 await：响应也是 pump 读的。
         if (head['type'] === 'agent_settled' || head['type'] === 'compaction_end') {
           if (head['type'] === 'compaction_end') this.compactionsSeen += 1;
@@ -247,6 +250,26 @@ export class PiSession implements RuntimeSession {
     this.prompting = false;
     this.turnDeliveryId = null;
     return turn;
+  }
+
+  /** 分叉标识查询的等待上限：超时只放弃这一次可选查询，不影响任何终态。 */
+  static FORK_LOOKUP_TIMEOUT_MS = 10_000;
+
+  /** 带上限的 RPC：超时返回 null 并撤掉挂起项，迟到的应答会被 pump 当成无主响应丢弃。 */
+  private sendWithin(command: Record<string, unknown>, ms: number): Promise<Record<string, unknown> | null> {
+    const id = `c${this.counter + 1}`;
+    return new Promise<Record<string, unknown> | null>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        resolve(null);
+      }, ms);
+      timer.unref?.();
+      this.send(command).then(
+        (value) => { clearTimeout(timer); resolve(value); },
+        (error: unknown) => { clearTimeout(timer); reject(error as Error); }
+      );
+    });
   }
 
   private send(command: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -326,7 +349,12 @@ export class PiSession implements RuntimeSession {
   private async reportTurnRef(generation: number): Promise<void> {
     if (this.disposed || generation !== this.promptGeneration) return;
     try {
-      const response = await this.send({ type: 'get_fork_messages' });
+      const response = await this.sendWithin({ type: 'get_fork_messages' }, PiSession.FORK_LOOKUP_TIMEOUT_MS);
+      if (response === null) {
+        // 只记协议类型和结果，不带任何会话内容。
+        if (!this.disposed) this.queue.push({ kind: 'diagnostic', level: 'info', text: 'Pi get_fork_messages 未按时应答：本轮不记录原生分叉标识' });
+        return;
+      }
       const messages = (response['data'] as { messages?: unknown } | undefined)?.messages;
       const last = Array.isArray(messages) ? (messages.at(-1) as { entryId?: unknown } | undefined) : undefined;
       // RPC returns the current history, not an entry tied to settled. Even without a
