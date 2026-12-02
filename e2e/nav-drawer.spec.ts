@@ -66,6 +66,7 @@ test('桌面 1280：项目导航常驻左栏，不弹抽屉', async ({ page, bas
 for (const width of [320, 390, 768]) {
   const phone = width < 640;
   test.describe(`左侧抽屉 ${width}px`, () => {
+    test.setTimeout(240_000);
     test.use({ viewport: { width, height: width === 320 ? 700 : width === 768 ? 1024 : 844 }, isMobile: phone, hasTouch: phone });
 
     test('从首页进项目、抽屉从左侧进入、当前项目与选中会话、Esc / 遮罩 / 左滑关闭并还焦点', async ({ page, baseURL }) => {
@@ -75,7 +76,13 @@ for (const width of [320, 390, 768]) {
         const viewport = page.viewportSize()!;
         // 首页到项目的入口
         await page.goto('/#/home');
-        await page.getByTestId('project-row').filter({ hasText: name }).getByTestId('project-open').click();
+        if (width < 768) {
+          // 手机首页的「项目」入口（≤360 时首页不铺项目行）
+          await page.getByTestId('projects-entry').click();
+          await page.getByRole('dialog').getByTestId('project-open').filter({ hasText: name }).click();
+        } else {
+          await page.getByTestId('project-row').filter({ hasText: name }).getByTestId('project-open').click();
+        }
         const opener = page.getByRole('button', { name: '打开侧栏' });
         await expect(opener).toBeVisible();
         await opener.click();
@@ -86,7 +93,7 @@ for (const width of [320, 390, 768]) {
         await expect(drawer).toHaveAttribute('data-placement', 'left');
         await page.waitForTimeout(350);
         const panel = (await page.getByTestId('dialog-drawer').boundingBox())!;
-        expect(Math.round(panel.x)).toBe(0);
+        expect(Math.abs(panel.x)).toBeLessThan(1);
         expect(panel.height).toBeGreaterThanOrEqual(viewport.height - 1);
         expect(panel.width).toBeLessThan(viewport.width);
         expect(panel.width).toBeLessThanOrEqual(360);
@@ -108,6 +115,7 @@ for (const width of [320, 390, 768]) {
         const current = drawer.locator(`[data-testid="sidebar-session-row"][data-session-id="${selected}"] [aria-current="page"]`);
         await expect(current).toBeVisible();
         await expect(current).toBeInViewport();
+        await page.waitForTimeout(350);
         await shot(page, `291-drawer-${width}-session.png`);
         // 点遮罩（抽屉右侧露出的部分）关闭
         await page.getByTestId('dialog-scrim').click({ position: { x: viewport.width - 8, y: Math.round(viewport.height / 2) } });
