@@ -668,7 +668,7 @@ function FileView({ sessionId, member, keys, opened, wide, root, onBack, onCrumb
     if (text === null || !lang || text.length > 300_000) return;
     let live = true;
     // Shiki 按需加载语言 / 主题：首次打开某种语言才下载它的语法
-    void import('shiki').then(({ codeToHtml }) => codeToHtml(text, { lang, theme: currentTheme() === 'light' ? 'github-light' : 'github-dark-dimmed' })).then((h) => live && setHtml(h), () => undefined);
+    void import('shiki').then(({ codeToHtml }) => codeToHtml(text, { lang, theme: currentTheme() === 'light' ? 'github-light' : 'github-dark-default' })).then((h) => live && setHtml(h), () => undefined);
     return () => { live = false; };
   }, [text, opened.path]);
   const content = useRef<HTMLDivElement>(null);

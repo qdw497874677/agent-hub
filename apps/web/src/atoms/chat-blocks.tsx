@@ -322,7 +322,7 @@ function useDiffTokens(lines: readonly DiffLine[], path: string | null): (readon
     const lang = path ? languageOf(path) : null;
     if (!lang || code.length > 40_000) return;
     let live = true;
-    const theme = currentTheme() === 'light' ? 'github-light' : 'github-dark-dimmed';
+    const theme = currentTheme() === 'light' ? 'github-light' : 'github-dark-default';
     void import('shiki')
       .then(({ codeToTokens }) => codeToTokens(code, { lang: lang as never, theme }))
       .then((result) => live && setTokens(result.tokens.map((row) => row.map((t) => ({ content: t.content, color: t.color })))), () => undefined);
