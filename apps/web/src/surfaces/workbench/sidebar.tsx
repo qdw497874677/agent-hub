@@ -435,7 +435,7 @@ export function ProjectSidebar({
                 <span className="min-w-0 flex-1">
                   <span className="block text-sub font-medium text-fg [overflow-wrap:anywhere]">{workspace.title}</span>
                   <span className="flex min-w-0 gap-1 text-meta text-tertiary" title={[workspaceWorkerLabel(workspace.workerId, worker?.label), workspace.detail].filter(Boolean).join(' · ')}>
-                    <span className={workspace.detail ? 'shrink-0 lg:max-w-[40%] lg:truncate' : 'shrink-0'}>{workspaceWorkerLabel(workspace.workerId, worker?.label)}{worker && worker.state !== 'online' ? ' · 离线' : ''}</span>
+                    <span className={workspace.detail ? 'shrink-0 max-w-[40%] truncate' : 'shrink-0'}>{workspaceWorkerLabel(workspace.workerId, worker?.label)}{worker && worker.state !== 'online' ? ' · 离线' : ''}</span>
                     {workspace.detail ? <span dir="rtl" className="min-w-0 truncate text-left">{workspace.detail}</span> : null}
                   </span>
                 </span>

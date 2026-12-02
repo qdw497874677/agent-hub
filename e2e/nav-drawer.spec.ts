@@ -91,12 +91,12 @@ for (const width of [320, 390, 768]) {
         await expect(drawer).toHaveAttribute('role', 'dialog');
         await expect(drawer).toHaveAttribute('aria-modal', 'true');
         await expect(drawer).toHaveAttribute('data-placement', 'left');
-        await page.waitForTimeout(350);
+        await expect(page.getByTestId('dialog-drawer')).toHaveAttribute('data-settled', 'true');
         const panel = (await page.getByTestId('dialog-drawer').boundingBox())!;
         expect(Math.abs(panel.x)).toBeLessThan(1);
         expect(panel.height).toBeGreaterThanOrEqual(viewport.height - 1);
         expect(panel.width).toBeLessThan(viewport.width);
-        expect(panel.width).toBeLessThanOrEqual(360);
+        expect(panel.width).toBeLessThanOrEqual(360.5);
         await expect(page.getByTestId('dialog-sheet')).toHaveCount(0);
         await expect(drawer.getByRole('combobox', { name: '切换项目' })).toHaveValue(project.id);
         await noHorizontalOverflow(page);

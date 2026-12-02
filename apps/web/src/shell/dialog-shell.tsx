@@ -212,6 +212,8 @@ function useSheetMotion(onClose: () => void, suspended = false, side: 'bottom' |
   return {
     panelRef,
     open,
+    /** 入场动画已走完、面板停在最终位置（拖动中为 false）。 */
+    settled: open && settled && !dragging,
     style,
     requestClose,
     grabberProps: {
@@ -352,8 +354,9 @@ export function Drawer({
       />
       <div
         data-testid="dialog-drawer"
+        data-settled={motion.settled ? 'true' : undefined}
         style={{ ...motion.style, paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)', paddingLeft: 'env(safe-area-inset-left)' }}
-        className="absolute inset-y-0 left-0 flex h-full w-[min(85vw,360px)] flex-col overflow-hidden border-r border-strong bg-overlay shadow-overlay"
+        className="absolute inset-y-0 left-0 flex h-full w-[min(calc(100vw_-_48px),360px)] flex-col overflow-hidden border-r border-strong bg-overlay shadow-overlay"
       >
         <div
           ref={motion.panelRef}
