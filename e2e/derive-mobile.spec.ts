@@ -141,13 +141,13 @@ test.describe('390×844', () => {
     //    再去看工作目录。不然这条用例会被别的机器状态带着跑。
     const agentSection = page.getByTestId('derive-agent-section');
     const agentSelect = page.locator('#derive-agent');
-    const wasOpen = (await agentSection.getAttribute('open')) !== null;
-    if (!wasOpen) await agentSection.locator('summary').click();
+    const wasOpen = (await agentSection.getByRole('button', { name: /agent 与模型/ }).getAttribute('aria-expanded')) === 'true';
+    if (!wasOpen) await agentSection.getByRole('button', { name: /agent 与模型/ }).click();
     if ((await agentSelect.locator('option:checked').evaluate((el) => (el as HTMLOptionElement).disabled)) === true) {
       const usable = await agentSelect.locator('option:not([disabled])').first().getAttribute('value');
       if (usable !== null) await agentSelect.selectOption(usable);
     }
-    if (!wasOpen) await agentSection.locator('summary').click();
+    if (!wasOpen) await agentSection.getByRole('button', { name: /agent 与模型/ }).click();
 
     // 3）机器列表是异步到的：等唯一一台可用机器被选中，再说缺什么（不是只给个灰按钮）。
     //    冷启动时 worker 可能比页面晚十几秒，所以这里轮询，不赌一次渲染。
@@ -177,8 +177,8 @@ test.describe('390×844', () => {
     const agent = page.getByTestId('derive-agent-section');
     const assets = page.getByTestId('derive-assets-section');
     await agent.scrollIntoViewIfNeeded();
-    await expect(agent.locator('summary')).toContainText('agent 与模型');
-    await expect(agent.locator('summary')).toContainText(' · ');
+    await expect(agent.getByRole('button', { name: /agent 与模型/ })).toContainText('agent 与模型');
+    await expect(agent.getByRole('button', { name: /agent 与模型/ })).toContainText(' · ');
     // 资产默认收起：摘要写着这次带几项
     await expect(assets).not.toHaveAttribute('open', '');
     await expect(assets.locator('summary')).toContainText('资产');
@@ -240,7 +240,7 @@ test.describe('390×844 · 唯一在线机器但当前 agent 不可用（网络�
 
     // 1）默认跳过不可用 Agent。明确选择后，探测变化不应偷偷替换它。
     const section = page.getByTestId('derive-agent-section');
-    if ((await section.getAttribute('open')) === null) await section.locator('summary').click();
+    if ((await section.getByRole('button', { name: /agent 与模型/ }).getAttribute('aria-expanded')) === 'false') await section.getByRole('button', { name: /agent 与模型/ }).click();
     const picker = page.locator('#derive-agent');
     await expect(picker).toHaveValue(readyId!);
     await picker.dispatchEvent('change');
@@ -264,10 +264,10 @@ test.describe('390×844 · 唯一在线机器但当前 agent 不可用（网络�
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/390-agent-unavailable.png` });
 
     // 2）先收起手机上的 agent 折叠区，确认「换 Agent」会自己展开并聚焦选择器
-    if ((await section.getAttribute('open')) !== null) await section.locator('summary').click();
-    await expect(section).not.toHaveAttribute('open', '');
+    if ((await section.getByRole('button', { name: /agent 与模型/ }).getAttribute('aria-expanded')) === 'true') await section.getByRole('button', { name: /agent 与模型/ }).click();
+    await expect(section.getByRole('button', { name: /agent 与模型/ })).toHaveAttribute('aria-expanded', 'false');
     await switchAgent.click();
-    await expect(section).toHaveAttribute('open', '');
+    await expect(section.getByRole('button', { name: /agent 与模型/ })).toHaveAttribute('aria-expanded', 'true');
     await expect(picker).toBeFocused();
     await expect(picker).toBeVisible();
 
@@ -456,20 +456,22 @@ test.describe('390×844 · 触屏抽屉', () => {
 test.describe('1440×900', () => {
   test.use({ viewport: { width: 1440, height: 900 } });
 
-  test('桌面不折叠：agent 与资产直接展开，没有摘要行', async ({ page, baseURL }) => {
+  test('桌面不折叠：agent 与资产直接展开，底栏显示复核或未就绪原因', async ({ page, baseURL }) => {
     test.setTimeout(180_000);
     await openPanel(page, baseURL!);
     const run = page.getByRole('dialog', { name: '开始会话' });
     await expect(page.getByTestId('derive-target')).toBeHidden();
     await expect(page.getByTestId('ws-advanced')).toHaveCount(0);
     const agent = page.getByTestId('derive-agent-section');
-    await expect(agent).toHaveAttribute('open', '');
+    await expect(agent.locator(':scope > button[aria-expanded]')).toHaveCount(1);
+    await expect(agent.locator(':scope > button[aria-expanded]')).toBeHidden();
     await expect(run.locator('#derive-agent')).toBeVisible();
     await expect(run.locator('#derive-model')).toBeVisible();
     await expect(page.getByTestId('derive-assets-section')).toHaveAttribute('open', '');
     await expect(run.getByRole('button', { name: '开始', exact: true })).toBeVisible();
-    // 桌面没有手机上的复核行（机器 / agent 就在下面的选择区里）
-    await expect(page.getByTestId('derive-review')).toHaveCount(0);
+    // 已就绪时桌面也可在底栏复核选择；未就绪时显示原因。
+    if (await page.getByTestId('derive-review').count()) await expect(page.getByTestId('derive-review')).toBeVisible();
+    else await expect(page.getByTestId('derive-start-hint')).toBeVisible();
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/desktop-1440.png` });
   });
 

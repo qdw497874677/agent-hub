@@ -253,3 +253,85 @@ for (const mobile of [false, true]) {
   }
   });
 }
+
+for (const mobile of [false, true]) {
+  test.describe(mobile ? '不可用原因触控' : '不可用原因桌面', () => {
+    if (mobile) test.use({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+    test('跨来源原因可见，旧响应不猜测原因，浏览不写入', async ({ page, baseURL }) => {
+      await loginByApi(page);
+      const csrf = (await page.context().cookies()).find((c) => c.name === 'hub_csrf')?.value ?? '';
+      const headers = { origin: baseURL!, 'x-hub-csrf': csrf };
+      const workerId = await ensureFakeWorker(page, baseURL!);
+      const dir = mkdtempSync(join(tmpdir(), 'model-reason-'));
+      try {
+        const project = await (await page.request.post('/api/projects', { data: { name: `原因 ${Date.now()}`, rootPath: dir, workerId }, headers })).json() as { id: string };
+        const task = await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '原因' }, headers })).json() as { id: string };
+        const created = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId: 'fakeacp', model: '' }, headers });
+        expect(created.ok(), await created.text()).toBeTruthy();
+        const session = await created.json() as { id: string };
+        const original = 'hub-demo/original', target = 'my-codex/native-model';
+        let allowNew = true;
+        const inject = (s: Record<string, unknown>) => ({ ...s, ...(!allowNew ? { workerId: null } : {}), agentId: 'opencode', model: original, optionSpec: [{ id: 'model', label: '模型', category: 'model', kind: 'select', current: original, choices: [original, target].map((value) => ({ kind: 'value', value: { value, label: value } })) }] });
+        await page.route(`**/api/projects/${project.id}/canvas`, async (route) => {
+          const response = await route.fetch(); const body = await response.json();
+          body.sessions = body.sessions.map((s: { id: string }) => s.id === session.id ? inject(s) : s);
+          await route.fulfill({ response, json: body });
+        });
+        await page.route(new RegExp(`/api/sessions/${session.id}$`), async (route) => {
+          const response = await route.fetch(); await route.fulfill({ response, json: inject(await response.json()) });
+        });
+        let reason: string | undefined = 'worker_offline';
+        const writes: string[] = [];
+        await page.route('**/api/**', async (route) => {
+          const request = route.request();
+          if (request.method() !== 'GET' && request.method() !== 'HEAD') writes.push(`${request.method()} ${new URL(request.url()).pathname}`);
+          await route.fallback();
+        });
+        await page.route(`**/api/sessions/${session.id}/model-switch`, async (route) => {
+          if (route.request().method() !== 'GET') writes.push(route.request().method());
+          await route.fulfill({ json: { state: 'unavailable', ...(reason ? { reason } : {}) } });
+        });
+        await page.goto(`/#/p/${project.id}/focus/${session.id}`);
+        const trigger = page.getByTestId('session-model-trigger'), picker = page.getByTestId('session-model-picker');
+        const reasons: Array<[string | undefined, string]> = [
+          ['worker_offline', '机器离线'], ['worker_upgrade_required', '机器需要升级'],
+          ['runtime_starting', '运行时正在启动'], ['runtime_unverified', '运行时状态未确认'],
+          ['original_model_missing', '原模型缺失'], ['original_model_mismatch', '原模型与保存的模型不一致'],
+          ['original_session_unverified', '原会话未确认'], ['workspace_unverified', '工作目录未确认'],
+          ['runtime_busy', '运行时正忙'], [undefined, '当前会话暂不能跨来源切换。']
+        ];
+        for (const [value, text] of reasons) {
+          reason = value;
+          if (mobile) await trigger.tap(); else await trigger.click();
+          await expect(picker).toBeVisible();
+          const notice = picker.getByTestId('session-model-source-notice');
+          await expect(notice).toContainText(text);
+          const row = picker.locator(`[data-model-id="${target}"]`);
+          await expect(row).toContainText('本机');
+          await expect(row).toContainText('新建会话');
+          const geometry = await row.evaluate((el) => {
+            const rect = el.getBoundingClientRect();
+            const [meta, action] = [...el.children].map((child) => child.getBoundingClientRect());
+            return { height: rect.height, overlap: meta.right > action.left, label: el.textContent };
+          });
+          expect(geometry.height).toBeGreaterThanOrEqual(46);
+          expect(geometry.overlap).toBe(false);
+          if (!value) await expect(notice).not.toContainText('机器离线');
+          await page.keyboard.press('Escape');
+          await expect(picker).toBeHidden();
+        }
+        expect(writes).toEqual([]);
+        allowNew = false;
+        reason = 'runtime_busy';
+        await page.reload();
+        if (mobile) await trigger.tap(); else await trigger.click();
+        await expect(picker.getByTestId('session-model-source-notice')).toContainText('运行时正忙');
+        await expect(picker.getByTestId('session-model-source-notice')).not.toContainText('可选择新建会话');
+        const blocked = picker.locator(`[data-model-id="${target}"]`);
+        await expect(blocked).toHaveAttribute('data-disabled', '');
+        await expect(blocked).not.toContainText('新建会话');
+        expect(writes).toEqual([]);
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    });
+  });
+}

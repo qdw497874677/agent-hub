@@ -1,15 +1,36 @@
-import { admitBranchSession, admitPlannedPlacement, asAgentId, asSessionId, authorizeSession, authorizeWorker, conflict, err, groupSessionRoot, handoffFirstEnded, handoffRecord, invalid, locationOf, notFound, ok, optionValues, parseHubModel, projectOfSessionOrigin, setupNotReady, startCommand, turnInProgress, unavailable, withActiveTask, type Deps, type DomainError, type Result, type Subject } from '@agent-hub/domain';
+import { admitBranchSession, admitPlannedPlacement, asAgentId, asSessionId, authorizeSession, authorizeWorker, conflict, err, groupSessionRoot, handoffFirstEnded, handoffRecord, invalid, locationOf, notFound, ok, optionValues, parseHubModel, projectOfSessionOrigin, setupNotReady, startCommand, turnInProgress, unavailable, withActiveTask, type Deps, type DomainError, type Result, type Session, type Subject } from '@agent-hub/domain';
 import type { createSqliteModelResumes, ModelResumeClaim } from '@agent-hub/storage-sqlite';
 import type { ProviderWiringApi } from './providers.ts';
 
 type Store = ReturnType<typeof createSqliteModelResumes>;
-type State = { state: 'available' | 'unavailable' | 'verification_required' | 'restarting' | 'unknown'; target?: string };
+type UnavailableReason = 'worker_offline' | 'worker_upgrade_required' | 'runtime_starting' | 'runtime_unverified' | 'original_model_missing'
+  | 'original_model_mismatch' | 'original_session_unverified' | 'workspace_unverified' | 'runtime_busy';
+type State = { state: 'available' | 'verification_required' | 'restarting' | 'unknown'; target?: string }
+  | { state: 'unavailable'; reason: UnavailableReason };
+type Ineligible = { state: 'unavailable'; reason: UnavailableReason };
+type CheckedLocation = { state: 'eligible'; workerId: string; ref: string; connectionId: string; root: string };
+type OriginalObservation = { state: 'matched'; generation: string; connectionId: string }
+  | { state: 'absent'; connectionId: string } | Ineligible;
 export interface ResumeMetadata {
   readonly attemptId: string;
   readonly connectionId: string;
   readonly isCurrent: () => boolean;
-  readonly ready?: { readonly agentSessionRef?: string; readonly modelResume?: string; readonly options?: unknown };
+  readonly ready?: { readonly agentSessionRef?: string; readonly modelResume?: string; readonly modelCurrent?: string | null; readonly options?: unknown };
 }
+const validModel = (model: unknown): model is string =>
+  typeof model === 'string' && !!model.trim() && Buffer.byteLength(model) <= 2048 && !/[\u0000-\u001f\u007f-\u009f]/.test(model);
+
+function readyModel(ready: NonNullable<ResumeMetadata['ready']>): string | null {
+  const modelOptions = Array.isArray(ready.options) ? ready.options.filter((option): option is { id: string; category?: unknown; kind?: unknown; current?: unknown } =>
+    typeof option === 'object' && option !== null && (option as { id?: unknown }).id === 'model') : [];
+  const option = modelOptions[0];
+  const snapshot = modelOptions.length === 1 && option?.category === 'model' && option.kind === 'select' && validModel(option.current) ? option.current : null;
+  // Undefined is the old Worker shape. A negative attestation from an upgraded
+  // Worker must not be rescued by a catalog or a synthesized option snapshot.
+  if (ready.modelCurrent === undefined) return snapshot;
+  return validModel(ready.modelCurrent) && (!modelOptions.length || snapshot === ready.modelCurrent) ? ready.modelCurrent : null;
+}
+
 export function createModelResume(deps: Deps, store: Store, providers: ProviderWiringApi, startupBusy: (sessionId: string) => boolean = () => false) {
   const active = new Map<string, { input: ModelResumeClaim; timer: ReturnType<typeof setTimeout> }>();
   const proven = new Map<string, { workerId: string; ref: string; model: string; attemptId: string; connectionId: string; isCurrent: () => boolean }>();
@@ -50,33 +71,81 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
     }
     return true;
   }
-  const savedModelMatches = (session: { model: string; optionSpec: readonly { id: string; kind: string; current: string | boolean }[] }) => {
+  const savedModelMatches = (session: Session) => {
     const options = session.optionSpec.filter((option) => option.id === 'model');
-    return !!session.model.trim() && Buffer.byteLength(session.model) <= 2048 && !/[\u0000-\u001f\u007f-\u009f]/.test(session.model)
-      && options.length === 1 && options[0]!.kind === 'select' && options[0]!.current === session.model;
+    return validModel(session.model) && options.length === 1 && options[0]!.kind === 'select' && options[0]!.current === session.model;
   };
-  async function verificationEligible(id: string, expectedConnection?: string): Promise<boolean> {
-    const session = await deps.sessions.byId(asSessionId(id));
-    if (!deps.gateway.prepareModelResume || !session || !session.workerId || !session.agentSessionRef || !savedModelMatches(session) || !await ready(id, false)) return false;
+  const denied = (reason: UnavailableReason): Ineligible => ({ state: 'unavailable', reason });
+  const hasPendingWork = async (id: Session['id']) => !deps.deliveries
+    || (await deps.deliveries.pendingFor(id)).length !== 0 || await turnInProgress({ ...deps, deliveries: deps.deliveries }, id);
+  const stillOriginal = (a: Session, b: Session | undefined | null) => !!b && a.agentId === b.agentId && a.workerId === b.workerId
+    && a.agentSessionRef === b.agentSessionRef && a.model === b.model && a.workspaceId === b.workspaceId && a.groupId === b.groupId && a.taskId === b.taskId;
+
+  async function untrackedLocation(session: Session): Promise<CheckedLocation | Ineligible> {
+    const { id, workerId, agentSessionRef: ref } = session;
+    if (session.agentId !== 'opencode' || !workerId) return denied('original_session_unverified');
+    const readiness = deps.gateway.sessionStartReadiness?.(id, workerId)?.state;
+    if (readiness === 'offline') return denied('worker_offline');
+    if (readiness === 'starting' || startupBusy(id)) return denied('runtime_starting');
+    if (readiness === 'upgrade_required' || (readiness === 'ready' && !connection(workerId))) return denied('worker_upgrade_required');
+    if (!validRef(ref)) return denied('original_session_unverified');
+    if (!validModel(session.model)) return denied('original_model_missing');
+    if (readiness !== 'untracked') return denied('runtime_unverified');
+    const connectionId = deps.gateway.sessionModelResumeInspectionConnection?.(workerId);
+    if (!connectionId || !deps.gateway.prepareModelResume || !deps.gateway.inspectModelResume) return denied('worker_upgrade_required');
+    if (!await ready(id, false)) return denied('workspace_unverified');
     const project = await projectOfSessionOrigin(deps, session);
-    if (!project || !(await admitPlannedPlacement(deps, session, { verify: false })).ok) return false;
+    if (!project || !(await admitPlannedPlacement(deps, session, { verify: false })).ok) return denied('workspace_unverified');
     const where = await locationOf(deps, project, session);
     const workspace = await deps.workspaces.byId(session.workspaceId!);
     const group = session.groupId ? await deps.workspaceGroups.byId(session.groupId) : null;
-    const exactRoot = session.groupId ? (group ? groupSessionRoot(group) : '') : workspace?.path;
-    const currentConnection = connection(session.workerId, true);
-    return !!exactRoot && where.root === exactRoot && (where.workerId === null || where.workerId === session.workerId)
-      && !!currentConnection && (!expectedConnection || currentConnection === expectedConnection) && !proofValid(id, session.workerId, session.agentSessionRef, session.model)
-      && deps.gateway.sessionStartReadiness?.(asSessionId(id), session.workerId).state === 'untracked';
+    const root = session.groupId ? (group ? groupSessionRoot(group) : '') : workspace?.path;
+    if (!root || where.root !== root || (where.workerId !== null && where.workerId !== workerId)) return denied('workspace_unverified');
+    return { state: 'eligible', workerId, ref, connectionId, root };
   }
+
+  // Observation does not adopt a process, hold a reservation, or write storage.
+  // At actual consent we inspect again, then reserve and cut over exactly what
+  // was observed; a previously returned GET response never authorizes a write.
+  async function inspectOriginal(session: Session): Promise<OriginalObservation> {
+    const place = await untrackedLocation(session);
+    if (place.state !== 'eligible') return place;
+    if (await hasPendingWork(session.id)) return denied('runtime_busy');
+    try {
+      const observation = await deps.gateway.inspectModelResume?.({
+        sessionId: session.id, workerId: place.workerId, connectionId: place.connectionId, workspaceRoot: place.root,
+        agentSessionRef: place.ref, model: session.model
+      });
+      if (!observation?.ok) return denied('runtime_unverified');
+      const fresh = await deps.sessions.byId(session.id);
+      if (!fresh || !stillOriginal(session, fresh) || store.byId(session.id)
+        || startupBusy(session.id) || deps.gateway.sessionModelResumeInspectionConnection?.(place.workerId) !== place.connectionId
+        || deps.gateway.sessionStartReadiness?.(session.id, place.workerId)?.state !== 'untracked') return denied('runtime_unverified');
+      const result = observation.value;
+      if (result.state === 'matched') return { ...result, connectionId: place.connectionId };
+      if (result.state === 'absent') {
+        if (!savedModelMatches(fresh)) {
+          const saved = fresh.optionSpec.filter((option) => option.id === 'model');
+          return denied(saved.length === 1 && saved[0]?.kind === 'select' && typeof saved[0].current === 'string' && !!saved[0].current
+            ? 'original_model_mismatch' : 'original_model_missing');
+        }
+        return { state: 'absent', connectionId: place.connectionId };
+      }
+      return denied(result.state === 'busy' ? 'runtime_busy' : result.state === 'mismatch' ? 'original_model_mismatch' : 'runtime_unverified');
+    } catch { return denied('runtime_unverified'); }
+  }
+
   async function state(id: string): Promise<State> {
     const record = store.byId(id);
     if (record) return { state: record.state === 'claimed' && live(record) ? 'restarting' : 'unknown', target: record.target };
-    const available = await ready(id);
-    const verify = !available && await verificationEligible(id);
+    const session = await deps.sessions.byId(asSessionId(id));
+    const original = await ready(id) ? { state: 'available' } as const
+      : session ? await inspectOriginal(session) : denied('original_session_unverified');
     const latest = store.byId(id);
     if (latest) return { state: latest.state === 'claimed' && live(latest) ? 'restarting' : 'unknown', target: latest.target };
-    return { state: available ? 'available' : verify ? 'verification_required' : 'unavailable' };
+    if (original.state === 'matched') return { state: 'available' };
+    if (original.state === 'absent') return { state: 'verification_required' };
+    return original;
   }
   return {
     async get(actor: Subject | null, id: string): Promise<Result<State, DomainError>> {
@@ -94,10 +163,9 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
         const restoring = 'restore' in request;
         const verifying = 'verify' in request;
         if (verifying && request.expectedModel !== session.model) return err(conflict('原模型已改变，请重新确认'));
-        const verifyConnection = verifying && session.workerId ? connection(session.workerId, true) : null;
-        if (!(verifying ? !!verifyConnection && await verificationEligible(id, verifyConnection) : await ready(id, !restoring)) || !session.workerId || !session.agentSessionRef || !project) return err(unavailable('当前 Worker 不支持安全模型重启'));
+        if (!session.workerId || !session.agentSessionRef || !project) return err(unavailable('当前 Worker 不支持安全模型重启'));
         let prior = store.byId(id);
-        if (prior?.state === 'claimed' && !live(prior)) { markUnknown(prior); prior = store.byId(id); }
+        if (restoring && prior?.state === 'claimed' && !live(prior)) { markUnknown(prior); prior = store.byId(id); }
         if (restoring ? !prior || prior.state !== 'unknown' : !!prior) return err(conflict('模型重启状态不允许此操作'));
         if (!restoring) {
           const branch = await admitBranchSession(deps, id);
@@ -107,7 +175,13 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
           if (handoff.value && !(await handoffFirstEnded(deps, handoff.value))) return err(conflict('交接首轮尚未完成'));
         }
         const model = restoring ? prior!.originalModel : verifying ? session.model : request.model;
-        if (!model || Buffer.byteLength(model) > 2048 || /[\u0000-\u001f\u007f-\u009f]/.test(model)) return err(invalid('模型无效'));
+        if (!validModel(model)) return err(invalid('模型无效'));
+        if (await hasPendingWork(session.id)) return err(conflict('会话繁忙或送达状态未确认'));
+        const tracked = !verifying && await ready(id, !restoring);
+        const original = !restoring && !tracked ? await inspectOriginal(session) : undefined;
+        if (!tracked && (verifying ? original?.state !== 'absent' : original?.state !== 'matched')) {
+          return err(unavailable('原会话和模型无法确认，请重新查看状态'));
+        }
         if (!restoring && !verifying) {
           if ((parseHubModel(session.model)?.slug ?? null) === (parseHubModel(model)?.slug ?? null)) return err(invalid('同提供商模型请使用普通选项切换'));
           if (parseHubModel(model)) {
@@ -123,16 +197,18 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
           const allowed = await providers.modelSwitchable(actor, model, project.teamId ?? null);
           if (!allowed.ok) return allowed;
         }
-        if (!deps.deliveries || (await deps.deliveries.pendingFor(session.id)).length || await turnInProgress({ ...deps, deliveries: deps.deliveries }, session.id)) return err(conflict('会话繁忙或送达状态未确认'));
         const planned = await admitPlannedPlacement(deps, session);
         if (!planned.ok) return planned;
         const where = await locationOf(deps, project, session);
         if (!where.root || (where.workerId !== null && where.workerId !== session.workerId)) return err(conflict('无法确认原工作空间落点'));
-        const connectionId = verifying ? verifyConnection : connection(session.workerId);
+        const expectation = original?.state === 'matched' ? { generation: original.generation, model: session.model }
+          : original?.state === 'absent' ? { absent: true as const } : undefined;
+        const connectionId = original && 'connectionId' in original ? original.connectionId : connection(session.workerId);
         if (!connectionId) return err(unavailable('Worker 不支持安全模型重启'));
         const upgraded = connection(session.workerId, true) === connectionId;
+        if (expectation && (!upgraded || deps.gateway.sessionModelResumeInspectionConnection?.(session.workerId) !== connectionId)) return err(unavailable('Worker 连接已改变'));
         const input: ModelResumeClaim = { sessionId: id, workerId: session.workerId, ref: session.agentSessionRef, originalModel: session.model, target: model, attemptId: crypto.randomUUID(), connectionId };
-        const command = { ...startCommand({ ...session, model, workerId: session.workerId }, where.root, { agentSessionRef: session.agentSessionRef, cursor: session.lastSeq }), startAttemptId: input.attemptId, expectedStartConnectionId: connectionId, requireModelResume: true as const, ...(upgraded ? { requireModelResumeCutover: true as const } : {}) };
+        const command = { ...startCommand({ ...session, model, workerId: session.workerId }, where.root, { agentSessionRef: session.agentSessionRef, cursor: session.lastSeq }), startAttemptId: input.attemptId, expectedStartConnectionId: connectionId, requireModelResume: true as const, ...(upgraded ? { requireModelResumeCutover: true as const } : {}), ...(expectation ? { expectedLiveModelResume: expectation } : {}) };
         if (upgraded) {
           if (!deps.gateway.prepareModelResume) return err(unavailable('Worker 无法预留安全模型重启'));
           try {
@@ -140,10 +216,11 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
             if (!reservation.ok) return reservation;
           } catch { return err(unavailable('Worker 无法预留安全模型重启')); }
         } else if (verifying) return err(unavailable('Worker 不支持安全模型验证'));
-        if (verifying) {
-          if (!await verificationEligible(id, connectionId)) return err(unavailable('原模型状态无法验证'));
+        if (expectation) {
+          const place = await untrackedLocation(session);
+          if (place.state !== 'eligible' || place.connectionId !== connectionId || place.root !== where.root) return err(unavailable('原会话状态无法验证'));
         } else if (!await ready(id, !restoring)) return err(unavailable('原模型运行状态无法确认'));
-        if ((await deps.deliveries.pendingFor(session.id)).length || await turnInProgress({ ...deps, deliveries: deps.deliveries }, session.id)) return err(conflict('会话繁忙或送达状态未确认'));
+        if (await hasPendingWork(session.id)) return err(conflict('会话繁忙或送达状态未确认'));
         const latestWhere = await locationOf(deps, project, session);
         const current = await deps.sessions.byId(session.id);
         const currentPrior = store.byId(id);
@@ -153,8 +230,9 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
           || current.pinned !== session.pinned || startupBusy(id) || latestWhere.root !== where.root || latestWhere.workerId !== where.workerId
           || connection(session.workerId, upgraded) !== connectionId
           || (restoring ? !currentPrior || currentPrior.state !== 'unknown' || JSON.stringify(currentPrior) !== JSON.stringify(prior) : !!currentPrior)
-          || (verifying ? deps.gateway.sessionStartReadiness?.(session.id, session.workerId).state !== 'untracked' || proofValid(id, session.workerId, session.agentSessionRef, session.model)
-            : !restoring && !proofValid(id, session.workerId, session.agentSessionRef, session.model))) return err(conflict('会话状态已改变'));
+          || (expectation ? deps.gateway.sessionStartReadiness?.(session.id, session.workerId).state !== 'untracked' || deps.gateway.sessionModelResumeInspectionConnection?.(session.workerId) !== connectionId || proofValid(id, session.workerId, session.agentSessionRef, session.model)
+            : !restoring && !proofValid(id, session.workerId, session.agentSessionRef, session.model))
+          || (verifying && !savedModelMatches(current))) return err(conflict('会话状态已改变'));
         if (!(restoring ? store.restore(input) : store.claim(input))) return err(conflict('模型重启状态已改变'));
         proven.delete(id);
         const previous = active.get(id); if (previous) clearTimeout(previous.timer);
@@ -170,8 +248,7 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
       if (!record) {
         if (metadata?.ready && invalidated.get(id) !== metadata.attemptId && metadata.isCurrent() && connection(workerId) === metadata.connectionId) {
           const session = await deps.sessions.byId(asSessionId(id));
-          const models = Array.isArray(metadata.ready.options) ? metadata.ready.options.filter((option): option is { id: string; current: string } => typeof option === 'object' && option !== null && (option as { id?: unknown }).id === 'model' && typeof (option as { current?: unknown }).current === 'string') : [];
-          if (session?.agentId === 'opencode' && session.workerId === workerId && validRef(session.agentSessionRef) && session.agentSessionRef === metadata.ready.agentSessionRef && models.length === 1 && session.model !== '' && models[0]!.current === session.model && metadata.isCurrent()) {
+          if (session?.agentId === 'opencode' && session.workerId === workerId && validRef(session.agentSessionRef) && session.agentSessionRef === metadata.ready.agentSessionRef && readyModel(metadata.ready) === session.model && metadata.isCurrent()) {
             invalidated.delete(id);
             proven.set(id, { workerId, ref: session.agentSessionRef, model: session.model, attemptId: metadata.attemptId, connectionId: metadata.connectionId, isCurrent: metadata.isCurrent });
           }

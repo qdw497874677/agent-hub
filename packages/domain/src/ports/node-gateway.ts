@@ -45,6 +45,8 @@ export type WorkerCommand =
       /** Keyed restart of the same OpenCode native session with exact model proof. */
       readonly requireModelResume?: true;
       readonly requireModelResumeCutover?: true;
+      /** Hub-only live proof to fence the reservation and cutover, never sent on start. */
+      readonly expectedLiveModelResume?: { readonly generation: string; readonly model: string } | { readonly absent: true };
       /** 能力层：agent 用它连 hub 的工具（MCP）。没有 = 这次不给工具，行为同旧版。令牌不进日志。 */
       readonly tools?: ToolAccess;
       /** MCP 资产（hub 在发出前才填，见 sessionMcpLaunch）。stdio 的 env 含密钥明文：不落库、不进日志。 */
@@ -152,6 +154,8 @@ export interface NodeGateway {
   /** Opaque identity of the current eligible connection, or null if unavailable. */
   sessionStartConnection?(workerId: string): string | null;
   sessionModelResumeConnection?(workerId: string, requireReverify?: boolean): string | null;
+  sessionModelResumeInspectionConnection?(workerId: string): string | null;
+  inspectModelResume?(input: { sessionId: SessionId; workerId: string; connectionId: string; workspaceRoot: string; agentSessionRef: string; model: string }): Promise<Result<{ state: 'matched'; generation: string } | { state: 'absent' | 'busy' | 'unverified' | 'mismatch' }, DomainError>>;
   prepareModelResume?(command: Extract<WorkerCommand, { kind: 'start_session' }>, phase: 'reserve' | 'cutover'): Promise<Result<void, DomainError>>;
   /** Release the provisional generation only after the application has committed its proof. */
   acceptModelResume?(sessionId: SessionId, workerId: string, attemptId: string, connectionId: string): boolean;

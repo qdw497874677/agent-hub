@@ -186,6 +186,7 @@ export type SessionCommand = Exclude<
 
 /** transport 把解码后的非会话帧交给门面装配好的处理器，避免模块间运行时循环依赖。 */
 export interface TransportHandlers {
+  captureHello(): void;
   handle(command: SessionCommand): Promise<void>;
   refuse(command: ServerToWorker): void;
   update(commit: string): Promise<void>;

@@ -112,7 +112,7 @@ test('团队工作目录：新建 → A 分配 → B 转移 → 之后只有 B �
       await page.locator('.react-flow__node-task').filter({ hasText: title }).getByRole('button', { name: '＋ 会话' }).click();
       const run = page.getByRole('dialog', { name: '开始会话' });
       const agentSection = run.getByTestId('derive-agent-section');
-      if (!(await run.locator('#derive-agent').isVisible())) await agentSection.locator('summary').click();
+      if (!(await run.locator('#derive-agent').isVisible())) await agentSection.getByRole('button', { name: /agent 与模型/ }).click();
       await run.getByRole('combobox', { name: 'agent' }).selectOption(FAKE_AGENT_ID);
       const machineGroup = run.getByRole('radiogroup', { name: '机器', exact: true });
       const alternative = run.getByTestId('machine-select-alternative');

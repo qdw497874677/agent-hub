@@ -104,6 +104,63 @@ function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}) {
   return { ctx, sessions: installSessions(ctx, transport), frames, handlers };
 }
 
+test('live inspection is read-only, hello-bound and fenced through reserve and cutover', async () => {
+  const log: string[] = [];
+  let current: string | null = 'old', ref = 'ref';
+  let finish!: () => void;
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    return { ok: true, value: { ...fakeSession('s', 'live', log), nativeSessionRef: () => ref,
+      reportedModelCurrent: () => current,
+      prompt: () => new Promise((resolve) => { finish = () => resolve({ ok: true, value: undefined }); }) } };
+  } };
+  const { ctx, sessions, handlers } = setup(runtime);
+  const socket = Object.assign(new EventEmitter(), { readyState: 1 }); ctx.socket = socket as typeof ctx.socket;
+  const inspect = handlers.get('session.model_resume_inspect')!, prepare = handlers.get('session.model_resume_prepare')!;
+  const signal = new AbortController().signal, input = { sessionId: 's', workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'old' };
+  assert.deepEqual(await inspect(input, { signal }), { state: 'absent' });
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'old' }));
+  assert.deepEqual(await inspect(input, { signal }), { state: 'unverified' });
+  sessions.captureHello();
+  const proof = await inspect(input, { signal }) as { state: string; generation: string };
+  assert.equal(proof.state, 'matched'); assert.ok(proof.generation);
+  assert.deepEqual(log, []); assert.equal(socket.listenerCount('close'), 0);
+  assert.deepEqual(await inspect({ ...input, model: 'wrong' }, { signal }), { state: 'mismatch' });
+  assert.deepEqual(await inspect({ ...input, agentSessionRef: 'wrong' }, { signal }), { state: 'unverified' });
+  current = null; assert.deepEqual(await inspect(input, { signal }), { state: 'unverified' }); current = 'old';
+  const prompt = sessions.run({ kind: 'prompt', sessionId: 's', text: '', parts: [], startAttemptId: 'old', deliveryId: 'd' });
+  assert.deepEqual(await inspect(input, { signal }), { state: 'busy' });
+  await new Promise<void>((resolve) => setImmediate(resolve)); finish(); await prompt;
+  const reserve = { ...input, phase: 'reserve', attemptId: 'new', agentId: 'opencode', model: 'new', expectedLiveModelResume: { generation: proof.generation, model: 'old' } };
+  await prepare(reserve, { signal });
+  current = 'changed'; await assert.rejects(prepare({ ...reserve, phase: 'cutover' }, { signal }));
+  assert.deepEqual(log, []); current = 'old';
+  await prepare({ ...reserve, phase: 'cutover' }, { signal });
+  assert.deepEqual(log, ['dispose:live']);
+  socket.emit('close'); await sessions.closeAll();
+});
+
+test('live inspection rejects replaced generation and cold absent race', async () => {
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    return { ok: true, value: { ...fakeSession('s', 'live', []), nativeSessionRef: () => 'ref', reportedModelCurrent: () => 'old' } };
+  } };
+  const { ctx, sessions, handlers } = setup(runtime);
+  const socket = Object.assign(new EventEmitter(), { readyState: 1 }); ctx.socket = socket as typeof ctx.socket;
+  const inspect = handlers.get('session.model_resume_inspect')!, prepare = handlers.get('session.model_resume_prepare')!;
+  const signal = new AbortController().signal, input = { sessionId: 's', workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'old' };
+  assert.deepEqual(await inspect(input, { signal }), { state: 'absent' });
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'a' }));
+  const cold = { ...input, phase: 'reserve', attemptId: 'new', agentId: 'opencode', expectedLiveModelResume: { absent: true } };
+  await assert.rejects(prepare(cold, { signal }));
+  sessions.captureHello();
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'b', options: { different: 'wiring' } }));
+  assert.deepEqual(await inspect(input, { signal }), { state: 'unverified' });
+  await sessions.closeAll();
+  await prepare(cold, { signal });
+  ctx.sessions.set('s', fakeSession('s', 'unexpected', []));
+  await assert.rejects(prepare({ ...cold, phase: 'cutover' }, { signal }));
+  socket.emit('close'); await sessions.closeAll();
+});
+
 test('two phase model resume reserves before stopping and fences starts and prompts', async () => {
   const log: string[] = [];
   let prompts = 0;
@@ -677,6 +734,33 @@ test('keyed ready proof snapshots the exact fresh and reused session, omitting i
   assert.equal(JSON.stringify(invalid.frames).includes('secret'), false);
   await invalid.sessions.run(startCommand('bad', '/tmp'));
   assert.equal(invalid.frames.filter((f) => f.type === 'session_start_result').length, 2);
+});
+
+test('ordinary OpenCode ready reports bounded authoritative current separately from options', async (t) => {
+  let count = 64;
+  let current: unknown = 'actual/model';
+  let ref = 'native';
+  const session = fakeSession('s', 'test', []);
+  session.nativeSessionRef = () => ref;
+  session.options = () => [{ id: 'model', label: 'Model', category: 'model', kind: 'select', current: 'synthetic', choices: Array.from({ length: count }, (_, n) => ({ kind: 'value' as const, value: { value: String(n), label: String(n) } })) }];
+  (session as TaggedSession & { reportedModelCurrent(): unknown }).reportedModelCurrent = () => current;
+  const { sessions, frames } = setup({ descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() { return { ok: true, value: session }; } });
+  t.after(() => sessions.closeAll());
+  for (const size of [64, 65, 108]) {
+    count = size;
+    await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: String(size) }));
+    const ready = frames.filter((f) => f.type === 'session_start_result' && f.state === 'ready').at(-1)!;
+    assert.equal(ready.modelCurrent, 'actual/model');
+    assert.equal(ready.options !== undefined, size === 64);
+  }
+  for (const value of ['', '  ', '界'.repeat(683), 99, null]) {
+    current = value;
+    await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: `invalid-${String(value).length}` }));
+    assert.equal(frames.filter((f) => f.type === 'session_start_result' && f.state === 'ready').at(-1)?.modelCurrent, null);
+  }
+  current = 'actual/model'; ref = 'pending';
+  await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'bad-ref' }));
+  assert.equal(frames.filter((f) => f.type === 'session_start_result' && f.state === 'ready').at(-1)?.modelCurrent, null);
 });
 
 test('keyed adapter errors report sanitized uncertainty on origin, not completion or refusal', async (t) => {

@@ -211,6 +211,32 @@ test('OpenCode strict model resume requires a fresh exact ACP model response on 
   }
 });
 
+test('OpenCode ordinary current evidence comes only from an unambiguous raw ACP report', async (t) => {
+  for (const scenario of ['64', '65', '108', 'duplicate', 'wrong-category', 'bad-type', 'missing-current', 'missing-report', 'empty-set']) {
+    await t.test(scenario, async (sub) => {
+      const script = `
+        const scenario = ${JSON.stringify(scenario)};
+        const model = {id:'model',category:'model',name:'Model',type:'select',currentValue:'actual/model',options:Array.from({length:Number(scenario)||1},(_,i)=>({value:String(i),name:String(i)}))};
+        if (scenario === 'wrong-category') model.category = 'other';
+        if (scenario === 'bad-type') model.type = 'unknown';
+        if (scenario === 'missing-current') delete model.currentValue;
+        const send = value => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value}) + '\\n');
+        require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+          const {id,method} = JSON.parse(line);
+          if (method === 'initialize') return send({id,result:{protocolVersion:1}});
+          if (method === 'session/new') return send({id,result:{sessionId:'native',...(scenario === 'missing-report' ? {} : {configOptions: scenario === 'duplicate' ? [model,model] : [model]})}});
+          if (method === 'session/set_config_option') return send({id,result:{}});
+        });`;
+      const runtime = createAcpRuntime({ id: 'opencode', label: 'OpenCode', command: process.execPath, args: ['-e', script], codec: opencodeCodec });
+      const started = await runtime.start(await spec(sub, scenario === 'empty-set' ? { options: { model: 'requested/model' } } : {}));
+      assert.ok(started.ok);
+      sub.after(() => started.value.dispose());
+      const reported = (started.value as RuntimeSession & { reportedModelCurrent(): string | null }).reportedModelCurrent();
+      assert.equal(reported, ['64', '65', '108'].includes(scenario) ? 'actual/model' : null);
+    });
+  }
+});
+
 test('OpenCode proven failure closes the event queue when keepAlive is false', async (t) => {
   const script = `
     const send = value => process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value}) + '\\n');

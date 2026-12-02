@@ -57,7 +57,7 @@ async function openPickerFor(page: Page, width = 1280, height = 900, name = NAME
   await expect(panel).toBeVisible();
   const agentSection = panel.getByTestId('derive-agent-section');
   await expect(agentSection).toBeVisible();
-  if (!(await panel.locator('#derive-agent').isVisible())) await agentSection.locator('summary').click();
+  if (!(await panel.locator('#derive-agent').isVisible())) await agentSection.getByRole('button', { name: /agent 与模型/ }).click();
   const agent = panel.getByRole('combobox', { name: 'agent' });
   await expect(agent.locator(`option[value="${FAKE_AGENT_ID}"]`)).toHaveCount(1);
   await agent.selectOption(FAKE_AGENT_ID);

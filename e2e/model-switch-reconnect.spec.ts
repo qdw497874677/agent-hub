@@ -2,34 +2,39 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { expect, test } from '@playwright/test';
 import { readHubLog, reservePort, spawnHub, stop } from '../apps/server/src/test-support/spawn.ts';
 
 // This Hub is independent of the Playwright webServer: only its DB survives the
 // process restart. The fake ACP worker is a real external worker process.
-for (const restart of ['hub', 'worker'] as const) test(`${restart} restart requires explicit exact-model verification before model switch`, async ({ page }) => {
+for (const restart of ['hub', 'worker'] as const) test(`${restart} restart observes original runtime before explicit model switch`, async ({ page }) => {
   test.setTimeout(150_000);
   const root = mkdtempSync(join(tmpdir(), 'ah-reconnect-'));
   const data = join(root, 'data');
   const gate = join(root, 'resume');
   const protocol = join(root, 'protocol.jsonl');
+  const lifecycle = join(root, 'runtime.jsonl');
   const proxy = join(root, 'fake-proxy.mjs');
   const log = join(root, 'hub.log');
   const ref = 'reconnect-native-ref';
   const port = await reservePort();
   const origin = `http://127.0.0.1:${port}`;
   const lines = (name: string) => existsSync(`${gate}.${name}`) ? readFileSync(`${gate}.${name}`, 'utf8').trim().split('\n') : [];
-  const calls = () => existsSync(protocol) ? readFileSync(protocol, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { method: string; sessionId?: string }) : [];
+  const calls = () => existsSync(protocol) ? readFileSync(protocol, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { method: string; sessionId?: string; value?: string }) : [];
+  const runtimeEvents = () => existsSync(lifecycle) ? readFileSync(lifecycle, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { event: string; pid: number }) : [];
   // Observe the actual ACP input, not merely events committed to the Hub.
-  // Record method/sessionId only, never prompts, credentials, or provider grants.
+  // Record method/sessionId and model writes only, never prompts or grants.
   writeFileSync(proxy, `import { spawn } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+appendFileSync(${JSON.stringify(lifecycle)}, JSON.stringify({ event: 'start', pid: process.pid }) + '\\n');
+process.on('exit', () => appendFileSync(${JSON.stringify(lifecycle)}, JSON.stringify({ event: 'exit', pid: process.pid }) + '\\n'));
 const child = spawn(process.execPath, process.argv.slice(2), { stdio: ['pipe', 'pipe', 'inherit'] });
 child.stdout.pipe(process.stdout);
 createInterface({ input: process.stdin }).on('line', line => {
   const msg = JSON.parse(line);
-  if (msg.method) appendFileSync(${JSON.stringify(protocol)}, JSON.stringify({ method: msg.method, sessionId: msg.params?.sessionId }) + '\\n');
+  if (msg.method) appendFileSync(${JSON.stringify(protocol)}, JSON.stringify({ method: msg.method, sessionId: msg.params?.sessionId, ...((msg.method === 'session/set_config_option' && msg.params?.configId === 'model') ? { value: msg.params.value } : msg.method === 'session/set_model' ? { value: msg.params?.modelId } : {}) }) + '\\n');
   child.stdin.write(line + '\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
@@ -94,13 +99,33 @@ child.on('exit', code => process.exit(code ?? 1));
     const startup = () => get<{ state: string }>(`${session}/startup`);
     const modelSwitch = () => get<{ state: string }>(`${session}/model-switch`);
     type Row = { id: string; agentSessionRef: string; workerId: string; workspaceId: string; model: string };
+    type Event = { event: { kind: string; delta?: string; deliveryId?: string; outcome?: string } };
+    const conversation = (items: Event[]) => items.filter(({ event }) => event.kind !== 'commands');
+    const snapshot = () => {
+      const db = new DatabaseSync(join(data, 'hub.db'), { readOnly: true });
+      try {
+        db.exec('BEGIN');
+        return {
+          session: db.prepare('SELECT * FROM sessions WHERE id=?').get(id),
+          journal: db.prepare('SELECT * FROM journal WHERE session_id=? ORDER BY seq').all(id),
+          resume: db.prepare('SELECT * FROM model_resume WHERE session_id=?').all(id)
+        };
+      } finally { db.exec('ROLLBACK'); db.close(); }
+    };
     await expect.poll(startup, { timeout: 40_000 }).toMatchObject({ state: 'ready' });
     await expect.poll(modelSwitch, { timeout: 40_000 }).toMatchObject({ state: 'available' });
     const before = await get<Row>(session);
     expect(before).toMatchObject({ id, agentSessionRef: ref, workerId, model });
+    expect(before.workspaceId).toBeTruthy();
     expect(lines('new')).toEqual([ref]);
-    const events = await get<unknown[]>(`${session}/events`);
-    const callsBeforeRestart = calls().filter(({ method }) => ['session/new', 'session/load', 'session/prompt'].includes(method));
+    const initialPrompt = await post<{ deliveryId: string }>(`${session}/prompt`, { text: 'please-report-effective-model' });
+    await expect.poll(async () => (await get<Event[]>(`${session}/events`)).some(({ event }) => event.kind === 'ended' && event.deliveryId === initialPrompt.deliveryId && event.outcome === 'done'), { timeout: 40_000 }).toBe(true);
+    const events = await get<Event[]>(`${session}/events`);
+    expect(events.some(({ event }) => event.kind === 'text' && event.delta === `effective-model:${model}`)).toBe(true);
+    const callsBeforeRestart = calls();
+    const runtimeBeforeRestart = runtimeEvents();
+    expect(runtimeBeforeRestart).toHaveLength(1);
+    expect(runtimeBeforeRestart[0]).toMatchObject({ event: 'start' });
     console.log(`before ${restart} restart: session=${id} worker=${workerId} ref=${ref} startup=ready model-switch=available log=${log}`);
 
     if (restart === 'hub') {
@@ -113,55 +138,74 @@ child.on('exit', code => process.exit(code ?? 1));
       worker = startWorker();
     }
     await expect.poll(workerOnline, { timeout: 40_000 }).toBe(true);
+    if (restart === 'hub') {
+      expect(worker.exitCode).toBeNull();
+      expect(worker.signalCode).toBeNull();
+      expect(runtimeEvents()).toEqual(runtimeBeforeRestart);
+      expect(() => process.kill(runtimeBeforeRestart[0]!.pid, 0)).not.toThrow();
+    }
+    const storeBeforeReads = snapshot();
+    const callsBeforeReads = calls();
+    expect(callsBeforeReads).toEqual(callsBeforeRestart);
+    const runtimeBeforeReads = runtimeEvents();
     const after = await get<Row>(session);
     expect(after).toMatchObject({ id, agentSessionRef: ref, workerId, workspaceId: before.workspaceId, model });
     const observedStartup = await startup();
     const observedSwitch = await modelSwitch();
     console.log(`after restart: session=${id} startup=${JSON.stringify(observedStartup)} model-switch=${JSON.stringify(observedSwitch)} new=${JSON.stringify(lines('new'))} loads=${JSON.stringify(lines('loads'))}`);
     expect(observedStartup).toEqual({ state: 'untracked' });
-    expect(observedSwitch).toMatchObject({ state: 'verification_required' });
+    expect(observedSwitch).toMatchObject({ state: restart === 'hub' ? 'available' : 'verification_required' });
     // Observation window: catch asynchronous work incorrectly triggered by GET.
     for (let i = 0; i < 3; i++) { await startup(); await modelSwitch(); }
     await page.waitForTimeout(1000);
     expect(lines('new')).toEqual([ref]);
     expect(lines('loads')).toEqual([]);
-    expect(calls().filter(({ method }) => ['session/new', 'session/load', 'session/prompt'].includes(method))).toEqual(callsBeforeRestart);
-    expect(await get<unknown[]>(`${session}/events`)).toEqual(events);
+    expect(calls()).toEqual(callsBeforeReads);
+    expect(runtimeEvents()).toEqual(runtimeBeforeReads);
+    expect(await get<Event[]>(`${session}/events`)).toEqual(events);
+    expect(snapshot()).toEqual(storeBeforeReads);
+    if (restart === 'hub') expect(() => process.kill(runtimeBeforeRestart[0]!.pid, 0)).not.toThrow();
 
     const request = (path: string, data: unknown) => page.request.post(`${origin}${path}`, { data, headers });
-    expect(await post(`${session}/model-switch`, { verify: true, expectedModel: before.model })).toMatchObject({ state: 'restarting' });
-    await expect.poll(() => lines('requested'), { timeout: 40_000 }).toEqual([model]);
-    expect(lines('loads').map((line) => JSON.parse(line))).toEqual([{ ref, injected: [model], grant: true }]);
-    expect(await modelSwitch()).toMatchObject({ state: 'restarting' });
-    expect(await get<Row>(session)).toMatchObject({ id, agentSessionRef: ref, workerId, workspaceId: before.workspaceId, model });
-    expect((await request(`${session}/prompt`, { text: 'must not enqueue during verification' })).ok()).toBe(false);
-    expect((await request(`${session}/options`, { optionId: 'model', value: 'fake/m2', confirm: true })).ok()).toBe(false);
-    expect((await request(`${session}/model-switch`, { model: 'fake/m2' })).ok()).toBe(false);
-    expect(await get<unknown[]>(`${session}/events`)).toEqual(events);
-    expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual([]);
-    writeFileSync(`${gate}.allow-1`, 'go\n');
-    await expect.poll(modelSwitch, { timeout: 40_000 }).toMatchObject({ state: 'available' });
-    const afterVerifyEvents = await get<Array<{ event: { kind: string; delta?: string; deliveryId?: string; outcome?: string } }>>(`${session}/events`);
-    const conversation = (items: typeof afterVerifyEvents) => items.filter(({ event }) => event.kind !== 'commands');
-    expect(conversation(afterVerifyEvents)).toEqual(conversation(events as typeof afterVerifyEvents));
+    if (restart === 'worker') {
+      expect(await post(`${session}/model-switch`, { verify: true, expectedModel: before.model })).toMatchObject({ state: 'restarting' });
+      await expect.poll(() => lines('requested'), { timeout: 40_000 }).toEqual([model]);
+      expect(lines('loads').map((line) => JSON.parse(line))).toEqual([{ ref, injected: [model], grant: true }]);
+      expect(await modelSwitch()).toMatchObject({ state: 'restarting' });
+      expect(await get<Row>(session)).toMatchObject({ id, agentSessionRef: ref, workerId, workspaceId: before.workspaceId, model });
+      expect((await request(`${session}/prompt`, { text: 'must not enqueue during verification' })).ok()).toBe(false);
+      expect((await request(`${session}/options`, { optionId: 'model', value: 'fake/m2', confirm: true })).ok()).toBe(false);
+      expect((await request(`${session}/model-switch`, { model: 'fake/m2' })).ok()).toBe(false);
+      expect(await get<Event[]>(`${session}/events`)).toEqual(events);
+      expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual(callsBeforeReads.filter(({ method }) => method === 'session/prompt'));
+      writeFileSync(`${gate}.allow-1`, 'go\n');
+      await expect.poll(modelSwitch, { timeout: 40_000 }).toMatchObject({ state: 'available' });
+      const afterVerifyEvents = await get<Event[]>(`${session}/events`);
+      expect(conversation(afterVerifyEvents)).toEqual(conversation(events));
+    }
 
     expect(await post(`${session}/model-switch`, { model: 'fake/m2' })).toMatchObject({ state: 'restarting' });
-    await expect.poll(() => lines('requested'), { timeout: 40_000 }).toEqual([model, 'fake/m2']);
-    expect(lines('loads').map((line) => JSON.parse(line))).toEqual([
+    await expect.poll(() => lines('requested'), { timeout: 40_000 }).toEqual(restart === 'worker' ? [model, 'fake/m2'] : ['fake/m2']);
+    expect(lines('loads').map((line) => JSON.parse(line))).toEqual(restart === 'worker' ? [
       { ref, injected: [model], grant: true }, { ref, injected: [], grant: false }
-    ]);
-    writeFileSync(`${gate}.allow-2`, 'go\n');
+    ] : [{ ref, injected: [], grant: false }]);
+    writeFileSync(`${gate}.allow-${restart === 'worker' ? 2 : 1}`, 'go\n');
     await expect.poll(modelSwitch, { timeout: 40_000 }).toMatchObject({ state: 'available' });
     expect(await get<Row>(session)).toMatchObject({ id, agentSessionRef: ref, workerId, workspaceId: before.workspaceId, model: 'fake/m2' });
-    expect(conversation(await get<typeof afterVerifyEvents>(`${session}/events`))).toEqual(conversation(events as typeof afterVerifyEvents));
-    expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual([]);
+    expect(conversation(await get<Event[]>(`${session}/events`))).toEqual(conversation(events));
+    expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual(callsBeforeReads.filter(({ method }) => method === 'session/prompt'));
+    expect(calls().filter(({ method }) => method === 'session/set_config_option' || method === 'session/set_model')).toEqual([
+      ...callsBeforeReads.filter(({ method }) => method === 'session/set_config_option' || method === 'session/set_model'),
+      ...(restart === 'worker' ? [{ method: 'session/set_config_option', sessionId: ref, value: model }] : []),
+      { method: 'session/set_config_option', sessionId: ref, value: 'fake/m2' }
+    ]);
     expect((await get<{ sessions: Row[] }>(`/api/projects/${project.id}/canvas`)).sessions.map((row) => row.id)).toEqual([id]);
     const { deliveryId } = await post<{ deliveryId: string }>(`${session}/prompt`, { text: 'please-report-effective-model' });
-    await expect.poll(async () => (await get<typeof afterVerifyEvents>(`${session}/events`)).some(({ event }) => event.kind === 'ended' && event.deliveryId === deliveryId && event.outcome === 'done'), { timeout: 40_000 }).toBe(true);
-    const finalEvents = await get<typeof afterVerifyEvents>(`${session}/events`);
-    expect(finalEvents.filter(({ event }) => event.kind === 'text').map(({ event }) => event.delta)).toEqual(['effective-model:fake/m2']);
+    await expect.poll(async () => (await get<Event[]>(`${session}/events`)).some(({ event }) => event.kind === 'ended' && event.deliveryId === deliveryId && event.outcome === 'done'), { timeout: 40_000 }).toBe(true);
+    const finalEvents = await get<Event[]>(`${session}/events`);
+    expect(finalEvents.filter(({ event }) => event.kind === 'text').map(({ event }) => event.delta)).toEqual([`effective-model:${model}`, 'effective-model:fake/m2']);
     expect(lines('new')).toEqual([ref]);
-    expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual([{ method: 'session/prompt', sessionId: ref }]);
+    expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual([{ method: 'session/prompt', sessionId: ref }, { method: 'session/prompt', sessionId: ref }]);
   } catch (error) {
     console.error(`isolated Hub log (${log}):\n${readHubLog(log)}`);
     throw error;

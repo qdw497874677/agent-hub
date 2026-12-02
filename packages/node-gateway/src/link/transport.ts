@@ -12,6 +12,7 @@ import {
   WORKER_CAPABILITY_SESSION_START_NATIVE_REF,
   WORKER_CAPABILITY_MODEL_RESUME_V1,
   WORKER_CAPABILITY_MODEL_REVERIFY_V2,
+  WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
   WORKER_CAPABILITY_OPTION_RECEIPT,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1,
@@ -261,6 +262,7 @@ export function installTransport(ctx: LinkCtx): Transport {
       const trial = options.trialUpdate?.() ?? null;
       const branchAttemptAgents = options.runtimes.filter((runtime) => typeof runtime.startBranchAttempt === 'function' && allowsFor(runtime.descriptor.capabilities, 'branch_at_turn')).map((runtime) => runtime.descriptor.id);
       // hello 必须是第一帧：先于补发的积压事件，server 才知道这些事件是谁的。
+      handlers?.captureHello();
       current.send(
         JSON.stringify({
           type: 'hello',
@@ -286,6 +288,7 @@ export function installTransport(ctx: LinkCtx): Transport {
             WORKER_CAPABILITY_SESSION_START_NATIVE_REF,
             WORKER_CAPABILITY_MODEL_RESUME_V1,
             WORKER_CAPABILITY_MODEL_REVERIFY_V2,
+            WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
             WORKER_CAPABILITY_OPTION_RECEIPT,
             WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
             ...(options.workdirTerminal ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_V1] : []),

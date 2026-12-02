@@ -371,9 +371,17 @@ class AcpSession implements RuntimeSession {
 
   /** agent 没有 configOptions、只报老式 models/modes（Hermes）：改值走 set_model / set_mode。 */
   private legacy = false;
+  // Only raw ACP reports can attest the current model, never codec projections,
+  // aliases, retained options, or requested values.
+  private reportedModel: string | null = null;
+
+  reportedModelCurrent(): string | null {
+    return this.reportedModel;
+  }
 
   /** session/new|load 的响应：优先 configOptions，没有就读老式 models/modes。 */
   private setReported(session: Json): void {
+    this.reportedModel = null;
     if (Array.isArray(session['configOptions']) && (session['configOptions'] as unknown[]).length > 0) {
       this.setOptions(session['configOptions']);
       return;
@@ -385,6 +393,16 @@ class AcpSession implements RuntimeSession {
   }
 
   private setOptions(raw: unknown): void {
+    this.reportedModel = null;
+    if (this.config.id === 'opencode' && Array.isArray(raw)) {
+      const models = raw.filter((option): option is Json => !!option && typeof option === 'object'
+        && ((option as Json)['category'] === 'model' || ((option as Json)['id'] ?? (option as Json)['configId']) === 'model'));
+      const model = models[0];
+      if (models.length === 1 && model && (model['id'] ?? model['configId']) === 'model'
+        && model['category'] === 'model' && model['type'] === 'select' && typeof model['currentValue'] === 'string') {
+        this.reportedModel = model['currentValue'];
+      }
+    }
     const base = mapAcpOptions(raw, this.config.optionOverrides);
     if (base.length === 0) return;
     let options = base;
@@ -616,6 +634,7 @@ class AcpSession implements RuntimeSession {
   }
 
   async changeOption(id: string, value: string | boolean, requireExactModel = false): Promise<Result<readonly RuntimeOption[], DomainError>> {
+    this.reportedModel = null;
     const agentValue = this.config.optionValue ? this.config.optionValue(id, value) : value;
     if (requireExactModel && (this.legacy || agentValue !== value)) {
       return { ok: false, error: unavailable('ACP cannot attest the exact resumed model') };

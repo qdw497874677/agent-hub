@@ -100,7 +100,7 @@ test('不下载仓库：空的临时目录，会话照常聊天（桌面 + 手�
     await expect(dialog.getByTestId('ws-advanced').getByTestId('ws-new-empty')).toHaveCount(0);
     // 选假 ACP 后，如果已经选了别的机器，需明确切换到提供它的机器。
     if (!(await dialog.locator('#derive-agent').isVisible())) {
-      await dialog.getByTestId('derive-agent-section').locator('summary').click();
+      await dialog.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).click();
     }
     await dialog.locator('#derive-agent').selectOption(AGENT_ID);
     const switchMachine = dialog.getByTestId('machine-select-alternative');
@@ -240,7 +240,7 @@ for (const width of [1280, 390]) {
         const dialogForMachine = async () => {
           const dialog = await openDialog(page, project.id);
           if (!(await dialog.locator('#derive-agent').isVisible())) {
-            await dialog.getByTestId('derive-agent-section').locator('summary').click();
+            await dialog.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).click();
           }
           await dialog.locator('#derive-agent').selectOption(AGENT_ID);
           const alternative = dialog.getByTestId('machine-select-alternative');

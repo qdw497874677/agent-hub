@@ -31,6 +31,7 @@ export const WORKER_CAPABILITY_SESSION_START_NATIVE_REF = 'session_start_native_
 export const WORKER_CAPABILITY_MODEL_RESUME_V1 = 'model_resume_v1';
 export const WORKER_CAPABILITY_MODEL_REVERIFY_V1 = 'model_reverify_v1';
 export const WORKER_CAPABILITY_MODEL_REVERIFY_V2 = 'model_reverify_v2';
+export const WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1 = 'model_live_inspect_v1';
 export const WORKER_CAPABILITY_OPTION_RECEIPT = 'option_receipt';
 export const WORKER_CAPABILITY_WORKDIR_TERMINAL_V1 = 'workdir_terminal_v1';
 export const WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1 = 'workdir_terminal_managed_v1';
@@ -129,6 +130,10 @@ export const branchAgentSessionRefSchema = z.string().refine(
   (ref) => ref.trim().length > 0 && ref.trim().toLowerCase() !== 'pending' && new TextEncoder().encode(ref).length <= 512,
   'invalid attested agent session ref'
 );
+export const sessionStartModelCurrentSchema = z.string().refine(
+  (model) => model.trim().length > 0 && new TextEncoder().encode(model).length <= 2048,
+  'invalid attested current model'
+);
 
 // Ready reports are optional proof, not a second unbounded options channel.
 const readyText = z.string().max(2048);
@@ -151,7 +156,7 @@ export const sessionStartReadyOptionsSchema = z.array(z.object({
 
 const startResultBase = { type: z.literal('session_start_result'), sessionId: id, startAttemptId: startAttemptIdSchema, reason: z.enum(['runtime', 'configuration']).optional() };
 export const workerSessionStartResultSchema = z.discriminatedUnion('state', [
-  z.object({ ...startResultBase, state: z.literal('ready'), agentSessionRef: branchAgentSessionRefSchema.optional(), options: sessionStartReadyOptionsSchema.optional(), modelResume: z.string().min(1).max(2048).optional() }),
+  z.object({ ...startResultBase, state: z.literal('ready'), agentSessionRef: branchAgentSessionRefSchema.optional(), options: sessionStartReadyOptionsSchema.optional(), modelResume: z.string().min(1).max(2048).optional(), modelCurrent: z.unknown().transform((value) => { if (value === undefined) return undefined; const parsed = sessionStartModelCurrentSchema.safeParse(value); return parsed.success ? parsed.data : null; }).optional() }),
   z.object({ ...startResultBase, state: z.literal('failed') }),
   z.object({ ...startResultBase, state: z.literal('ended') })
 ]);

@@ -23,8 +23,17 @@ export const modelResumePrepare = method('session.model_resume_prepare', 'sessio
   phase: z.enum(['reserve', 'cutover']), sessionId: z.string().min(1),
   attemptId: z.string().min(1).max(128), agentId: z.literal('opencode'),
   workspaceRoot: z.string().min(1), agentSessionRef: z.string().min(1).max(2048),
-  model: z.string().min(1).max(2048)
+  model: z.string().min(1).max(2048),
+  expectedLiveModelResume: z.union([z.object({ generation: z.string().min(1).max(128), model: z.string().min(1).max(2048) }).strict(), z.object({ absent: z.literal(true) }).strict()]).optional()
 }), z.object({ accepted: z.literal(true) }));
+
+/** Read-only proof of an already running OpenCode session. */
+export const modelResumeInspect = method('session.model_resume_inspect', 'sessions', z.object({
+  sessionId: z.string().min(1), workspaceRoot: z.string().min(1), agentSessionRef: z.string().min(1).max(2048), model: z.string().min(1).max(2048)
+}), z.discriminatedUnion('state', [
+  z.object({ state: z.literal('matched'), generation: z.string().min(1).max(128) }),
+  z.object({ state: z.enum(['absent', 'busy', 'unverified', 'mismatch']) })
+]));
 
 /**
  * 私有 HTTPS 仓库的鉴权头（`Authorization: Basic …`）：hub 从密钥箱解出来、只交给那台机器的 git。

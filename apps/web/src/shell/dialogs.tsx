@@ -25,7 +25,7 @@ import { WorkspaceChooser, choiceReady, longLivedRequest, repoName, useWorkspace
 import { shortPath, workspaceName } from '../atoms/workspace-format.ts';
 import { harnessReason } from './harness.tsx';
 import { Icon } from '../atoms/icons.tsx';
-import { agentNote, canSelectMachine, emptyModelOption, hubCovers, machineAvailability, startHint } from './harness-gate.ts';
+import { agentNote, canSelectMachine, emptyModelOption, hubCovers, machineAvailability, machineSelectable, startBlockReason, startHint } from './harness-gate.ts';
 import { ModelPicker } from '../atoms/model-picker.tsx';
 import { useNarrow } from './device.ts';
 import { AgentProfilesDialog } from './agent-profiles-dialog.tsx';
@@ -33,6 +33,8 @@ import { cloneErrorHint } from '../surfaces/workbench/project-repos.ts';
 import { groupStateNote, memberStateLabel, failedGroupIdFromWorkspaces, type WorkspaceGroupView } from '../surfaces/workbench/workspace-group.ts';
 import { defaultAgent, verifiedAgent } from './derive-default-agent.ts';
 import { WorktreeCreation } from '../surfaces/workbench/worktree-creation.tsx';
+import { LaunchButton, launchField } from '../ui/launch-form.tsx';
+import { Collapsible } from '@base-ui/react/collapsible';
 
 /** 两个创建对话框：新建任务、从任务派生会话。窄屏下撑满宽度（留 12px 边）。 */
 export function NewTaskDialog({
@@ -256,6 +258,8 @@ export function DeriveDialog({
   // 手机顶上那张「给谁开、在哪开」的摘要；桌面上不渲染（md:hidden）
   const taskTitle = canvas.tasks.find((task) => task.id === taskId)?.title ?? '这条任务';
   const agentLabel = agent?.label ?? (agentId === '' ? '还没选 agent' : agentId);
+  const runtimeReady = machine !== null && machineSelectable(workers.byId(machine), agentId, hubProtocols) && startBlockReason(workers.byId(machine), agentId, model, selectedHub?.protocol ?? null) === null;
+  const summaryModel = model === '' ? (runtimeReady ? emptyModel ?? '还没选模型' : '还没选模型') : runtimeReady && offered.models.includes(model) ? model : '所选模型尚未确认可用';
   const machineLabel = machine === null ? '还没选机器' : (workers.byId(machine)?.label ?? '这台机器');
   // 底部复核行：这次会开在哪（机器 / 目录），用什么（agent / 模型）。和上面的选择重复一点，
   // 但它是常驻在按钮边上的那一行——滚下去改完目录不用再翻回去确认。
@@ -473,22 +477,22 @@ export function DeriveDialog({
               {hint ?? '预设的模型在当前机器上不可用，换一个模型或预设'}
             </p>
           ) : (
-            <div data-testid="derive-review" className="flex flex-col gap-0.5 md:hidden">
+            <div data-testid="derive-review" className="flex flex-col gap-0.5">
               <p className="truncate text-meta text-secondary" title={`${machineLabel} · ${workspaceSummary}`}>
                 {machineLabel} · {workspaceSummary}
               </p>
-              <p className="truncate text-meta text-tertiary" title={`${agentLabel} · ${model === '' ? '还没选模型' : model}`}>
-                {agentLabel} · {model === '' ? '还没选模型' : model}
+              <p className="truncate text-meta text-tertiary" title={`${agentLabel} · ${summaryModel}`}>
+                {agentLabel} · {summaryModel}
               </p>
             </div>
           )}
           <div className="flex justify-end gap-2">
-            <button type="button" className={SECONDARY_BUTTON} onClick={onDone}>
+            <LaunchButton onClick={onDone}>
               取消
-            </button>
-            <button type="button" className={PRIMARY_BUTTON} disabled={hint !== null || profileModelUnavailable || derive.isPending || groupFailed || worktreeOpen} onClick={() => derive.mutate()}>
+            </LaunchButton>
+            <LaunchButton primary disabled={hint !== null || profileModelUnavailable || derive.isPending || groupFailed || worktreeOpen} onClick={() => derive.mutate()}>
               {derive.isPending ? (phase === 'starting' ? '启动中…' : '准备中…') : derive.error ? '重试' : '开始'}
-            </button>
+            </LaunchButton>
           </div>
         </div>
       }
@@ -502,7 +506,8 @@ export function DeriveDialog({
           <p className="mt-0.5 line-clamp-2 text-body text-primary">{taskTitle}</p>
           <p className="mt-0.5 truncate text-meta text-tertiary">{canvas.project.name}</p>
         </section>
-        <div data-testid="derive-workspace-region" className="max-md:order-5">
+        <div data-testid="derive-workspace-region" className="mb-3 min-w-0 rounded-control border border-hair bg-panel p-3 max-md:order-5 pointer-coarse:[&_button]:min-h-[44px] pointer-coarse:[&_summary]:min-h-[44px] pointer-coarse:[&_select]:min-h-[44px]">
+          <h2 className="mb-2 text-sub font-semibold text-primary">工作位置</h2>
           {agentId === '' ? (
             availability.kind === 'all-offline' ? (
               <div data-testid="machine-availability" data-kind="all-offline" aria-live="polite" className="mb-3 border-l-2 border-rust pl-2 text-meta text-secondary">
@@ -581,13 +586,13 @@ export function DeriveDialog({
         <div className="mb-3 max-md:order-6">
           <div className="mb-1 flex items-center justify-between gap-2">
             <label className="block text-meta text-secondary" htmlFor="derive-profile">启动预设（可选）</label>
-            <button type="button" className="text-meta text-link underline-offset-2 hover:underline" onClick={() => setProfilesOpen(true)}>
+            <button type="button" className="min-h-[44px] text-meta text-link underline-offset-2 hover:underline md:pointer-fine:min-h-[30px]" onClick={() => setProfilesOpen(true)}>
               管理
             </button>
           </div>
           <select
             id="derive-profile"
-            className={INPUT}
+            className={launchField}
             value={profileId}
             onChange={(event) => {
               const next = event.target.value;
@@ -620,30 +625,30 @@ export function DeriveDialog({
             </p>
           ) : null}
         </div>
-        <details
+        <Collapsible.Root
           data-testid="derive-agent-section"
-          className="group max-md:order-7 max-md:mb-3 max-md:rounded-md max-md:border max-md:border-hair"
+          className="group mb-3 min-w-0 rounded-control border border-hair bg-panel max-md:order-7"
           open={narrow ? agentSectionOpen : true}
-          onToggle={(event) => {
-            if (narrow) setAgentSectionOpen(event.currentTarget.open);
-          }}
+          onOpenChange={setAgentSectionOpen}
         >
-          <summary className="hidden min-h-[44px] cursor-pointer list-none items-center justify-between gap-2 px-3 max-md:flex [&::-webkit-details-marker]:hidden">
+          <Collapsible.Trigger className="hidden min-h-[44px] w-full items-center justify-between gap-2 px-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring max-md:flex">
             <span className="shrink-0 text-body text-primary">agent 与模型</span>
             <span className="flex min-w-0 items-center gap-1">
               <span className="truncate text-meta text-tertiary">
-                {agentLabel} · {model === '' ? '还没选模型' : model}
+                {agentLabel} · {summaryModel}
               </span>
-              <Icon name="chevron-down" size={14} className="shrink-0 text-tertiary transition-transform group-open:rotate-180" />
+              <Icon name="chevron-down" size={14} className={`shrink-0 text-tertiary transition-transform ${agentSectionOpen ? 'rotate-180' : ''}`} />
             </span>
-          </summary>
-        <div className="mb-4 grid grid-cols-1 gap-x-3 sm:grid-cols-2 max-md:mb-0 max-md:px-3 max-md:pb-3">
+          </Collapsible.Trigger>
+        <Collapsible.Panel>
+        <h2 className="hidden px-3 pt-3 text-sub font-semibold text-primary md:block">运行配置</h2>
+        <div className="grid grid-cols-1 gap-x-3 px-3 pb-3 pt-3 sm:grid-cols-2 max-md:pt-0">
         <div>
         <label className="mb-1 block text-meta text-secondary" htmlFor="derive-agent">agent</label>
         <select
           id="derive-agent"
           ref={agentPicker}
-          className={`mb-3 ${INPUT}`}
+          className={`mb-3 ${launchField}`}
           value={agentId}
           onChange={(event) => {
             setAgentTouched(true);
@@ -672,7 +677,7 @@ export function DeriveDialog({
         {/* 和输入框、Bot 设置同一个选择器：按提供方分组、可搜索；不替人选，空着就写「选择模型…」 */}
         <ModelPicker
           id="derive-model"
-          className={`mb-3 ${INPUT}`}
+          className={`mb-3 ${launchField}`}
           scope={agentId}
           value={model}
           disabled={offered.models.length === 0}
@@ -691,7 +696,8 @@ export function DeriveDialog({
           </p>
         )}
         </div>
-        </details>
+        </Collapsible.Panel>
+        </Collapsible.Root>
         {/* 资产：这一趟要带哪些技能 / 指令 / MCP（默认全选，取消即不带）。手机上换行不横向滚。 */}
         <details
           data-testid="derive-assets-section"

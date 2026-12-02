@@ -21,6 +21,8 @@ import {
   WORKER_CAPABILITY_SESSION_START_NATIVE_REF,
   WORKER_CAPABILITY_MODEL_RESUME_V1,
   WORKER_CAPABILITY_MODEL_REVERIFY_V2,
+  WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
+  modelResumeInspect,
   modelResumePrepare,
   branchAgentSessionRefSchema,
   WORKER_CAPABILITY_OPTION_RECEIPT,
@@ -133,7 +135,7 @@ export interface SessionStartMetadata {
   readonly connectionId: string;
   readonly isCurrent: () => boolean;
   /** Only present on an accepted keyed ready report, never on unkeyed callbacks. */
-  readonly ready?: { readonly agentSessionRef?: string; readonly options?: readonly RuntimeOption[]; readonly modelResume?: string };
+  readonly ready?: { readonly agentSessionRef?: string; readonly options?: readonly RuntimeOption[]; readonly modelResume?: string; readonly modelCurrent?: string | null };
 }
 
 export interface GatewayHooks {
@@ -336,6 +338,8 @@ interface Registered {
   sessionStartNativeRef: boolean;
   modelResume: boolean;
   modelReverify: boolean;
+  modelLiveInspect: boolean;
+  helloSessions: Set<string>;
   optionReceipt: boolean;
   branchAttempt: boolean;
   branchAttemptAgents: Set<string>;
@@ -583,6 +587,27 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     const entry = online(workerId);
     return entry?.modelResume && (!requireReverify || entry.modelReverify) ? sessionStartConnection(workerId) : null;
   }
+  function sessionModelResumeInspectionConnection(workerId: string): string | null {
+    return online(workerId)?.modelLiveInspect ? sessionModelResumeConnection(workerId, true) : null;
+  }
+  async function inspectModelResume(input: { sessionId: SessionId; workerId: string; connectionId: string; workspaceRoot: string; agentSessionRef: string; model: string }): Promise<Result<{ state: 'matched'; generation: string } | { state: 'absent' | 'busy' | 'unverified' | 'mismatch' }, DomainError>> {
+    const { sessionId, workerId, connectionId, workspaceRoot, agentSessionRef, model } = input;
+    const entry = online(workerId);
+    if (!entry?.socket || !entry.channel || sessionModelResumeInspectionConnection(workerId) !== connectionId)
+      return { ok: false, error: conflict('Worker does not support live model inspection on the expected connection') };
+    if (sessionStartReadiness(sessionId, workerId).state !== 'untracked')
+      return { ok: false, error: conflict('Session is not untracked') };
+    const socket = entry.socket, channel = entry.channel, start = starts.get(sessionId), previousPlacement = placement.get(sessionId);
+    const outcome = await channel.request(modelResumeInspect, { sessionId, workspaceRoot, agentSessionRef, model }, { timeoutMs: 15_000 });
+    if (registry.get(workerId) !== entry || entry.socket !== socket || entry.channel !== channel || socket.readyState !== WebSocket.OPEN
+      || sessionModelResumeInspectionConnection(workerId) !== connectionId || starts.get(sessionId) !== start
+      || placement.get(sessionId) !== previousPlacement || sessionStartReadiness(sessionId, workerId).state !== 'untracked')
+      return { ok: false, error: conflict('Worker or session changed during model inspection') };
+    if (!outcome.ok) return { ok: false, error: unavailable(outcome.error.message) };
+    if ((outcome.value.state === 'matched' || outcome.value.state === 'mismatch') && (previousPlacement !== workerId || !entry.helloSessions.has(sessionId)))
+      return { ok: true, value: { state: 'unverified' } };
+    return { ok: true, value: outcome.value };
+  }
   async function prepareModelResume(command: Extract<WorkerCommand, { kind: 'start_session' }>, phase: 'reserve' | 'cutover'): Promise<Result<void, DomainError>> {
     const { workerId, startAttemptId, expectedStartConnectionId, resume, agentId, workspaceRoot } = command;
     const model = command.options['model'];
@@ -592,7 +617,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       || typeof model !== 'string' || !model.trim() || model.length > 2048 || !workspaceRoot)
       return { ok: false, error: invalid('Invalid model resume preparation') };
     const entry = online(workerId);
-    if (!entry?.socket || !entry.channel || sessionModelResumeConnection(workerId, true) !== expectedStartConnectionId)
+    if (!entry?.socket || !entry.channel || sessionModelResumeConnection(workerId, true) !== expectedStartConnectionId
+      || (command.expectedLiveModelResume && sessionModelResumeInspectionConnection(workerId) !== expectedStartConnectionId))
       return { ok: false, error: conflict('Worker does not support model resume preparation on the expected connection') };
     const readiness = sessionStartReadiness(command.sessionId, workerId);
     const start = starts.get(command.sessionId);
@@ -602,7 +628,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     if (readiness.state !== 'ready' && readiness.state !== 'untracked' && !recoveringStrict)
       return { ok: false, error: conflict('Session is not ready for model resume preparation') };
     const socket = entry.socket, channel = entry.channel, previousPlacement = placement.get(command.sessionId), previousState = start?.state;
-    const outcome = await channel.request(modelResumePrepare, { phase, sessionId: command.sessionId, attemptId: startAttemptId, agentId: 'opencode', workspaceRoot, agentSessionRef: resume.agentSessionRef, model }, { timeoutMs: 15_000 });
+    const outcome = await channel.request(modelResumePrepare, { phase, sessionId: command.sessionId, attemptId: startAttemptId, agentId: 'opencode', workspaceRoot, agentSessionRef: resume.agentSessionRef, model, ...(command.expectedLiveModelResume ? { expectedLiveModelResume: command.expectedLiveModelResume } : {}) }, { timeoutMs: 15_000 });
     if (registry.get(workerId) !== entry || entry.socket !== socket || entry.channel !== channel || socket.readyState !== WebSocket.OPEN
       || sessionModelResumeConnection(workerId, true) !== expectedStartConnectionId || starts.get(command.sessionId) !== start
       || placement.get(command.sessionId) !== previousPlacement || start?.state !== previousState)
@@ -1303,6 +1329,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           sessionStartNativeRef: frame.capabilities?.includes(WORKER_CAPABILITY_SESSION_START_NATIVE_REF) === true,
           modelResume: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_RESUME_V1) === true,
           modelReverify: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_REVERIFY_V2) === true,
+          modelLiveInspect: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1) === true,
+          helloSessions: new Set(frame.sessions),
           optionReceipt: frame.capabilities?.includes(WORKER_CAPABILITY_OPTION_RECEIPT) === true,
           branchAttempt: frame.capabilities?.includes(WORKER_CAPABILITY_BRANCH_ATTEMPT) === true,
           branchAttemptAgents: new Set(frame.branchAttemptAgents ?? []),
@@ -1548,7 +1576,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
             ready: {
               ...(frame.agentSessionRef === undefined ? {} : { agentSessionRef: frame.agentSessionRef }),
               ...(frame.options === undefined ? {} : { options: frame.options }),
-              ...(start.modelResume && frame.modelResume !== undefined ? { modelResume: frame.modelResume } : {})
+              ...(start.modelResume && frame.modelResume !== undefined ? { modelResume: frame.modelResume } : {}),
+              ...(!start.modelResume && frame.modelCurrent !== undefined ? { modelCurrent: frame.modelCurrent } : {})
             }
           }
           : metadata);
@@ -1831,6 +1860,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   const gateway: NodeGateway = {
     sessionStartConnection,
     sessionModelResumeConnection,
+    sessionModelResumeInspectionConnection,
+    inspectModelResume,
     prepareModelResume,
     acceptModelResume,
     sessionStartReadiness,

@@ -31,7 +31,7 @@ test(`${viewport.name}：通用模型选择器只更改表单，不派生会话`
     await page.locator('.react-flow__node-task').filter({ hasText: '选模型不启动' }).getByRole('button', { name: '＋ 会话' }).click();
     const dialog = page.getByRole('dialog', { name: '开始会话' });
     const agent = dialog.locator('#derive-agent');
-    if (!(await agent.isVisible())) await dialog.getByTestId('derive-agent-section').locator('summary').click();
+    if (!(await agent.isVisible())) await dialog.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).click();
     await agent.selectOption(FAKE_AGENT_ID);
     const trigger = dialog.locator('#derive-model');
     await expect(trigger).toBeEnabled();

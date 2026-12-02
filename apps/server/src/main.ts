@@ -332,6 +332,8 @@ const deps: Deps = {
     sessionStartReadiness: startReadiness,
     sessionStartConnection: (workerId) => serverGateway?.gateway.sessionStartConnection?.(workerId) ?? null,
     sessionModelResumeConnection: (workerId, requireReverify) => serverGateway?.gateway.sessionModelResumeConnection?.(workerId, requireReverify) ?? null,
+    sessionModelResumeInspectionConnection: (workerId) => serverGateway?.gateway.sessionModelResumeInspectionConnection?.(workerId) ?? null,
+    inspectModelResume: async (input) => serverGateway?.gateway.inspectModelResume?.(input) ?? err(unavailable('Worker 不支持只读核验原会话')),
     prepareModelResume: async (command, phase) => serverGateway?.gateway.prepareModelResume?.(command, phase) ?? err(unavailable('Worker 不支持验证原会话')),
     acceptModelResume: (sessionId, workerId, attemptId, connectionId) => serverGateway?.gateway.acceptModelResume?.(sessionId, workerId, attemptId, connectionId) ?? false,
     retrySessionStart: (sessionId, workerId) => {

@@ -27,6 +27,7 @@ export function PickerPanel({ current, currentModel, next, alternatives, catalog
   const notice = emptyCatalogWarning ?? scope.notice ?? (browsingCurrent && next
     ? { text: next.text, detail: next.target, warning: true }
     : catalogNotice);
+  const sourceNotices = [...new Set(rows.map((row) => row.sourceNotice).filter((text): text is string => !!text))];
 
   useLayoutEffect(() => { if (list.current) list.current.scrollTop = 0; }, [filter, scope.id]);
 
@@ -78,6 +79,8 @@ export function PickerPanel({ current, currentModel, next, alternatives, catalog
             <span className="line-clamp-2 [overflow-wrap:anywhere]">{notice.text}{notice.detail ? `：${notice.detail}` : ''}</span>
           </span> : null}
         </div>
+        {sourceNotices.map((text) => <div key={text} role="status" data-testid="session-model-source-notice"
+          className="shrink-0 border-b border-hair bg-warning-bg px-2 py-1 text-meta text-warning [overflow-wrap:anywhere]">{text}</div>)}
         <ComboboxList ref={list} aria-label={`${scope.label} 的模型`} data-testid="session-model-list" className="p-1">
           <ComboboxCollection>{(row: SessionModelRow) => {
             const selected = isCurrent(row);

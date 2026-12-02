@@ -67,8 +67,8 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
       await expect.poll(async () => picker.locator(`option[value="${ids[0]}"]`).isDisabled(), { timeout: 15_000 }).toBe(false);
       await expect(picker).toHaveValue(ids[1]!);
       await expect(workspace).toHaveAttribute('aria-checked', 'true');
-      if (viewport.width < 768 && (await dialog.getByTestId('derive-agent-section').getAttribute('open')) === null) {
-        await dialog.getByTestId('derive-agent-section').locator('summary').click();
+      if (viewport.width < 768 && (await dialog.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).getAttribute('aria-expanded')) === 'false') {
+        await dialog.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).click();
       }
       await picker.selectOption(ids[0]!);
       await expect(picker).toHaveValue(ids[0]!);
@@ -138,7 +138,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
       await expect(workspace).toContainText('原机器');
       await expect(dialog.getByRole('button', { name: '开始', exact: true })).toBeEnabled();
       const section = dialog.getByTestId('derive-agent-section');
-      if ((await section.getAttribute('open')) === null) await section.locator('summary').click();
+      if (!(await picker.isVisible())) await section.getByRole('button', { name: /agent 与模型/ }).click();
       await picker.selectOption(ids[1]!);
       await expect(dialog.getByTestId('machine-selected-incompatible')).toContainText('原机器');
       await expect(workspace).toContainText('原机器');

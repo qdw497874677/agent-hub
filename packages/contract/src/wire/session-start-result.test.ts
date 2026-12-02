@@ -16,3 +16,14 @@ test('keyed ready proof is optional, bounded and absent on non-ready frames', ()
   assert.deepEqual(workerToServerSchema.parse({ ...base, state: 'failed', agentSessionRef: 'native', options: [option] }), { ...base, state: 'failed' });
   assert.deepEqual(workerToServerSchema.parse({ ...base, state: 'ended', agentSessionRef: 'native', options: [option] }), { ...base, state: 'ended' });
 });
+
+test('current model sentinel distinguishes legacy absence from invalid supplied proof', () => {
+  const ready = { type: 'session_start_result', sessionId: 's', startAttemptId: 'a', state: 'ready' };
+  assert.deepEqual(workerToServerSchema.parse(ready), ready);
+  for (const modelCurrent of [null, '', '  ', '界'.repeat(683), 42, {}, []]) {
+    assert.deepEqual(workerToServerSchema.parse({ ...ready, modelCurrent }), { ...ready, modelCurrent: null });
+  }
+  for (const modelCurrent of ['actual/model', '界'.repeat(682), 'x'.repeat(2048)]) {
+    assert.deepEqual(workerToServerSchema.parse({ ...ready, modelCurrent }), { ...ready, modelCurrent });
+  }
+});

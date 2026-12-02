@@ -152,7 +152,13 @@ for (const width of [1280, 390]) {
         await page.getByTestId('session-tab-new-session').click();
         const dialog = page.getByTestId('session-tab-create');
         await dialog.getByTestId('session-tab-create-confirm').click();
-        await expect(dialog).toContainText('创建结果待确认');
+        const alert = dialog.getByRole('alert');
+        await expect(alert).toContainText('创建结果待确认');
+        const alertBox = await alert.boundingBox();
+        const viewport = page.viewportSize()!;
+        expect(alertBox).not.toBeNull();
+        expect(alertBox!.y).toBeGreaterThanOrEqual(0);
+        expect(alertBox!.y + alertBox!.height).toBeLessThanOrEqual(viewport.height);
         await expect(dialog.getByTestId('session-tab-create-confirm')).toBeDisabled();
         await expect(page).toHaveURL(new RegExp(`/focus/${first.id}$`));
         await expect(composer).toHaveValue(draft);

@@ -80,7 +80,7 @@ test('任务侧栏和画布打开同一开始会话流程，手机可直接创�
     await menu.click();
     await page.getByTestId('nav-sheet').getByRole('button', { name: `为${TITLE}开始会话` }).click();
     await expect(dialog).toBeVisible();
-    if (!(await dialog.locator('#derive-agent').isVisible())) await dialog.getByTestId('derive-agent-section').locator('summary').click();
+    if (!(await dialog.locator('#derive-agent').isVisible())) await dialog.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).click();
     await dialog.locator('#derive-agent').selectOption(AGENT);
     const machine = dialog.getByRole('radiogroup', { name: '机器' }).getByRole('radio', { name: workerLabel!, exact: false });
     await expect(machine).toBeEnabled();

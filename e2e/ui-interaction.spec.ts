@@ -68,7 +68,7 @@ test('派生对话框：不重新选模型，模型框显示与「开始」是�
     const dialog = page.getByRole('dialog', { name: '开始会话' });
     await expect(dialog).toBeVisible();
     const agent = dialog.locator('#derive-agent');
-    if (!(await agent.isVisible())) await dialog.getByTestId('derive-agent-section').locator('summary').click();
+    if (!(await agent.isVisible())) await dialog.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).click();
     await agent.selectOption(agentId);
     // 唯一兼容机器会自动选中，重复运行时不依赖前一个用例留下的机器。
     await expect(dialog.getByTestId('derive-workspace-region').getByText(worker!.label, { exact: true })).toBeVisible();

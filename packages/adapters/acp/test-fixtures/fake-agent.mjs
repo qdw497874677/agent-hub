@@ -52,10 +52,16 @@ const SESSION_REF = sessionRefFlag >= 0 ? process.argv[sessionRefFlag + 1] : 's1
 // processes that actually received its grant. Never record the token itself.
 const resumeGateFlag = process.argv.indexOf('--model-resume-gate');
 const RESUME_GATE = resumeGateFlag >= 0 ? process.argv[resumeGateFlag + 1] : null;
+// Opt-in boundary fixture: total choices include the single injected Hub model.
+const catalogSizeFlag = process.argv.indexOf('--model-catalog-size');
+const CATALOG_SIZE = catalogSizeFlag >= 0 ? Number(process.argv[catalogSizeFlag + 1]) : 0;
 const resumeConfig = RESUME_GATE ? JSON.parse(process.env.OPENCODE_CONFIG_CONTENT ?? '{}') : {};
 const injected = Object.entries({ ...resumeConfig.provider, ...resumeConfig.providers })
   .flatMap(([id, provider]) => id.startsWith('hub-') ? Object.keys(provider.models ?? {}).map((model) => `${id}/${model}`) : []);
-const resumeOptions = ['fake/m1', 'fake/m2', ...injected];
+const nativeOptions = CATALOG_SIZE >= 3
+  ? ['fake/m1', 'fake/m2', ...Array.from({ length: CATALOG_SIZE - 3 }, (_, i) => `fake/extra-${i}`)]
+  : ['fake/m1', 'fake/m2'];
+const resumeOptions = [...nativeOptions, ...injected];
 let resumeLoad = 0;
 
 let model = 'a';
@@ -102,6 +108,9 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     say(pendingPromptSession, `perm:${msg.result.outcome.optionId}`);
     send({ id: pendingPrompt, result: { stopReason: 'end_turn' } });
     return;
+  }
+  if (RESUME_GATE && CATALOG_SIZE && ['session/new', 'session/load', 'session/set_config_option', 'session/prompt'].includes(msg.method)) {
+    appendFileSync(`${RESUME_GATE}.calls`, JSON.stringify({ method: msg.method, ...(msg.params?.sessionId ? { ref: msg.params.sessionId } : {}), ...(msg.method === 'session/set_config_option' ? { value: msg.params.value } : {}) }) + '\n');
   }
   seen.push(msg.method + (msg.params?._meta ? JSON.stringify(msg.params._meta) : ''));
   if (METHOD_LOG && typeof msg.method === 'string') appendFileSync(METHOD_LOG, JSON.stringify({ pid: process.pid, method: msg.method, sessionId: msg.params?.sessionId ?? null }) + '\n');

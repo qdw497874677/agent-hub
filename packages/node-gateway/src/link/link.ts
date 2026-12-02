@@ -47,6 +47,7 @@ export function connectWorkerLink(options: WorkerLinkOptions): WorkerLink {
   const sessions = installSessions(ctx, transport);
   const frames = installFrames(ctx, sessions, transport);
   transport.attach({
+    captureHello: () => sessions.captureHello(),
     handle: (command) => frames.handle(command),
     refuse: (command) => frames.refuse(command),
     update: (commit) => frames.update(commit),

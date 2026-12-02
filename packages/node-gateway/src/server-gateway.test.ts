@@ -18,7 +18,7 @@ import { agentToDto, agentFromDto } from '@agent-hub/contract/codec';
 import { agentSchema, workerInfoSchema } from '@agent-hub/contract';
 import type { ProjectGitBundleImportInput, ProjectGitBundleImporter } from './project-git-bundle-import.ts';
 import type { RuntimeJob } from '@agent-hub/domain';
-import { RpcFailure, WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1, WORKER_CAPABILITY_MODEL_RESUME_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V2, managedRuntimeAssetInstall, managedRuntimeAssetStatus } from '@agent-hub/contract';
+import { RpcFailure, WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1, WORKER_CAPABILITY_MODEL_RESUME_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V2, WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1, managedRuntimeAssetInstall, managedRuntimeAssetStatus } from '@agent-hub/contract';
 
 interface Call {
   readonly method: string;
@@ -934,7 +934,7 @@ test('keyed ready proof is accepted only for current attempt and socket, and nev
     assert.equal((await h.gateway.gateway.dispatch({ ...start, expectedStartConnectionId: h.gateway.gateway.sessionStartConnection!('w1')! })).ok, true);
     const proof = { type: 'session_start_result', sessionId, startAttemptId: 'a', state: 'ready', agentSessionRef: 'native-a', options: [option] };
     send(other, proof);
-    send(first, { ...proof, startAttemptId: 'wrong' });
+    send(first, { ...proof, startAttemptId: 'wrong', modelCurrent: 'wrong/model' });
     send(first, { ...proof, agentSessionRef: 'pending' });
     send(first, { type: 'options', sessionId, options: [option] });
     await sync(other); await sync(first);
@@ -949,9 +949,10 @@ test('keyed ready proof is accepted only for current attempt and socket, and nev
     send(first, proof);
     await sync(first);
     assert.equal(reports.length, 1);
-    send(first, { ...proof, startAttemptId: 'b', agentSessionRef: 'native-b' });
+    send(first, { ...proof, startAttemptId: 'b', agentSessionRef: 'native-b', modelCurrent: '界'.repeat(683) });
     await until(() => reports.length === 2);
     assert.equal(reports[1]?.ready?.agentSessionRef, 'native-b');
+    assert.equal(reports[1]?.ready?.modelCurrent, null);
     replacement = await h.connect('w1', hello);
     assert.equal(reports[1]?.isCurrent(), false);
     assert.equal((await h.gateway.gateway.dispatch({ ...start, startAttemptId: 'c', expectedStartConnectionId: h.gateway.gateway.sessionStartConnection!('w1')! })).ok, true);
@@ -1057,6 +1058,33 @@ test('model resume preparation requires v2, exact socket and preserves RPC phase
     const pending = g.prepareModelResume!(command, 'reserve');
     await until(() => worker.calls.filter((call) => call.method === 'session.model_resume_prepare').length === 3);
     replacement = await h.connect('v2', { capabilities: [...base, WORKER_CAPABILITY_MODEL_REVERIFY_V2] });
+    assert.equal((await pending).ok, false);
+  } finally { await h.stop(old, worker, ...(replacement ? [replacement] : [])); }
+});
+
+test('model inspection requires v3, hello placement and current untracked socket', async () => {
+  let result: object = { state: 'matched', generation: 'generation' }, drop = false;
+  const h = await harness({ gateway: { echoMs: 0 }, drop: (method) => drop && method === 'session.model_resume_inspect', reply: (method) => method === 'session.model_resume_inspect' ? result : { accepted: true } });
+  const base = [WORKER_CAPABILITY_SESSION_START_READY, WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_SESSION_START_NATIVE_REF, WORKER_CAPABILITY_MODEL_RESUME_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V2];
+  const old = await h.connect('old', { capabilities: base });
+  const worker = await h.connect('live', { capabilities: [...base, WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1], sessions: ['s'] });
+  let replacement: Wire | undefined;
+  const g = h.gateway.gateway, sessionId = asSessionId('s');
+  const input = { sessionId, workerId: 'live', connectionId: g.sessionModelResumeInspectionConnection!('live')!, workspaceRoot: '/tmp', agentSessionRef: 'ref', model: 'old' };
+  try {
+    assert.equal(g.sessionModelResumeInspectionConnection!('old'), null);
+    assert.deepEqual(await g.inspectModelResume!(input), { ok: true, value: { state: 'unverified' } });
+    h.gateway.adopt('live', ['s']);
+    assert.deepEqual(await g.inspectModelResume!(input), { ok: true, value: { state: 'matched', generation: 'generation' } });
+    result = { state: 'absent' }; assert.deepEqual(await g.inspectModelResume!({ ...input, sessionId: asSessionId('cold') }), { ok: true, value: { state: 'absent' } });
+    const command = { kind: 'start_session' as const, sessionId, workerId: 'live', taskId: null, agentId: 'opencode', workspaceRoot: '/tmp', origin: { kind: 'derive' as const }, resume: { agentSessionRef: 'ref', cursor: 0 }, options: { model: 'new' }, startAttemptId: 'attempt', requireModelResume: true as const, requireModelResumeCutover: true as const, expectedStartConnectionId: input.connectionId, expectedLiveModelResume: { generation: 'generation', model: 'old' } };
+    assert.equal((await g.prepareModelResume!(command, 'reserve')).ok, true);
+    assert.deepEqual((worker.calls.find((call) => call.method === 'session.model_resume_prepare')!.params as { expectedLiveModelResume: unknown }).expectedLiveModelResume, command.expectedLiveModelResume);
+    assert.equal((await g.prepareModelResume!({ ...command, workerId: 'old', expectedStartConnectionId: g.sessionModelResumeConnection!('old', true)! }, 'reserve')).ok, false);
+    drop = true;
+    const pending = g.inspectModelResume!(input);
+    await until(() => worker.calls.filter((call) => call.method === 'session.model_resume_inspect').length === 4);
+    replacement = await h.connect('live', { capabilities: [...base, WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1], sessions: ['s'] });
     assert.equal((await pending).ok, false);
   } finally { await h.stop(old, worker, ...(replacement ? [replacement] : [])); }
 });

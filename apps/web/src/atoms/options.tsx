@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { RuntimeOptionDto } from '../shell/api.ts';
+import type { ModelSwitchUnavailableReason, RuntimeOptionDto } from '../shell/api.ts';
 import { SessionModelPicker } from './session-model-picker.tsx';
 import type { ModelItem } from './model-list.ts';
 import { modelScope, sameModelScope } from './model-scope.ts';
@@ -49,6 +49,18 @@ export function currentOf(
  */
 /** 输入框底栏里的可调项画成小胶囊：透明底、细边、悬停才加深（参照 t3code 的 composer chips）。 */
 const CHIP = 'rounded-full border border-hair bg-transparent px-2.5 hover:bg-hover';
+
+const SWITCH_REASONS: Record<ModelSwitchUnavailableReason, string> = {
+  worker_offline: '机器离线',
+  worker_upgrade_required: '机器需要升级',
+  runtime_starting: '运行时正在启动',
+  runtime_unverified: '运行时状态未确认',
+  original_model_missing: '原模型缺失',
+  original_model_mismatch: '原模型与保存的模型不一致',
+  original_session_unverified: '原会话未确认',
+  workspace_unverified: '工作目录未确认',
+  runtime_busy: '运行时正忙'
+};
 
 export function OptionControls({ options, values, onChange, sessionId, agentLabel, session, projectId, compact = false, mobileLayout = false, disabled = false, handoffConflict }: Props) {
   const feedback = useOptionFeedback(sessionId);
@@ -129,6 +141,8 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
           const currentModel = modelSwitch.blocked && modelSwitch.state?.original ? modelSwitch.state.original : String(current);
           const uncertain = status?.state === 'unconfirmed' && status.observed === undefined;
           const canStartNew = openNewSession !== null && session.taskId !== null && session.kind !== 'side' && !session.parentSessionId && !!session.workerId && (!!session.workspaceId || !!session.groupId);
+          const switchState = modelSwitch.state;
+          const sourceReason = switchState?.state === 'unavailable' && switchState.reason ? SWITCH_REASONS[switchState.reason] : undefined;
           const rows = [...new Map(items.map((item) => [item.value, item])).values()].filter((item) => item.value !== '').map((item) => {
             const restart = currentModel !== '' && !sameModelScope(item.value, currentModel);
             const eligibilityChecking = session.agentId === 'opencode' && modelSwitch.eligibilityChecking;
@@ -148,6 +162,8 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
             const blockedReason = unavailable ?? (restart && !supportedSwitch && !needsVerification && !canStartNew ? '不同来源，当前会话不能切换；此处暂不能新建会话' : undefined);
             return {
               id: item.value, label: item.label, keywords: item.keywords, source, unavailable: blockedReason,
+              sourceNotice: restart && session.agentId === 'opencode' && !eligibilityChecking && switchState?.state === 'unavailable'
+                ? `当前会话暂不能跨来源切换${sourceReason ? `：${sourceReason}` : ''}。` : undefined,
               newSession: restart && !supportedSwitch && !needsVerification && !blockedReason,
               verifySession: needsVerification && !blockedReason,
               detail: needsVerification ? '先验证原会话，再选择模型。' : supportedSwitch ? '重启运行时并保留当前对话和草稿。' : restart ? '不同来源，不能在当前会话切换。用此模型新开会话，不带旧对话。' : item.description ?? item.meta,

@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ServerToWorker, SessionEventDto } from '@agent-hub/contract';
-import { RpcFailure, assetsFetch, assetsSync, branchAgentSessionRefSchema, modelResumePrepare, providerTest, sessionStartReadyOptionsSchema } from '@agent-hub/contract';
+import { RpcFailure, assetsFetch, assetsSync, branchAgentSessionRefSchema, modelResumeInspect, modelResumePrepare, providerTest, sessionStartModelCurrentSchema, sessionStartReadyOptionsSchema } from '@agent-hub/contract';
 import { allowsFor, asSessionId, asTaskId, isUnknownOutcomeEnded, withExecutableArg } from '@agent-hub/domain';
 import type { RuntimeSession, SessionEvent, StartSpec } from '@agent-hub/domain';
 import { authHeaders } from '../provider-proxy.ts';
@@ -28,6 +28,7 @@ export interface Sessions {
   readonly mcpEndpoint: McpEndpoint;
   /** 一条会话指令：`start_session` 与它的后续帧按会话串行。 */
   run(command: SessionCommand): Promise<void>;
+  captureHello(): void;
   refuse(command: Extract<ServerToWorker, { kind: 'start_session' | 'prompt' }>): boolean;
   /** 清掉这条会话的活动记录与计时器（进程已经交出去 / 已经收掉）。 */
   forget(sessionId: string): void;
@@ -51,7 +52,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
    */
   const startupWiring = new Map<string, string>();
   type StartCommand = Extract<ServerToWorker, { kind: 'start_session' }>;
-  type Generation = { sessionId: string; startAttemptId?: string; origin?: object; session?: RuntimeSession; ready: boolean; reused?: boolean };
+  type Generation = { token: string; sessionId: string; agentId: string; startAttemptId?: string; origin?: object; session?: RuntimeSession; ready: boolean; reused?: boolean };
   // A start fences immediately, not when its serialized work eventually begins.
   const generations = new Map<string, Generation>();
   const activePrompts = new Map<string, number>();
@@ -59,8 +60,10 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
   const activeDeliveries = new Set<string>();
   const optionTails = new Map<string, Promise<void>>();
   const otherOperations = new Map<string, number>();
+  const promptEntries = new Map<string, number>();
+  const helloWitness = new Map<string, { socket: NonNullable<LinkCtx['socket']>; token: string }>();
   const deferredIdle = new Set<string>();
-  type Reservation = { socket: NonNullable<LinkCtx['socket']>; attemptId: string; agentId: string; workspaceRoot: string; ref: string; model: string; session: RuntimeSession | null; expires: number; cutover: boolean; cutting: boolean; timer: NodeJS.Timeout; onClose: () => void };
+  type Reservation = { socket: NonNullable<LinkCtx['socket']>; attemptId: string; agentId: string; workspaceRoot: string; ref: string; model: string; session: RuntimeSession | null; expectedLiveModelResume?: { generation: string; model: string } | { absent: true }; expires: number; cutover: boolean; cutting: boolean; timer: NodeJS.Timeout; onClose: () => void };
   const reservations = new Map<string, Reservation>();
   const releaseReservation = (id: string, reservation: Reservation): void => {
     if (reservations.get(id) !== reservation || reservation.cutting) return;
@@ -125,7 +128,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
   const managedGeneration = (generation: Generation): boolean => generation.startAttemptId !== undefined;
   function newGeneration(command: StartCommand): Generation {
     if (keyed(command)) managed(command.sessionId, true);
-    return { sessionId: command.sessionId, startAttemptId: command.startAttemptId, ...(keyed(command) ? { origin: transport.originOf(command) } : {}), ready: false };
+    return { token: randomUUID(), sessionId: command.sessionId, agentId: command.agentId, startAttemptId: command.startAttemptId, ...(keyed(command) ? { origin: transport.originOf(command) } : {}), ready: false };
   }
   type ReadyProof = { agentSessionRef?: string; options?: ReturnType<typeof sessionStartReadyOptionsSchema.parse>; modelResume?: string };
   function readyProof(session: RuntimeSession): ReadyProof {
@@ -157,9 +160,17 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       const session = generation.session;
       if (!session || !generation.ready || generations.get(sessionId) !== generation || sessions.get(sessionId) !== session) return;
       const { agentSessionRef, options: readyOptions, modelResume } = proof ?? readyProof(session);
+      let modelCurrent: string | null | undefined = !proof && generation.agentId === 'opencode' ? null : undefined;
+      if (!proof && generation.agentId === 'opencode' && agentSessionRef !== undefined) {
+        try {
+          const reported = (session as RuntimeSession & { reportedModelCurrent?(): unknown }).reportedModelCurrent?.();
+          const parsed = sessionStartModelCurrentSchema.safeParse(reported);
+          if (parsed.success) modelCurrent = parsed.data;
+        } catch { /* Optional evidence must not prevent readiness. */ }
+      }
       // Accessors can invoke arbitrary runtime code; recheck ownership before reporting.
       if (!generation.ready || generations.get(sessionId) !== generation || sessions.get(sessionId) !== session) return;
-      transport.sendOnOrigin(origin, { type: 'session_start_result', sessionId, startAttemptId, state, ...(agentSessionRef === undefined ? {} : { agentSessionRef }), ...(readyOptions === undefined ? {} : { options: readyOptions }), ...(proof && modelResume !== undefined ? { modelResume } : {}), ...(reason ? { reason } : {}) });
+      transport.sendOnOrigin(origin, { type: 'session_start_result', sessionId, startAttemptId, state, ...(agentSessionRef === undefined ? {} : { agentSessionRef }), ...(readyOptions === undefined ? {} : { options: readyOptions }), ...(proof && modelResume !== undefined ? { modelResume } : {}), ...(modelCurrent === undefined ? {} : { modelCurrent }), ...(reason ? { reason } : {}) });
       return;
     }
     transport.sendOnOrigin(origin, { type: 'session_start_result', sessionId, startAttemptId, state, ...(reason ? { reason } : {}) });
@@ -395,6 +406,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
 
   /** 清掉这条会话的活动记录与计时器（进程已经交出去 / 已经收掉）。 */
   function forget(sessionId: string): void {
+    helloWitness.delete(sessionId);
     deferredIdle.delete(sessionId);
     const timer = idleTimers.get(sessionId);
     if (timer) clearTimeout(timer);
@@ -426,15 +438,58 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     await session.dispose().catch(() => undefined);
   }
 
+  const inspectionBusy = (id: string, session?: RuntimeSession, ignoreReservation = false): boolean => {
+    // Inspection must not expire a lease or touch idle state; conservatively report busy.
+    if ((!ignoreReservation && reservations.has(id)) || starting.has(id) || prompting.has(id) || promptEntries.has(id) || optionTails.has(id)
+      || otherOperations.has(id) || resyncLoops.has(id)) return true;
+    try { return !!session && ((session as RuntimeSession & ResyncCapable).pendingSubagents?.() ?? 0) !== 0; }
+    catch { return true; }
+  };
+  function inspectLive(id: string, socket: NonNullable<LinkCtx['socket']>, workspaceRoot: string, ref: string, model: string, ignoreReservation = false):
+    { state: 'matched'; generation: string } | { state: 'absent' | 'busy' | 'unverified' | 'mismatch' } {
+    const session = sessions.get(id);
+    if (inspectionBusy(id, session, ignoreReservation)) return { state: 'busy' };
+    if (!session) return { state: 'absent' };
+    const generation = generations.get(id), witness = helloWitness.get(id);
+    if (!generation?.ready || !generation.startAttemptId || generation.session !== session || generation.agentId !== 'opencode'
+      || witness?.socket !== socket || witness.token !== generation.token) return { state: 'unverified' };
+    try {
+      const native = branchAgentSessionRefSchema.safeParse(session.nativeSessionRef?.());
+      const current = sessionStartModelCurrentSchema.safeParse((session as RuntimeSession & { reportedModelCurrent?(): unknown }).reportedModelCurrent?.());
+      if (!native.success || !current.success || current.data === null) return { state: 'unverified' };
+      if (generation.ready !== true || generation.session !== session || helloWitness.get(id) !== witness
+        || inspectionBusy(id, session, ignoreReservation) || sessions.get(id) !== session || generations.get(id) !== generation || ctx.socket !== socket || socket.readyState !== 1)
+        return { state: 'busy' };
+      if (native.data !== ref || workspaces.get(id) !== workspaceRoot || sessionAgents.get(id) !== 'opencode') return { state: 'unverified' };
+      if (current.data !== model) return { state: 'mismatch' };
+      return { state: 'matched', generation: generation.token };
+    } catch { return { state: 'unverified' }; }
+  }
+  channel.handle(modelResumeInspect, async (input, { signal }) => {
+    const socket = ctx.socket;
+    if (!socket || socket.readyState !== 1 || signal.aborted || !branchAgentSessionRefSchema.safeParse(input.agentSessionRef).success
+      || !sessionStartModelCurrentSchema.safeParse(input.model).success || !input.workspaceRoot)
+      throw new RpcFailure('conflict', 'Invalid or disconnected model inspection');
+    return inspectLive(input.sessionId, socket, input.workspaceRoot, input.agentSessionRef, input.model);
+  });
+  const sameExpected = (a: Reservation['expectedLiveModelResume'], b: Reservation['expectedLiveModelResume']): boolean =>
+    a === undefined ? b === undefined : b !== undefined && ('absent' in a ? 'absent' in b : !('absent' in b) && a.generation === b.generation && a.model === b.model);
+  function expectedMatches(id: string, socket: NonNullable<LinkCtx['socket']>, root: string, ref: string, expected: NonNullable<Reservation['expectedLiveModelResume']>, ignoreReservation = false): boolean {
+    if ('absent' in expected) return !sessions.has(id) && !starting.has(id) && !promptEntries.has(id);
+    const proof = inspectLive(id, socket, root, ref, expected.model, ignoreReservation);
+    return proof.state === 'matched' && proof.generation === expected.generation;
+  }
   channel.handle(modelResumePrepare, async (input, { signal }) => {
-    const { sessionId, attemptId, agentId, workspaceRoot, agentSessionRef: ref, model, phase } = input;
+    const { sessionId, attemptId, agentId, workspaceRoot, agentSessionRef: ref, model, phase, expectedLiveModelResume } = input;
     const socket = ctx.socket;
     if (!socket || socket.readyState !== 1 || signal.aborted || !model.trim() || !branchAgentSessionRefSchema.safeParse(ref).success)
       throw new RpcFailure('conflict', 'Invalid or disconnected model resume preparation');
     let reservation = reservationOf(sessionId);
     if (phase === 'reserve') {
-      if (reservation || starting.has(sessionId) || prompting.has(sessionId) || optionTails.has(sessionId) || otherOperations.has(sessionId) || resyncLoops.get(sessionId)?.inFlight)
+      if (inspectionBusy(sessionId, sessions.get(sessionId)))
         throw new RpcFailure('busy', 'Session is busy or reserved');
+      if (expectedLiveModelResume && !expectedMatches(sessionId, socket, workspaceRoot, ref, expectedLiveModelResume))
+        throw new RpcFailure('conflict', 'Live model evidence changed');
       const session = sessions.get(sessionId) ?? null;
       if (session) {
         let matches = false;
@@ -451,15 +506,20 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       const timer = setTimeout(() => releaseReservation(sessionId, reservation!), 60_000);
       timer.unref?.();
       const onClose = () => releaseReservation(sessionId, reservation!);
-      reservation = { socket, attemptId, agentId, workspaceRoot, ref, model, session, expires: Date.now() + 60_000, cutover: false, cutting: false, timer, onClose };
+      reservation = { socket, attemptId, agentId, workspaceRoot, ref, model, session, expectedLiveModelResume, expires: Date.now() + 60_000, cutover: false, cutting: false, timer, onClose };
       reservations.set(sessionId, reservation);
       socket.once('close', onClose);
       return { accepted: true as const };
     }
     if (!reservation || reservation.socket !== socket || reservation.attemptId !== attemptId || reservation.agentId !== agentId
       || reservation.workspaceRoot !== workspaceRoot || reservation.ref !== ref || reservation.model !== model || reservation.cutover || reservation.cutting
-      || starting.has(sessionId) || prompting.has(sessionId) || optionTails.has(sessionId) || otherOperations.has(sessionId) || sessions.get(sessionId) !== (reservation.session ?? undefined))
+      || !sameExpected(reservation.expectedLiveModelResume, expectedLiveModelResume)
+      || starting.has(sessionId) || prompting.has(sessionId) || promptEntries.has(sessionId) || optionTails.has(sessionId) || otherOperations.has(sessionId) || sessions.get(sessionId) !== (reservation.session ?? undefined))
       throw new RpcFailure('conflict', 'Model resume reservation changed');
+    if (expectedLiveModelResume) {
+      if (!expectedMatches(sessionId, socket, workspaceRoot, ref, expectedLiveModelResume, true))
+        throw new RpcFailure('conflict', 'Live model evidence changed before cutover');
+    }
     const session = reservation.session;
     if (session) {
       let matches = false;
@@ -921,7 +981,15 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
    * B 一定看到 A 的会话，走「先 dispose 旧进程再拉起新进程」的替换路径。不同会话互不等待。
    */
   async function run(command: SessionCommand): Promise<void> {
-    if (command.kind === 'start_session' || command.kind === 'prompt') return runInner(command);
+    if (command.kind === 'start_session') return runInner(command);
+    if (command.kind === 'prompt') {
+      promptEntries.set(command.sessionId, (promptEntries.get(command.sessionId) ?? 0) + 1);
+      try { await runInner(command); } finally {
+        const remaining = (promptEntries.get(command.sessionId) ?? 1) - 1;
+        if (remaining) promptEntries.set(command.sessionId, remaining); else promptEntries.delete(command.sessionId);
+      }
+      return;
+    }
     if (reservationOf(command.sessionId)) return;
     otherOperations.set(command.sessionId, (otherOperations.get(command.sessionId) ?? 0) + 1);
     try { await runInner(command); } finally {
@@ -1172,6 +1240,16 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
 
   return {
     mcpEndpoint,
+    captureHello() {
+      helloWitness.clear();
+      const socket = ctx.socket;
+      if (!socket) return;
+      for (const [id, session] of sessions) {
+        const generation = generations.get(id);
+        if (generation?.ready && generation.startAttemptId && generation.session === session)
+          helloWitness.set(id, { socket, token: generation.token });
+      }
+    },
     run,
     refuse(command): boolean {
       if (command.kind === 'start_session') {
@@ -1195,6 +1273,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     },
     forget,
     async closeAll(): Promise<void> {
+      helloWitness.clear();
       deferredIdle.clear();
       for (const [id, reservation] of reservations) { reservation.cutting = false; releaseReservation(id, reservation); }
       for (const timer of idleTimers.values()) clearTimeout(timer);

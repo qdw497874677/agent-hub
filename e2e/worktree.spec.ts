@@ -224,7 +224,7 @@ test('UI：明确准备仓库后才可选隔离 worktree，机器照样能选', 
 
   const run = page.getByRole('dialog', { name: '开始会话' });
   const worktree = run.getByTestId('ws-new-worktree');
-  if (!(await run.locator('#derive-agent').isVisible())) await run.getByTestId('derive-agent-section').locator('summary').click();
+  if (!(await run.locator('#derive-agent').isVisible())) await run.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).click();
   await run.locator('#derive-agent').selectOption(FAKE_AGENT_ID);
   const machineGroup = run.getByRole('radiogroup', { name: '机器', exact: true });
   const alternative = run.getByTestId('machine-select-alternative');

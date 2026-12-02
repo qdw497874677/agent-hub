@@ -27,15 +27,26 @@ async function fixture(model = 'hub-old/model', startupBusy: (id: string) => boo
   let readiness: SessionStartReadiness = { state: 'ready', startAttemptId: 'initial' };
   let socket: string | null = 'socket';
   let reverifySupported = true;
+  let inspectionSupported = true;
+  type Observation = { state: 'matched'; generation: string } | { state: 'absent' | 'busy' | 'unverified' | 'mismatch' };
+  let observation: Observation = { state: 'absent' };
+  let afterInspection: () => void = () => {};
   let providerAllowed = true;
   let reservationAllowed = true;
   let afterReserve: () => void = () => {};
   const reservations: { command: unknown; phase: string }[] = [];
+  const inspections: unknown[] = [];
   const checkedModels: string[] = [];
-  const deps = { ...w.deps, deliveries: inMemoryDeliveries(), gateway: { ...w.deps.gateway, sessionModelResumeConnection: (_worker: string, requireReverify?: boolean) => requireReverify && !reverifySupported ? null : socket, sessionStartReadiness: () => readiness, acceptModelResume: () => true, prepareModelResume: async (command: unknown, phase: 'reserve' | 'cutover') => { reservations.push({ command, phase }); afterReserve(); return reservationAllowed ? ok(undefined) : err(forbidden('reservation refused')); } } };
+  const deps = { ...w.deps, deliveries: inMemoryDeliveries(), gateway: { ...w.deps.gateway,
+    sessionModelResumeConnection: (_worker: string, requireReverify?: boolean) => requireReverify && !reverifySupported ? null : socket,
+    sessionModelResumeInspectionConnection: () => reverifySupported && inspectionSupported ? socket : null,
+    inspectModelResume: async (input: unknown) => { inspections.push(input); afterInspection(); return ok(observation); },
+    sessionStartReadiness: () => readiness, acceptModelResume: () => true,
+    prepareModelResume: async (command: unknown, phase: 'reserve' | 'cutover') => { reservations.push({ command, phase }); afterReserve(); return reservationAllowed ? ok(undefined) : err(forbidden('reservation refused')); }
+  } };
   const service = createModelResume(deps, store as never, { modelSwitchable: async (_actor: unknown, model: string) => { checkedModels.push(model); return providerAllowed ? ok(undefined) : err(forbidden('provider denied')); } } as never, startupBusy);
   const metadata = { attemptId: 'initial', connectionId: 'socket', isCurrent: () => current, ready: { agentSessionRef: 'native-ref', options: [modelOption] } };
-  return { ...w, deps, store, service, session, metadata, reservations, checkedModels, retire: () => { current = false; }, setSocket: (value: string | null) => { socket = value; }, setProviderAllowed: (value: boolean) => { providerAllowed = value; }, setReverifySupported: (value: boolean) => { reverifySupported = value; }, setReservationAllowed: (value: boolean) => { reservationAllowed = value; }, onReserve: (fn: () => void) => { afterReserve = fn; }, setReadiness: (value: SessionStartReadiness) => { readiness = value; } };
+  return { ...w, deps, store, service, session, metadata, reservations, inspections, checkedModels, retire: () => { current = false; }, setSocket: (value: string | null) => { socket = value; }, setProviderAllowed: (value: boolean) => { providerAllowed = value; }, setReverifySupported: (value: boolean) => { reverifySupported = value; }, setReservationAllowed: (value: boolean) => { reservationAllowed = value; }, setObservation: (value: Observation) => { observation = value; }, setInspectionSupported: (value: boolean) => { inspectionSupported = value; }, onInspection: (fn: () => void) => { afterInspection = fn; }, onReserve: (fn: () => void) => { afterReserve = fn; }, setReadiness: (value: SessionStartReadiness) => { readiness = value; } };
 }
 
 test('untracked saved model requires explicit keyed verification with the original model', async () => {
@@ -58,6 +69,7 @@ test('untracked saved model requires explicit keyed verification with the origin
   assert.equal(command.options.model, f.session.model);
   assert.equal(command.requireModelResume, true);
   assert.equal(command.requireModelResumeCutover, true);
+  assert.deepEqual(command.expectedLiveModelResume, { absent: true });
   assert.equal(command.startAttemptId, claim.attemptId);
   assert.equal(command.expectedStartConnectionId, claim.connectionId);
   assert.deepEqual(f.reservations, [{ command, phase: 'reserve' }]);
@@ -84,6 +96,52 @@ test('reservation refusal or a replaced socket before claim does not dispatch', 
     assert.equal(f.store.byId(), null);
     assert.equal(f.dispatched.length, count);
   }
+});
+
+test('live adopted proof is read only, and consent reserves the exact observed runtime instead of recovering one', async () => {
+  const f = await fixture();
+  f.setReadiness({ state: 'untracked' });
+  f.setObservation({ state: 'matched', generation: 'adopted-generation' });
+  const count = f.dispatched.length;
+  const stored = await f.deps.sessions.byId(f.session.id);
+  const before = await f.service.get(null, f.session.id);
+  assert.deepEqual(before, ok({ state: 'available' }));
+  assert.equal(f.reservations.length, 0);
+  assert.equal(f.store.byId(), null);
+  assert.deepEqual(await f.deps.sessions.byId(f.session.id), stored);
+  assert.equal(f.dispatched.length, count);
+  assert.deepEqual(f.deps.gateway.sessionStartReadiness(), { state: 'untracked' });
+  assert.equal((await f.service.start(null, f.session.id, { verify: true, expectedModel: f.session.model })).ok, false);
+  assert.equal(f.dispatched.length, count);
+  const result = await f.service.start(null, f.session.id, { model: 'native/model' });
+  assert.ok(result.ok);
+  assert.equal(result.value.state, 'restarting');
+  assert.equal(f.inspections.length, 3);
+  const start = f.dispatched.at(-1);
+  assert.ok(start?.kind === 'start_session');
+  assert.deepEqual(start.expectedLiveModelResume, { generation: 'adopted-generation', model: f.session.model });
+  assert.deepEqual(f.reservations, [{ command: start, phase: 'reserve' }]);
+});
+
+test('untracked mismatch, busy, unknown, old capability and replaced connection are not verification', async () => {
+  const f = await fixture();
+  f.setReadiness({ state: 'untracked' });
+  const count = f.dispatched.length;
+  for (const [state, reason] of [['mismatch', 'original_model_mismatch'], ['busy', 'runtime_busy'], ['unverified', 'runtime_unverified']] as const) {
+    f.setObservation({ state });
+    assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'unavailable', reason }));
+    assert.equal((await f.service.start(null, f.session.id, { model: 'native/model' })).ok, false);
+    assert.equal((await f.service.start(null, f.session.id, { verify: true, expectedModel: f.session.model })).ok, false);
+  }
+  f.setInspectionSupported(false);
+  assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'unavailable', reason: 'worker_upgrade_required' }));
+  f.setInspectionSupported(true);
+  f.setObservation({ state: 'matched', generation: 'stale-generation' });
+  f.onInspection(() => f.setSocket('replacement'));
+  assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'unavailable', reason: 'runtime_unverified' }));
+  assert.equal(f.dispatched.length, count);
+  assert.equal(f.store.byId(), null);
+  assert.equal(f.reservations.length, 0);
 });
 
 test('verification rejects stale consent before reservation', async () => {
@@ -144,13 +202,7 @@ test('verification requires untracked online capability and unique matching save
 test('verification rejects a start or socket change during final recheck', async () => {
   for (const change of ['start', 'socket'] as const) {
     const f = await fixture(); f.setReadiness({ state: 'untracked' });
-    const original = f.deps.sessions.byId.bind(f.deps.sessions);
-    let calls = 0;
-    f.deps.sessions.byId = async (id) => {
-      const result = await original(id);
-      if (++calls === 6) { if (change === 'start') f.setReadiness({ state: 'starting' }); else f.setSocket('new-socket'); }
-      return result;
-    };
+    f.onReserve(() => { if (change === 'start') f.setReadiness({ state: 'starting' }); else f.setSocket('new-socket'); });
     const count = f.dispatched.length;
     const result = await f.service.start(null, f.session.id, { verify: true, expectedModel: f.session.model });
     assert.equal(result.ok, false, change);
@@ -174,22 +226,42 @@ test('verification refuses startup reservation, denied original provider and pen
 test('requires an exact current keyed original model proof; blank defaults are unavailable', async () => {
   const f = await fixture();
   const state = async () => { const result = await f.service.get(null, f.session.id); assert.ok(result.ok); return result.value; };
-  assert.deepEqual(await state(), { state: 'unavailable' });
+  assert.deepEqual(await state(), { state: 'unavailable', reason: 'runtime_unverified' });
   await f.service.changed('local', f.session.id, { ...f.metadata, ready: { ...f.metadata.ready, agentSessionRef: 'wrong' } });
-  assert.deepEqual(await state(), { state: 'unavailable' });
+  assert.deepEqual(await state(), { state: 'unavailable', reason: 'runtime_unverified' });
   await f.service.changed('local', f.session.id, f.metadata);
   assert.deepEqual(await state(), { state: 'available' });
   f.service.invalidate(f.session.id);
   await f.service.changed('local', f.session.id, f.metadata);
-  assert.deepEqual(await state(), { state: 'unavailable' });
+  assert.deepEqual(await state(), { state: 'unavailable', reason: 'runtime_unverified' });
   await f.service.changed('local', f.session.id, { ...f.metadata, attemptId: 'fresh' });
   assert.deepEqual(await state(), { state: 'available' });
   f.retire();
-  assert.deepEqual(await state(), { state: 'unavailable' });
+  assert.deepEqual(await state(), { state: 'unavailable', reason: 'runtime_unverified' });
   const blank = await fixture('');
   await blank.service.changed('local', blank.session.id, blank.metadata);
   const blankState = await blank.service.get(null, blank.session.id); assert.ok(blankState.ok);
-  assert.deepEqual(blankState.value, { state: 'unavailable' });
+  assert.deepEqual(blankState.value, { state: 'unavailable', reason: 'original_model_missing' });
+});
+
+test('ordinary keyed ready accepts the bounded model without a catalog, never a negative or contradictory attestation', async () => {
+  const f = await fixture();
+  const { ready, ...key } = f.metadata;
+  const getState = async () => { const result = await f.service.get(null, f.session.id); assert.ok(result.ok); return result.value.state; };
+  for (const rejected of [
+    { ...ready, modelCurrent: null },
+    { ...ready, modelCurrent: 'native/other' },
+    { ...ready, options: [{ ...ready.options[0]!, current: 'native/other' }], modelCurrent: f.session.model },
+    { ...ready, modelCurrent: '界'.repeat(683) },
+    { agentSessionRef: 'wrong', modelCurrent: f.session.model }
+  ]) {
+    await f.service.changed('local', f.session.id, { ...key, ready: rejected });
+    assert.equal(await getState(), 'unavailable');
+  }
+  await f.service.changed('local', f.session.id, { ...key, ready: { agentSessionRef: ready.agentSessionRef, modelCurrent: f.session.model } });
+  assert.equal(await getState(), 'available');
+  f.setSocket('replacement');
+  assert.equal(await getState(), 'unavailable');
 });
 
 test('a session finishing reservation blocks model claim until it is released', async () => {

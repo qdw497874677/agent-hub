@@ -41,7 +41,7 @@ test('新建持久工作目录：先选目录（可就地新建文件夹），�
     await page.locator('.react-flow__node-task').filter({ hasText: title }).getByRole('button', { name: '＋ 会话' }).click();
     const run = page.getByRole('dialog', { name: '开始会话' });
     // 手机上 agent 区默认折叠；桌面一直展开。
-    if (!(await run.locator('#derive-agent').isVisible())) await run.getByTestId('derive-agent-section').locator('summary').click();
+    if (!(await run.locator('#derive-agent').isVisible())) await run.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).click();
     await run.locator('#derive-agent').selectOption(AGENT_ID);
     await run.getByRole('radio', { name: /新建持久工作目录/ }).click();
     const start = run.getByRole('button', { name: '开始', exact: true });

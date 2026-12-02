@@ -15,7 +15,10 @@ export const sessionStartupApi = {
   get: (sessionId: string) => call<SessionStartupDto>(`${sq(sessionId)}/startup`, { cache: 'no-store' })
 };
 
-export type ModelSwitchStatus = { readonly state: 'available' | 'unavailable' | 'verification_required' | 'restarting' | 'unknown'; readonly target?: string };
+export type ModelSwitchUnavailableReason = 'worker_offline' | 'worker_upgrade_required' | 'runtime_starting' | 'runtime_unverified' | 'original_model_missing' | 'original_model_mismatch' | 'original_session_unverified' | 'workspace_unverified' | 'runtime_busy';
+export type ModelSwitchStatus =
+  | { readonly state: 'unavailable'; readonly reason?: ModelSwitchUnavailableReason; readonly target?: string }
+  | { readonly state: 'available' | 'verification_required' | 'restarting' | 'unknown'; readonly target?: string };
 export const modelSwitchApi = {
   get: (sessionId: string) => call<ModelSwitchStatus>(`${sq(sessionId)}/model-switch`, { cache: 'no-store' }),
   set: (sessionId: string, body: { model: string } | { restore: true } | { verify: true; expectedModel: string }) =>
