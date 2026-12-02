@@ -97,8 +97,7 @@ for (const width of [1280, 390]) {
         const addMenu = touch ? page.getByTestId('session-tab-add-sheet') : tabs;
         const unavailable = addMenu.getByRole('status');
         const openAdd = async () => {
-          if (touch) await trigger.click();
-          await page.getByTestId('session-tab-add').click();
+          await tabs.getByTestId('session-tab-add').click();
         };
         const openExisting = async (id: string) => {
           await trigger.click();
@@ -194,8 +193,7 @@ for (const width of [1280, 390]) {
         const picker = page.getByTestId('session-tab-picker');
         const addMenu = touch ? page.getByTestId('session-tab-add-sheet') : tabs;
         const openAdd = async () => {
-          if (touch) await trigger.click();
-          await page.getByTestId('session-tab-add').click();
+          await tabs.getByTestId('session-tab-add').click();
         };
         await openAdd();
         await addMenu.getByTestId('session-tab-new-terminal').click();

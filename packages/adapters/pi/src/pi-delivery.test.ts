@@ -191,6 +191,10 @@ test('pi runtime: history lookup is unkeyed and cannot report a later prompt as 
   const iterator = session.events()[Symbol.asyncIterator]();
   assert.equal((await nextFrom(iterator)).kind, 'ended');
   assert.equal((await nextFrom(iterator)).kind, 'ended');
+  // #288：ended 不再等分叉查询，标识在旁路随后到
+  const until = Date.now() + 2000;
+  while (refs.length === 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 50));
   assert.deepEqual(refs, [['entry-2', undefined]]);
 });
 
@@ -365,4 +369,75 @@ test('pi runtime: 老版本 Pi 不带 disposition 的 keyed 应答也不猜 sett
   const ended = await nextEnded(5000);
   assert.ok(ended && ended.kind === 'ended');
   assert.equal(ended.deliveryId, 'd-pi-9');
+});
+
+/** #288：Pi 回了正文、settled 和用量，但 get_fork_messages 一直不回（或很晚才回）。用 continue：同一块里后续命令不能丢。 */
+const FORK_LOOKUP_SILENT = `
+    if (msg.type === 'prompt') {
+      globalThis.count = (globalThis.count ?? 0) + 1;
+      out({ id: msg.id, type: 'response', success: true, data: { disposition: 'started' } });
+      out({ type: 'agent_settled', aborted: false });
+      continue;
+    }
+    if (msg.type === 'get_fork_messages') {
+      const snapshot = globalThis.count;
+      if (process.env.FORK_DELAY_MS) setTimeout(() => out({ id: msg.id, type: 'response', success: true, data: { messages: [{ entryId: 'entry-' + snapshot }] } }), Number(process.env.FORK_DELAY_MS));
+      continue;
+    }
+    if (msg.type === 'get_session_stats') { out({ id: msg.id, type: 'response', success: true, data: {} }); continue; }
+    out({ id: msg.id, type: 'response', success: true, data: {} });
+`;
+
+test('#288 pi runtime: 分叉查询不回也不挡真实终态 —— 两条投递各收到一次带 key 的 ended', async (t) => {
+  const child = spawn(process.execPath, ['-e', fakePi(FORK_LOOKUP_SILENT)], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const refs: Array<[string, string | undefined]> = [];
+  const session = new PiSession(asSessionId('s-288'), child, [], undefined, (ref, id) => refs.push([ref, id]));
+  t.after(() => child.kill('SIGKILL'));
+  const read = endedReader(session.events()[Symbol.asyncIterator]());
+  assert.ok((await session.prompt(keyed('one', 'd-288-1'))).ok);
+  assert.deepEqual(await read(2000), { kind: 'ended', outcome: 'done', deliveryId: 'd-288-1' });
+  // 终态到了，下一条才放行（hub 的投递队列就是这么等的）：一次且仅一次。
+  assert.ok((await session.prompt(keyed('two', 'd-288-2'))).ok);
+  assert.deepEqual(await read(2000), { kind: 'ended', outcome: 'done', deliveryId: 'd-288-2' });
+  assert.equal(await read(200), null);
+  assert.deepEqual(refs, []);
+});
+
+test('#288 pi runtime: 分叉查询迟到时 ended 先到，标识随后照常上报；超时只记脱敏诊断', async (t) => {
+  const saved = PiSession.FORK_LOOKUP_TIMEOUT_MS;
+  t.after(() => { PiSession.FORK_LOOKUP_TIMEOUT_MS = saved; });
+  // 迟到但在上限之内：标识照常上报，且只认给这一轮
+  PiSession.FORK_LOOKUP_TIMEOUT_MS = 5000;
+  const late = spawn(process.execPath, ['-e', fakePi(FORK_LOOKUP_SILENT)], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, FORK_DELAY_MS: '400' } });
+  t.after(() => late.kill('SIGKILL'));
+  const refs: Array<[string, string | undefined]> = [];
+  const lateSession = new PiSession(asSessionId('s-288-late'), late, [], undefined, (ref, id) => refs.push([ref, id]));
+  const started = Date.now();
+  assert.ok((await lateSession.prompt(keyed('one', 'd-late'))).ok);
+  assert.deepEqual(await nextEnded(lateSession), { kind: 'ended', outcome: 'done', deliveryId: 'd-late' });
+  assert.ok(Date.now() - started < 390, 'ended 不等分叉查询');
+  assert.deepEqual(refs, []);
+  const until = Date.now() + 2000;
+  while (refs.length === 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(refs, [['entry-1', undefined]]);
+
+  // 永远不回：超过上限只推一条不含正文的 info 诊断，不合成任何终态
+  PiSession.FORK_LOOKUP_TIMEOUT_MS = 50;
+  const silent = spawn(process.execPath, ['-e', fakePi(FORK_LOOKUP_SILENT)], { stdio: ['pipe', 'pipe', 'pipe'] });
+  t.after(() => silent.kill('SIGKILL'));
+  const silentSession = new PiSession(asSessionId('s-288-silent'), silent, [], undefined, () => undefined);
+  const iterator = silentSession.events()[Symbol.asyncIterator]();
+  assert.ok((await silentSession.prompt(keyed('secret prompt text', 'd-silent'))).ok);
+  const seen: SessionEvent[] = [];
+  for (;;) {
+    const next = await iterator.next();
+    assert.equal(next.done, false);
+    seen.push(next.value);
+    if (next.value.kind === 'diagnostic') break;
+  }
+  assert.deepEqual(seen.filter((e) => e.kind === 'ended'), [{ kind: 'ended', outcome: 'done', deliveryId: 'd-silent' }]);
+  const diag = seen.at(-1)!;
+  assert.equal(diag.kind, 'diagnostic');
+  assert.match((diag as { text: string }).text, /get_fork_messages/);
+  assert.doesNotMatch((diag as { text: string }).text, /secret/);
 });

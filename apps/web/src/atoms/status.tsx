@@ -28,7 +28,8 @@ export function StatusPill({
   reason,
   lastSeq,
   attention,
-  uncertain = false
+  uncertain = false,
+  compact = false
 }: {
   status: SessionDto['status'];
   reason?: string | null;
@@ -39,6 +40,8 @@ export function StatusPill({
    */
   attention?: { possible: boolean } | null;
   uncertain?: boolean;
+  /** 极窄标题栏（<360px，#289）：只留状态点，文字留给读屏，把宽度让给会话标题。 */
+  compact?: boolean;
 }) {
   if (uncertain) return <span role="status" className="flex shrink-0 items-center gap-1.5 text-meta text-ochre"><span aria-hidden className="block size-[7px] rounded-full border border-current" />结果待确认</span>;
   if (attention) {
@@ -60,7 +63,7 @@ export function StatusPill({
   return (
     <span className="flex items-center gap-1.5 text-meta text-secondary" title={reason ?? (style === READY ? '就绪：等你发第一句话' : style.label)}>
       <span className={`block size-[7px] ${style.dot} ${style.shape}`} />
-      {style.label}
+      {compact ? <span className="sr-only">{style.label}</span> : style.label}
     </span>
   );
 }
