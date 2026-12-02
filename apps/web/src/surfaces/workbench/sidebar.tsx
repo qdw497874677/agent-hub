@@ -625,9 +625,9 @@ function SessionRow({
           data-phase={phase}
           data-settled={muted ? 'true' : undefined}
           aria-busy={busy || undefined}
-          className={`flex min-h-[44px] w-full items-center gap-2 rounded-control border-l border-transparent py-1 pl-[15px] pr-[48px] text-left text-sub outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring lg:pointer-fine:min-h-[30px] lg:pointer-fine:pr-2 ${
+          className={`flex min-h-[44px] w-full items-center gap-2 rounded-control py-1 pl-[15px] pr-[48px] text-left text-sub outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring lg:pointer-fine:min-h-[30px] lg:pointer-fine:pr-2 ${
             active
-              ? 'border-l-ring bg-selected font-semibold text-fg'
+              ? 'bg-selected font-medium text-fg'
               : muted
                 ? 'text-tertiary hover:bg-hover hover:text-secondary'
                 : 'text-secondary hover:bg-hover hover:text-primary'

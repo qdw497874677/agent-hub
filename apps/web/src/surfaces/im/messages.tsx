@@ -344,7 +344,7 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
               <div className="relative" ref={menuRef}>
                 <button className={SMALL} data-testid="group-more" aria-label="更多" aria-expanded={menu} onClick={() => setMenu((v) => !v)}>⋯</button>
                 {menu ? (
-                  <div data-testid="group-more-menu" className="absolute right-0 top-full z-30 mt-1 flex w-32 flex-col gap-1 rounded-lg border border-strong bg-overlay p-1 shadow-overlay">
+                  <div data-testid="group-more-menu" className="absolute right-0 top-full z-30 mt-1 flex w-32 flex-col gap-1 rounded-lg border border-border bg-overlay p-1 shadow-overlay">
                     <button className={MENU_ROW} data-testid="open-chains" onClick={() => { setMenu(false); onDrawer('chains'); }}>调用链</button>
                     <button className={MENU_ROW} data-testid="open-settings" onClick={() => { setMenu(false); onDrawer('settings'); }}>设置</button>
                   </div>
@@ -461,7 +461,7 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
       >
         <div className="relative min-w-0 flex-1">
           {open ? (
-            <ul data-testid="mention-menu" className="absolute bottom-full left-0 z-30 mb-1 max-h-56 w-full overflow-y-auto rounded-lg border border-strong bg-overlay p-1 shadow-overlay">
+            <ul data-testid="mention-menu" className="absolute bottom-full left-0 z-30 mb-1 max-h-56 w-full overflow-y-auto rounded-lg border border-border bg-overlay p-1 shadow-overlay">
               {candidates.map((item, i) => (
                 <li key={`${item.kind}:${item.token}`}>
                   <button
@@ -623,7 +623,7 @@ export function MessagesPage({ projectId, groupId }: { projectId: string | null;
       </div>
       {drawer && current && pid ? (
         <div className="fixed inset-0 z-40 flex items-end bg-black/30 md:items-center md:justify-center" onClick={closeDrawer}>
-          <div data-testid="group-drawer" className="max-h-[75vh] w-full overflow-y-auto rounded-t-lg border border-strong bg-overlay shadow-overlay md:w-[480px] md:rounded-lg" onClick={(e) => e.stopPropagation()}>
+          <div data-testid="group-drawer" className="max-h-[75vh] w-full overflow-y-auto rounded-t-lg border border-border bg-overlay shadow-overlay md:w-[480px] md:rounded-lg" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center border-b border-hair px-3 py-2">
               <span className="text-body text-primary">{drawer === 'members' ? '成员' : drawer === 'chains' ? '调用链' : '群设置'}</span>
               <button className={`${SMALL} ml-auto`} onClick={closeDrawer}>关闭</button>

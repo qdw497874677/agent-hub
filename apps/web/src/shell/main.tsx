@@ -5,6 +5,7 @@ import { App } from './app.tsx';
 import { AuthGate } from './auth.tsx';
 import { watchVisibleViewport } from './app-viewport.ts';
 import { initTheme } from './theme.ts';
+import '@fontsource-variable/inter';
 import './styles.css';
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });

@@ -9,6 +9,8 @@ export type IconName =
   | 'activity'
   | 'shield'
   | 'plus'
+  | 'paperclip'
+  | 'camera'
   | 'search'
   | 'settings'
   | 'panel'

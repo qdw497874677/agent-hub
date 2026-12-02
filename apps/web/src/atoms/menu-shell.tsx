@@ -90,7 +90,7 @@ export function MenuShell<Id extends string>({
         aria-label={label}
         data-testid={testId}
         onKeyDown={onKey}
-        className="fixed z-[61] flex flex-col rounded-lg border border-strong bg-overlay py-1 shadow-overlay"
+        className="fixed z-[61] flex flex-col rounded-lg border border-border bg-overlay py-1 shadow-overlay"
         style={{ left: position.left, top: position.top, minWidth: MENU_WIDTH }}
       >
         {items.map((item) => (

@@ -37,7 +37,8 @@ export function useShellInboxOpen() { return useContext(ShellContext)?.inboxOpen
 
 const itemIcons: Record<string, IconName> = { memory: 'brain', market: 'package', machines: 'server', workspaces: 'folder', observe: 'activity', admin: 'shield', messages: 'chat', bots: 'bot' };
 const row = 'flex min-h-[44px] w-full items-center gap-[10px] px-[10px] py-[6px] text-left text-body lg:[@media(pointer:fine)]:min-h-[34px]';
-const railControl = 'relative flex min-h-[48px] w-[54px] flex-col items-center justify-center gap-[3px] pb-[4px] pt-[10px] text-[11px] leading-tight aria-expanded:before:block aria-[current=page]:before:block before:absolute before:inset-y-[10px] before:left-0 before:hidden before:w-[2px] before:rounded-full before:bg-fg';
+// t3 侧栏图标按钮：选中 / 展开只抬底色，不画竖条。
+const railControl = 'relative flex min-h-[48px] w-[54px] flex-col items-center justify-center gap-[3px] pb-[4px] pt-[9px] text-[11px] leading-tight';
 
 function MenuGroup({ label, children }: { label: string; children: ReactNode }) {
   return <section aria-label={label} className="border-t border-border pt-[5px]">
@@ -89,7 +90,7 @@ function RailDialog({ title, panel, trigger, onClose, children }: { title: strin
   return createPortal(<div className="fixed inset-0 z-50" onClick={onClose} data-testid="shell-overlay">
     <div ref={panelRef} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} data-testid={`shell-panel-${panel}`}
       style={{ left: position.left, top: position.top }}
-      className={`fixed max-h-[calc(100dvh-16px)] overflow-y-auto overscroll-contain rounded-overlay border border-border-strong bg-overlay shadow-overlay outline-none ${panel === 'more' ? 'w-[min(286px,calc(100vw-92px))] p-[8px]' : 'w-[min(420px,calc(100vw-92px))] p-4'}`}
+      className={`fixed max-h-[calc(100dvh-16px)] overflow-y-auto overscroll-contain rounded-overlay border border-border bg-overlay shadow-overlay outline-none ${panel === 'more' ? 'w-[min(286px,calc(100vw-92px))] p-[8px]' : 'w-[min(420px,calc(100vw-92px))] p-4'}`}
       onClick={(event) => event.stopPropagation()}>{children}</div>
   </div>, document.body);
 }
@@ -180,7 +181,7 @@ export function WorkbenchShell({ route, onWorkbench, children }: { route: Route 
   return <ShellContext.Provider value={{ openMenu: (from) => open('more', from), inboxOpen: panel === 'inbox' && tab === 'attention', panelOpen: panel !== null, attention, notifications, unread }}>
     <div className="flex h-full min-h-0 min-w-0" data-testid="workbench-shell">
       {wide ? <aside aria-label="全局导航" data-testid="app-rail" className="flex w-[68px] shrink-0 flex-col items-center gap-[4px] border-r border-border bg-surface-1 py-[12px]">
-        <div aria-hidden className="mb-[8px] grid size-[28px] place-items-center rounded-control bg-fg text-body font-semibold text-bg">a</div>
+        <div aria-hidden className="mb-[8px] grid size-[28px] place-items-center rounded-control bg-brand text-body font-semibold text-brand-fg shadow-xs">a</div>
         <GhostButton data-testid="shell-workbench" aria-label="工作台" title="工作台" aria-current={atWorkbench ? 'page' : undefined}
           className={railControl} onClick={onWorkbench}><Icon name="layers" size={18} />工作台</GhostButton>
         {railButton('inbox', '收件箱', 'queue', attention)}

@@ -350,7 +350,7 @@ function WindowBar({
     <nav
       aria-label="最小化的会话窗口"
       data-testid="window-bar"
-      className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex max-w-[calc(100%-8rem)] -translate-x-1/2 gap-1.5 overflow-x-auto rounded-lg border border-strong bg-overlay p-1 shadow-overlay"
+      className="pointer-events-auto absolute bottom-3 left-1/2 z-30 flex max-w-[calc(100%-8rem)] -translate-x-1/2 gap-1.5 overflow-x-auto rounded-lg border border-border bg-overlay p-1 shadow-overlay"
     >
       {items.map(({ windowId, session, title, waiting, blocks, agentLabel }) => {
         const style = session ? statusStyle(session.status, session.lastSeq) : null;

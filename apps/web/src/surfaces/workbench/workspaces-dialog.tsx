@@ -163,7 +163,7 @@ function WorkspaceRow({ view, onAct }: { view: WorkspaceViewDto; onAct: (mode: P
           <div className="relative shrink-0 md:hidden">
             <button className={SECONDARY_BUTTON} aria-label="更多操作" onClick={() => setMenu(!menu)}>⋯</button>
             {menu ? (
-              <div className="absolute right-0 z-10 mt-1 w-32 rounded-lg border border-strong bg-overlay py-1 shadow-overlay">
+              <div className="absolute right-0 z-10 mt-1 w-32 rounded-lg border border-border bg-overlay py-1 shadow-overlay">
                 {actions.map((action) => (
                   <button key={action.mode} className="block min-h-[44px] w-full px-3 py-2 text-left text-sub text-secondary outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => { setMenu(false); onAct(action.mode); }}>
                     {action.label}

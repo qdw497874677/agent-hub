@@ -335,7 +335,7 @@ function ModelSheet({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="flex max-h-[60vh] w-full flex-col overflow-hidden rounded-overlay border border-strong bg-overlay shadow-overlay sm:max-w-[440px]"
+        className="flex max-h-[60vh] w-full flex-col overflow-hidden rounded-overlay border border-border bg-overlay shadow-overlay sm:max-w-[440px]"
         onClick={(event) => event.stopPropagation()}
       >
         {command}
