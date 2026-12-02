@@ -52,7 +52,7 @@ function useReducedMotion(): boolean {
  * 抽屉的进出、拖拽关闭、Esc、焦点进出都收在这里，Sheet 和内联版共用一套手势阈值。
  * 拖动时直接跟手（关掉 transition），松手要么关、要么弹回。
  */
-function useSheetMotion(onClose: () => void, suspended = false) {
+function useSheetMotion(onClose: () => void, suspended = false, side: 'bottom' | 'left' = 'bottom') {
   const reduced = useReducedMotion();
   const [entered, setEntered] = useState(false);
   const [closing, setClosing] = useState(false);
@@ -142,7 +142,7 @@ function useSheetMotion(onClose: () => void, suspended = false) {
   const onPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     if (closingRef.current) return;
-    dragRef.current = { pointerId: event.pointerId, from: event.clientY };
+    dragRef.current = { pointerId: event.pointerId, from: side === 'left' ? event.clientX : event.clientY };
     movedRef.current = false;
     setDragging(true);
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -151,9 +151,9 @@ function useSheetMotion(onClose: () => void, suspended = false) {
   const onPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
     if (drag === null || drag.pointerId !== event.pointerId) return;
-    const delta = event.clientY - drag.from;
+    const delta = side === 'left' ? drag.from - event.clientX : event.clientY - drag.from;
     if (Math.abs(delta) > DRAG_SLOP_PX) movedRef.current = true;
-    // 只跟往下的方向；往上拖没有东西可露出来
+    // 只跟收起的方向（底部抽屉往下、左侧抽屉往左）；反方向没有东西可露出来
     offsetRef.current = Math.max(0, delta);
     setOffset(offsetRef.current);
   };
@@ -203,15 +203,17 @@ function useSheetMotion(onClose: () => void, suspended = false) {
     return () => window.clearTimeout(timer);
   }, [open, reduced]);
 
-  const translate = open ? (dragging ? `${offset}px` : '0px') : '100%';
+  const translate = open ? (dragging ? `${side === 'left' ? -offset : offset}px` : '0px') : side === 'left' ? '-100%' : '100%';
   const style: CSSProperties = {
-    transform: open && settled && !dragging ? undefined : `translateY(${translate})`,
+    transform: open && settled && !dragging ? undefined : side === 'left' ? `translateX(${translate})` : `translateY(${translate})`,
     transition: dragging || reduced ? 'none' : `transform ${closing ? SHEET_OUT_MS : SHEET_IN_MS}ms ${SHEET_EASE}`
   };
 
   return {
     panelRef,
     open,
+    /** 入场动画已走完、面板停在最终位置（拖动中为 false）。 */
+    settled: open && settled && !dragging,
     style,
     requestClose,
     grabberProps: {
@@ -312,6 +314,64 @@ export function Sheet({
           )}
         </div>
         {overlay}
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+/**
+ * 左侧导航抽屉（#291）：手机 / 平板上的持续导航（项目、工作区、会话）从左边进，
+ * 和桌面常驻左栏同一个位置；底部 Sheet 只留给短时选择。
+ * 模态：遮罩、Esc、焦点陷阱、关闭还焦点与 Sheet 相同；往左拖右缘把手或点遮罩收起。
+ */
+export function Drawer({
+  title,
+  onClose,
+  children,
+  testId,
+  zClassName = 'z-50',
+  suspended = false
+}: {
+  title: string;
+  onClose: () => void;
+  children: ReactNode;
+  testId?: string;
+  zClassName?: string;
+  suspended?: boolean;
+}) {
+  const motion = useSheetMotion(onClose, suspended, 'left');
+  useModalFocus(motion.panelRef, { initial: false, restore: false });
+  return createPortal(
+    <div className={`fixed inset-0 overflow-hidden ${zClassName}`} hidden={suspended} inert={suspended}>
+      <div
+        data-testid="dialog-scrim"
+        aria-hidden
+        className={`absolute inset-0 bg-black/55 transition-opacity duration-[240ms] motion-reduce:transition-none ${
+          motion.open ? 'opacity-100' : 'opacity-0'
+        }`}
+        onClick={motion.requestClose}
+      />
+      <div
+        data-testid="dialog-drawer"
+        data-settled={motion.settled ? 'true' : undefined}
+        style={{ ...motion.style, paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)', paddingLeft: 'env(safe-area-inset-left)' }}
+        className="absolute inset-y-0 left-0 flex h-full w-[min(calc(100vw_-_48px),360px)] flex-col overflow-hidden border-r border-strong bg-overlay shadow-overlay"
+      >
+        <div
+          ref={motion.panelRef}
+          role="dialog"
+          aria-modal="true"
+          aria-label={title}
+          tabIndex={-1}
+          data-testid={testId}
+          data-placement="left"
+          className="flex min-h-0 flex-1 flex-col outline-none"
+        >
+          {children}
+        </div>
+        {/* 右缘 12px 的拖拽条：往左拖超过 80px 收起；不放在内容上，免得和列表滚动抢手势。 */}
+        <div aria-hidden data-testid="dialog-drawer-edge" className="absolute inset-y-0 right-0 w-3 cursor-grab touch-none active:cursor-grabbing" onPointerDown={motion.grabberProps.onPointerDown} onPointerMove={motion.grabberProps.onPointerMove} onPointerUp={motion.grabberProps.onPointerUp} onPointerCancel={motion.grabberProps.onPointerCancel} />
       </div>
     </div>,
     document.body

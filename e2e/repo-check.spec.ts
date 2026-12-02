@@ -664,6 +664,8 @@ test('手机触控目标 · 项目页头与仓库检查/删除是分开的 44×4
     await mobileHeader.getByRole('button', { name: '打开侧栏' }).click();
     const drawer = page.getByTestId('nav-sheet');
     await expect(drawer).toBeVisible();
+    // 左侧抽屉从屏幕外滑入；等入场动画结束再量位置
+    await expect(page.getByTestId('dialog-drawer')).toHaveAttribute('data-settled', 'true');
     await expectTouchTarget(drawer.getByRole('button', { name: '搜索', exact: true }), '项目搜索', width);
     await expectTouchTarget(drawer.getByRole('button', { name: '新建', exact: true }), '新建菜单', width);
     await expectTouchTarget(drawer.getByRole('button', { name: '项目设置' }), '项目设置', width);
