@@ -510,7 +510,7 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
             }}
           />
         </div>
-        <button type="submit" data-testid="group-send" aria-label="发送" className={`${SMALL} min-h-[44px] min-w-[44px] shrink-0 bg-panel`} disabled={send.isPending || !text.trim()}>
+        <button type="submit" data-testid="group-send" aria-label="发送" className={`${SMALL} min-h-[44px] min-w-[44px] shrink-0 !border-transparent !bg-brand !text-brand-fg hover:!bg-brand/90`} disabled={send.isPending || !text.trim()}>
           {compact ? (
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
               <path d="M12 19V5M5 12l7-7 7 7" />
