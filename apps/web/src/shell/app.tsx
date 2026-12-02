@@ -26,7 +26,7 @@ import { BotsPage } from '../surfaces/im/bots.tsx';
 import { ObservePage } from './observe.tsx';
 import { MarketPage } from './market/page.tsx';
 import { modKeyLabel, useNarrow, useWide } from './device.ts';
-import { Sheet } from './dialog-shell.tsx';
+import { Drawer, Sheet } from './dialog-shell.tsx';
 import { TaskDetail } from '../surfaces/workbench/task-detail.tsx';
 import { UndoToast } from '../atoms/undo-toast.tsx';
 import { splitArchivedTasks } from '../atoms/task-display.ts';
@@ -728,12 +728,13 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
     <NewSessionWithModelContext.Provider value={(source, model) => setNewModelSession({ projectId: project.id, source, model })}>
     <div className="flex h-full">
       <div className="hidden h-full lg:flex">{sidebar()}</div>
-      {/* 手机/平板侧栏走同一个抽屉：Esc、焦点陷阱、外部点按关闭、关掉把焦点还给汉堡按钮。
+      {/* #291：手机/平板的项目导航是左侧抽屉（和桌面常驻左栏同一位置），不再用底部 Sheet。
+          手机/平板侧栏走同一个抽屉：Esc、焦点陷阱、外部点按关闭、关掉把焦点还给汉堡按钮。
           以前是个普通 div，键盘用户按 Esc 关不掉，Tab 还能跑到被遮住的页面里。 */}
       {!wide && sidebarOpen ? (
-        <Sheet title="项目与全部会话" testId="nav-sheet" scroll={false} suspended={settingsOpen} onClose={() => setSidebarOpen(false)}>
+        <Drawer title="项目与全部会话" testId="nav-sheet" suspended={settingsOpen} onClose={() => setSidebarOpen(false)}>
           {sidebar(() => setSidebarOpen(false))}
-        </Sheet>
+        </Drawer>
       ) : null}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
         {!hasDocumentHeader ? <>

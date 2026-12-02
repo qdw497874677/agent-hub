@@ -379,7 +379,7 @@ export function ProjectSidebar({
   );
 
   return (
-    <aside className={`flex min-h-0 shrink-0 flex-col border-r border-hair bg-panel ${drawer ? 'h-[calc(75dvh_-_28px)] w-full' : 'h-full w-64'}`} aria-label="项目导航" data-testid="project-sidebar">
+    <aside className={`flex min-h-0 shrink-0 flex-col border-r border-hair bg-panel ${drawer ? 'h-full w-full border-r-0' : 'h-full w-64'}`} aria-label="项目导航" data-testid="project-sidebar">
       {/* 项目切换：原生下拉保留（键盘 / 读屏 / 手机滚轮都现成），只是画成一行带首字母和箭头的按钮。 */}
       <div className="flex items-center gap-0.5 px-2 pb-2 pt-2">
         <label className="relative flex min-w-0 flex-1 items-center gap-2 rounded-control border border-hair px-1.5 hover:bg-hover focus-within:border-ring">
