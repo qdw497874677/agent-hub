@@ -379,7 +379,7 @@ export function ProjectSidebar({
   );
 
   return (
-    <aside className={`flex min-h-0 shrink-0 flex-col border-r border-hair bg-panel ${drawer ? 'h-[calc(75dvh_-_28px)] w-full' : 'h-full w-64'}`} aria-label="项目导航" data-testid="project-sidebar">
+    <aside className={`flex min-h-0 shrink-0 flex-col border-r border-hair bg-panel ${drawer ? 'h-full w-full border-r-0' : 'h-full w-64'}`} aria-label="项目导航" data-testid="project-sidebar">
       {/* 项目切换：原生下拉保留（键盘 / 读屏 / 手机滚轮都现成），只是画成一行带首字母和箭头的按钮。 */}
       <div className="flex items-center gap-0.5 px-2 pb-2 pt-2">
         <label className="relative flex min-w-0 flex-1 items-center gap-2 rounded-control border border-hair px-1.5 hover:bg-hover focus-within:border-ring">
@@ -435,7 +435,7 @@ export function ProjectSidebar({
                 <span className="min-w-0 flex-1">
                   <span className="block text-sub font-medium text-fg [overflow-wrap:anywhere]">{workspace.title}</span>
                   <span className="flex min-w-0 gap-1 text-meta text-tertiary" title={[workspaceWorkerLabel(workspace.workerId, worker?.label), workspace.detail].filter(Boolean).join(' · ')}>
-                    <span className={workspace.detail ? 'shrink-0 lg:max-w-[40%] lg:truncate' : 'shrink-0'}>{workspaceWorkerLabel(workspace.workerId, worker?.label)}{worker && worker.state !== 'online' ? ' · 离线' : ''}</span>
+                    <span className={workspace.detail ? 'shrink-0 max-w-[40%] truncate' : 'shrink-0'}>{workspaceWorkerLabel(workspace.workerId, worker?.label)}{worker && worker.state !== 'online' ? ' · 离线' : ''}</span>
                     {workspace.detail ? <span dir="rtl" className="min-w-0 truncate text-left">{workspace.detail}</span> : null}
                   </span>
                 </span>
