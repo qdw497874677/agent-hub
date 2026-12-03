@@ -58,6 +58,9 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
   const activePrompts = new Map<string, number>();
   // Active attempts cannot age out of the bounded recent-delivery cache.
   const activeDeliveries = new Set<string>();
+  const receiptPrompts = new WeakMap<RuntimeSession, Map<string, { sessionId: string; startAttemptId: string; dispatchAttemptId: string; deliveryId: string }>>();
+  const completedReceipts = new Set<string>();
+  const taggedSessions = new WeakSet<RuntimeSession>();
   const optionTails = new Map<string, Promise<void>>();
   const otherOperations = new Map<string, number>();
   const promptEntries = new Map<string, number>();
@@ -114,6 +117,16 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       if (record) attemptedBits[index]! |= mask;
     }
     return present;
+  }
+  function refusePrompt(command: Extract<ServerToWorker, { kind: 'prompt' }>): void {
+    if (command.startAttemptId === undefined || !command.deliveryId || attempted(command.deliveryId)) return;
+    if (command.dispatchAttemptId !== undefined) {
+      // A durable reservation proves the delivery may have crossed the adapter
+      // boundary, even if this process has no in-memory attempt history.
+      try { if (!ctx.turnOutbox || ctx.turnOutbox.hasDelivery(command.deliveryId)) return; }
+      catch (error) { options.onLog?.(`turn receipt refusal check failed: ${message(error)}`); return; }
+    }
+    transport.sendOnOrigin(command, { type: 'prompt_start_refused', sessionId: command.sessionId, startAttemptId: command.startAttemptId, deliveryId: command.deliveryId, ...(command.dispatchAttemptId ? { dispatchAttemptId: command.dispatchAttemptId } : {}) });
   }
   const closeTails = new Map<string, Promise<void>>();
   function closeOwnedTerminals(sessionId: string): Promise<void> {
@@ -633,6 +646,24 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
           touch(eventSessionId);
           const enriched = await withBytes(eventSessionId, event);
           if (sessions.get(eventSessionId) !== session) break;
+          if (event.kind === 'ended') {
+            const prompts = receiptPrompts.get(session);
+            const tagged = !!prompts?.size;
+            const deliveryId = event.deliveryId;
+            const receipt = deliveryId ? prompts?.get(deliveryId) : undefined;
+            if (receipt && receipt.sessionId === eventSessionId && !isUnknownOutcomeEnded(event)) {
+              try {
+                const frame = ctx.turnOutbox!.complete(receipt, event as Extract<SessionEventDto, { kind: 'ended' }> & { deliveryId: string });
+                prompts!.delete(deliveryId!);
+                completedReceipts.add(deliveryId!);
+                if (completedReceipts.size > 1000) completedReceipts.delete(completedReceipts.values().next().value as string);
+                transport.sendTurnReceipt(frame);
+                if (sessions.get(eventSessionId) === session && pendingSubagents(session) > 0) startResync(eventSessionId, session);
+              } catch (error) { options.onLog?.(`turn receipt persistence failed: ${message(error)}`); }
+              continue;
+            }
+            if (tagged || taggedSessions.has(session) || (deliveryId && completedReceipts.has(deliveryId))) continue;
+          }
           transport.send({ type: 'event', sessionId: eventSessionId, event: enriched as SessionEventDto });
           // ended 只是**这一轮**结束：进程留着（保活），下一句 prompt 直接发，只告诉 hub 它还活着。
           // 真结束（进程退出 / dispose_session / 空闲回收）才发 status:'ended'。
@@ -1088,8 +1119,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
 
     const sessionId = command.sessionId;
     if (reservationOf(sessionId)) {
-      if (command.kind === 'prompt' && command.startAttemptId !== undefined && command.deliveryId && !attempted(command.deliveryId))
-        transport.sendOnOrigin(command, { type: 'prompt_start_refused', sessionId, startAttemptId: command.startAttemptId, deliveryId: command.deliveryId });
+      if (command.kind === 'prompt') refusePrompt(command);
       return;
     }
     const pendingStart = starting.get(sessionId);
@@ -1104,9 +1134,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
         return !!session && sessions.get(sessionId) === session && (!current || (!managedGeneration(current) && current.ready && current.session === session));
       };
       const refuse = (): void => {
-        if (command.startAttemptId !== undefined && command.deliveryId && !attempted(command.deliveryId)) {
-          transport.sendOnOrigin(command, { type: 'prompt_start_refused', sessionId, startAttemptId: command.startAttemptId, deliveryId: command.deliveryId });
-        }
+        refusePrompt(command);
       };
       // Exact active/recent dedup controls execution; Bloom positives are only
       // evidence to withhold refusal, never grounds to drop a fresh prompt.
@@ -1127,6 +1155,20 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       }
       if (command.deliveryId && (seenDeliveries.has(command.deliveryId) || activeDeliveries.has(command.deliveryId))) return;
       if (!matches()) { refuse(); return; }
+      if (command.dispatchAttemptId !== undefined) {
+        if (ctx.closed) return;
+        if (!command.deliveryId || !command.startAttemptId || !ctx.turnOutbox || !ctx.turnReceiptAccepted || !transport.isOrigin(command, ctx.socket!)) { refuse(); return; }
+        const key = { sessionId, startAttemptId: command.startAttemptId, dispatchAttemptId: command.dispatchAttemptId, deliveryId: command.deliveryId };
+        try {
+          const reservation = ctx.turnOutbox.reserve(key);
+          if (reservation !== 'reserved') { if (reservation === 'full') refuse(); return; }
+        } catch (error) { options.onLog?.(`turn receipt reservation failed: ${message(error)}`); return; }
+        let prompts = receiptPrompts.get(session!);
+        if (!prompts) { prompts = new Map(); receiptPrompts.set(session!, prompts); }
+        prompts.set(command.deliveryId, key);
+        taggedSessions.add(session!);
+      }
+      else taggedSessions.delete(session!);
       if (command.deliveryId) {
         seenDeliveries.add(command.deliveryId);
         activeDeliveries.add(command.deliveryId);
@@ -1265,8 +1307,8 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
           if (!sessions.has(command.sessionId)) generations.delete(command.sessionId);
           return true;
         }
-      } else if (command.startAttemptId !== undefined) {
-        if (command.deliveryId && !attempted(command.deliveryId)) transport.sendOnOrigin(command, { type: 'prompt_start_refused', sessionId: command.sessionId, startAttemptId: command.startAttemptId, deliveryId: command.deliveryId });
+      } else if (command.startAttemptId !== undefined || command.dispatchAttemptId !== undefined) {
+        if (command.kind === 'prompt') refusePrompt(command);
         return true;
       }
       return false;

@@ -23,8 +23,10 @@ import type { ServiceHost } from '../service-host.ts';
 import type { UpdateReport } from '../updater.ts';
 import type { RuntimeManager } from '../runtime-jobs.ts';
 import type { HarnessRegistry } from '../harness-registry.ts';
+import type { TurnOutbox } from './turn-outbox.ts';
 
 export interface WorkerLinkOptions {
+  readonly turnReceiptDir?: string;
   readonly url: string;
   readonly token: string;
   readonly workerId: string;
@@ -181,7 +183,7 @@ export interface WorkerLinkOptions {
 /** 默认会话指令：长连接上所有「对某条会话做事」的帧。其余（welcome / rpc / 更新 / 安装 …）各有专门通路。 */
 export type SessionCommand = Exclude<
   ServerToWorker,
-  { kind: 'update' | 'update_commit' | 'update_abort' | 'rpc' | 'enrolled' | 'welcome' | 'probe' | 'runtime_job' | 'credential_rotate' | 'terminal_input' | 'workdir_terminal_input_v1' | 'workdir_terminal_detach_v1' | 'agent_config' }
+  { kind: 'update' | 'update_commit' | 'update_abort' | 'rpc' | 'enrolled' | 'welcome' | 'turn_receipt_ack_v1' | 'probe' | 'runtime_job' | 'credential_rotate' | 'terminal_input' | 'workdir_terminal_input_v1' | 'workdir_terminal_detach_v1' | 'agent_config' }
 >;
 
 /** transport 把解码后的非会话帧交给门面装配好的处理器，避免模块间运行时循环依赖。 */
@@ -201,6 +203,8 @@ export interface TransportHandlers {
  */
 export interface LinkCtx {
   readonly options: WorkerLinkOptions;
+  turnOutbox: TurnOutbox | null;
+  turnReceiptAccepted: boolean;
   /** 模型提供商的本机中继（ADR 0013）：只听 loopback，按会话发令牌。 */
   readonly providerRelay: ProviderRelay;
   /** 经 hub 中转时 hub 给的是路径：按自己连的 hub 地址补全（ws→http，去掉 /worker）。 */
@@ -272,6 +276,8 @@ export function createLinkCtx(options: WorkerLinkOptions): LinkCtx {
   })();
   return {
     options,
+    turnOutbox: null,
+    turnReceiptAccepted: false,
     providerRelay: createProviderRelay(),
     hubHttp,
     socket: null,

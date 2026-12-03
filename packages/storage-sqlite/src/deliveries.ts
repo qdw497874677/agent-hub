@@ -11,6 +11,10 @@ export function createSqliteDeliveries(db: DatabaseSync): DeliveryQueue {
     next_at INTEGER, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
   db.exec('CREATE INDEX IF NOT EXISTS message_delivery_due ON message_delivery(state, next_at)');
   db.exec('CREATE INDEX IF NOT EXISTS message_delivery_session ON message_delivery(session_id, created_at)');
+  const columns = new Set((db.prepare('PRAGMA table_info(message_delivery)').all() as { name: string }[]).map((c) => c.name));
+  for (const column of ['dispatch_worker_id', 'dispatch_start_attempt_id', 'dispatch_attempt_id', 'dispatch_after_seq']) {
+    if (!columns.has(column)) db.exec(`ALTER TABLE message_delivery ADD COLUMN ${column} ${column === 'dispatch_after_seq' ? 'INTEGER' : 'TEXT'}`);
+  }
   type Row = { id: string; session_id: string; seq: number; kind: string; payload: string; state: string; attempt: number; next_at: number | null; last_error: string | null; created_at: number; updated_at: number };
   const toDelivery = (r: Row): Delivery => ({
     id: r.id, sessionId: r.session_id, seq: r.seq, kind: r.kind as Delivery['kind'], payload: JSON.parse(r.payload) as unknown,
@@ -38,7 +42,7 @@ export function createSqliteDeliveries(db: DatabaseSync): DeliveryQueue {
   const wake = db.prepare(`UPDATE message_delivery SET next_at = ? WHERE kind = 'prompt' AND state = 'queued' AND COALESCE(next_at, 0) > ?`);
   // 原子认领队首：自述还在 queued/undelivered，前面没有更早的未完成项（created_at、seq、id 全序），
   // 且同一会话没有别的 sending。单条 UPDATE + NOT EXISTS 在 SQLite 里是原子的。
-  const claimSend = db.prepare(`UPDATE message_delivery SET state = 'sending', updated_at = ?
+  const claimSend = db.prepare(`UPDATE message_delivery SET state = 'sending', updated_at = ?, dispatch_worker_id = ?, dispatch_start_attempt_id = ?, dispatch_attempt_id = ?, dispatch_after_seq = ?
     WHERE id = ? AND kind = 'prompt' AND state IN ('queued','undelivered')
       AND NOT EXISTS (SELECT 1 FROM message_delivery e
         WHERE e.session_id = message_delivery.session_id AND e.kind = 'prompt'
@@ -62,9 +66,14 @@ export function createSqliteDeliveries(db: DatabaseSync): DeliveryQueue {
     async save(d) {
       write(d);
     },
-    async claimSend(id, now) {
+    async claimSend(id, now, binding) {
       // 单条 UPDATE 是原子的：并发两个入口只有一个能把状态翻成 sending。
-      return Number(claimSend.run(now, id).changes) > 0;
+      return Number(claimSend.run(now, binding?.workerId ?? null, binding?.startAttemptId ?? null, binding?.dispatchAttemptId ?? null, binding?.afterSeq ?? null, id).changes) > 0;
+    },
+    async dispatchBinding(id) {
+      const r = db.prepare('SELECT dispatch_worker_id, dispatch_start_attempt_id, dispatch_attempt_id, dispatch_after_seq FROM message_delivery WHERE id = ?').get(id) as { dispatch_worker_id: string | null; dispatch_start_attempt_id: string | null; dispatch_attempt_id: string | null; dispatch_after_seq: number | null } | undefined;
+      return r?.dispatch_worker_id && r.dispatch_start_attempt_id && r.dispatch_attempt_id && r.dispatch_after_seq !== null
+        ? { workerId: r.dispatch_worker_id, startAttemptId: r.dispatch_start_attempt_id, dispatchAttemptId: r.dispatch_attempt_id, afterSeq: r.dispatch_after_seq } : null;
     },
     async finishSending(sessionId, id, now) {
       return Number(finishSending.run(now, sessionId, id).changes) > 0;

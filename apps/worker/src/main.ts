@@ -445,6 +445,7 @@ const serviceHost = createServiceHost({
 });
 
 const link = connectWorkerLink({
+  turnReceiptDir: join(stateDir, 'turn-receipts-v1'),
   ...(inventory ? { inventory } : {}),
   url: hubUrl,
   token,

@@ -1,5 +1,13 @@
 import type { Delivery, DeliveryKind } from '../delivery.ts';
 
+/** Private dispatch fence; never included in Delivery projections. */
+export interface TurnDispatchBinding {
+  readonly workerId: string;
+  readonly startAttemptId: string;
+  readonly dispatchAttemptId: string;
+  readonly afterSeq: number;
+}
+
 /** 认领结果：send 为真才可以立刻派给 worker，否则调用方必须停手，让队首先走。 */
 export interface PromptClaim {
   readonly delivery: Delivery;
@@ -16,7 +24,8 @@ export interface DeliveryQueue {
    * 返回 false 说明另一个入口（定时泵 / 回合结束 / 立即重试）已经抢走了，或者前面还有没走完的消息，
    * 调用方都不能派发。
    */
-  claimSend(id: string, now: number): Promise<boolean>;
+  claimSend(id: string, now: number, binding?: TurnDispatchBinding): Promise<boolean>;
+  dispatchBinding(id: string): Promise<TurnDispatchBinding | null>;
   /**
    * 完成一次认领：只有 id 属于该会话且仍在 sending 时才改成 delivered，attempt + 1，清掉 nextAt / lastError。
    * 返回 false（重复完成 / 会话不符 / 已经不是 sending）时不改任何行。

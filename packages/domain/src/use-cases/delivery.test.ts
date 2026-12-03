@@ -8,7 +8,7 @@ import { asAgentId, type SessionId } from '../ids.ts';
 import { createProjectUseCase } from './projects.ts';
 import { createTaskUseCase } from './tasks.ts';
 import { deriveSessionUseCase } from './sessions.ts';
-import { ingestWorkerEvent, promptSessionUseCase } from './conversation.ts';
+import { ingestTurnReceipt, ingestWorkerEvent, promptSessionUseCase } from './conversation.ts';
 import { cancelDelivery, attemptDelivery, findDeliveryEnded, pumpDeliveries, reconcileInFlightDelivery, reconcileSendingDeliveries, recoverOrphanedTurns, releaseAfterTurn, releaseAfterTurnResult, requeueRefusedPrompt, resolveOrphanTurnMs, retryDeliveryNow, turnInProgress, ORPHAN_TURN_MS, TURN_STALE_MS, TURN_WAIT_MS } from './delivery.ts';
 import { recordEvent } from './sessions.ts';
 import { flagStalledSessions } from './stall.ts';
@@ -86,6 +86,89 @@ async function world(overrides: Parameters<typeof inMemoryDeps>[0] = {}) {
 }
 
 type World = Awaited<ReturnType<typeof world>>;
+
+test('receipt fence: wrong, unknown, duplicate, stale refusal and redispatch', async () => {
+  const w = await world({ queue: serialQueue() });
+  const session = (await w.deps.sessions.byId(w.sid))!;
+  await w.deps.sessions.save({ ...session, workerId: 'worker' });
+  const delivery = { id: 'receipt', sessionId: w.sid, seq: session.lastSeq, kind: 'prompt' as const, payload: { text: 'x', parts: [] }, state: 'queued' as const, attempt: 0, nextAt: null, lastError: null, createdAt: 1000, updatedAt: 1000 };
+  await w.deliveries.save(delivery);
+  assert.equal(await w.deliveries.claimSend(delivery.id, 1000), true);
+  assert.equal(await requeueRefusedPrompt(w.deps, w.sid, delivery.id, { workerId: 'worker', startAttemptId: 'start', dispatchAttemptId: 'foreign' }), false);
+  assert.equal(await requeueRefusedPrompt(w.deps, w.sid, delivery.id), true);
+  const first = { workerId: 'worker', startAttemptId: 'start', dispatchAttemptId: 'first', afterSeq: session.lastSeq };
+  assert.equal(await w.deliveries.claimSend(delivery.id, 1001, first), true);
+  const done = { kind: 'ended', outcome: 'done', deliveryId: delivery.id } as const;
+  assert.equal(await ingestTurnReceipt(w.deps, 'worker', w.sid, 'start', 'wrong', done), false);
+  assert.equal(await ingestTurnReceipt(w.deps, 'worker', w.sid, 'start', 'first', { ...done, outcomeUnknown: true }), false);
+  assert.equal(await ingestTurnReceipt(w.deps, 'worker', w.sid, 'start', 'first', { kind: 'ended', outcome: 'done' }), false);
+  await ingestWorkerEvent(w.deps, w.sid, done);
+  await ingestWorkerEvent(w.deps, w.sid, { kind: 'ended', outcome: 'done' });
+  assert.equal(await findDeliveryEnded(w.deps, delivery), null);
+  assert.equal(await requeueRefusedPrompt(w.deps, w.sid, delivery.id), false);
+  assert.equal(await requeueRefusedPrompt(w.deps, w.sid, delivery.id, { ...first, dispatchAttemptId: 'wrong' }), false);
+  assert.equal(await requeueRefusedPrompt(w.deps, w.sid, delivery.id, first), true);
+  assert.equal(await requeueRefusedPrompt(w.deps, w.sid, delivery.id, first), false);
+  const second = { ...first, dispatchAttemptId: 'second' };
+  assert.equal(await w.deliveries.claimSend(delivery.id, 1002, second), true);
+  assert.equal(await requeueRefusedPrompt(w.deps, w.sid, delivery.id, first), false);
+  const beforeMove = (await w.deps.sessions.byId(w.sid))!;
+  await w.deps.sessions.save({ ...beforeMove, workerId: 'other' });
+  assert.equal(await requeueRefusedPrompt(w.deps, w.sid, delivery.id, second), false);
+  await w.deps.sessions.save(beforeMove);
+  assert.equal(await ingestTurnReceipt(w.deps, 'worker', w.sid, 'start', 'first', done), false);
+  let published = 0;
+  const deps = { ...w.deps, stream: { ...w.deps.stream, publish: (frame: Parameters<typeof w.deps.stream.publish>[0]) => { if (frame.event?.kind === 'ended') published++; w.deps.stream.publish(frame); } } };
+  assert.equal(await ingestTurnReceipt(deps, 'worker', w.sid, 'start', 'second', done), true);
+  assert.equal(await ingestTurnReceipt(w.deps, 'worker', w.sid, 'start', 'second', done), true);
+  assert.equal(await ingestTurnReceipt(w.deps, 'worker', w.sid, 'start', 'second', { ...done, outcome: 'failed' }), false);
+  assert.equal(await ingestTurnReceipt(w.deps, 'worker', w.sid, 'start', 'second', { ...done, reason: 'different' }), false);
+  assert.equal((await w.deps.sessions.eventsAfter(w.sid, session.lastSeq)).filter((e) => e.event.kind === 'ended').length, 1);
+  assert.equal(published, 1);
+  assert.equal(await w.deliveries.finishSending(w.sid, delivery.id, 1003), true);
+  assert.equal(await ingestTurnReceipt(w.deps, 'worker', w.sid, 'start', 'second', done), true);
+  assert.equal(await requeueRefusedPrompt(w.deps, w.sid, delivery.id, second), false);
+  const changed = (await w.deps.sessions.byId(w.sid))!;
+  await w.deps.sessions.save({ ...changed, workerId: 'other' });
+  assert.equal(await ingestTurnReceipt(w.deps, 'worker', w.sid, 'start', 'second', done), false);
+});
+
+test('negotiated dispatch binds exact ready placement and local unsent retry changes attempt', async () => {
+  const w = await world({ queue: serialQueue() });
+  w.online();
+  const original = (await w.deps.sessions.byId(w.sid))!;
+  await w.deps.sessions.save({ ...original, workerId: 'local' });
+  let deferred = true;
+  const commands: Extract<WorkerCommand, { kind: 'prompt' }>[] = [];
+  const dispatch = w.deps.gateway.dispatch;
+  const deps = { ...w.deps, gateway: { ...w.deps.gateway,
+    sessionStartReadiness: (): SessionStartReadiness => ({ state: 'ready', startAttemptId: 'start' }),
+    supportsTurnReceipt: (sid: SessionId, worker: string, start: string) => sid === w.sid && worker === 'local' && start === 'start',
+    dispatch: async (command: WorkerCommand) => {
+      if (command.kind === 'prompt') {
+        commands.push(command);
+        if (deferred) return err({ code: 'unavailable' as const, message: 'not sent', deliveryDeferred: true as const });
+      }
+      return dispatch(command);
+    }
+  } };
+  const result = await promptSessionUseCase(deps, { sessionId: w.sid, text: 'A' });
+  assert.ok(result.ok && result.value.deliveryId);
+  await settle();
+  const id = result.value.deliveryId;
+  assert.equal((await w.deliveries.byId(id))?.state, 'queued');
+  assert.ok(commands[0]?.dispatchAttemptId);
+  deferred = false;
+  w.tick(TURN_WAIT_MS);
+  await pumpDeliveries(deps);
+  assert.ok(commands[1]?.dispatchAttemptId);
+  assert.notEqual(commands[0]!.dispatchAttemptId, commands[1]!.dispatchAttemptId);
+  const binding = await w.deliveries.dispatchBinding(id);
+  assert.equal(binding?.dispatchAttemptId, commands[1]!.dispatchAttemptId);
+  const done = { kind: 'ended', outcome: 'done', deliveryId: id } as const;
+  assert.equal(await ingestTurnReceipt(deps, 'local', w.sid, 'start', commands[0]!.dispatchAttemptId!, done), false);
+  assert.equal(await ingestTurnReceipt(deps, 'local', w.sid, 'start', commands[1]!.dispatchAttemptId!, done), true);
+});
 
 test('release result requires exact terminal evidence and successful CAS, including concurrent and out-of-order callbacks', async () => {
   const w = await world({ queue: serialQueue() });

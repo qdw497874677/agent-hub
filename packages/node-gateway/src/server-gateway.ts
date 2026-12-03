@@ -22,6 +22,7 @@ import {
   WORKER_CAPABILITY_MODEL_RESUME_V1,
   WORKER_CAPABILITY_MODEL_REVERIFY_V2,
   WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
+  WORKER_CAPABILITY_TURN_RECEIPT_V1,
   modelResumeInspect,
   modelResumePrepare,
   branchAgentSessionRefSchema,
@@ -184,6 +185,9 @@ export interface GatewayHooks {
   /** Check isCurrent immediately before each asynchronous side effect; it expires on any new ownership attempt. */
   onSessionStartEnded?(workerId: string, sessionId: SessionId, startAttemptId: string, isCurrent: () => boolean): void;
   onPromptStartRefused?(workerId: string, sessionId: SessionId, deliveryId: string): void;
+  /** Acknowledge only a committed, exactly identified terminal. May arrive on a later socket. */
+  onTurnReceipt?(workerId: string, sessionId: SessionId, startAttemptId: string, dispatchAttemptId: string, event: Extract<SessionEvent, {kind: 'ended'}>): Promise<boolean>;
+  onTurnReceiptRefused?(workerId: string, sessionId: SessionId, deliveryId: string, startAttemptId: string, dispatchAttemptId: string): Promise<boolean>;
   onStatus(workerId: string, sessionId: SessionId, status: RuntimeStatus, reason?: string, sessionStart?: SessionStartMetadata): void;
   onWorkerGone(workerId: string, reason: string): void;
   /**
@@ -339,6 +343,7 @@ interface Registered {
   modelResume: boolean;
   modelReverify: boolean;
   modelLiveInspect: boolean;
+  turnReceipts: boolean;
   helloSessions: Set<string>;
   optionReceipt: boolean;
   branchAttempt: boolean;
@@ -521,6 +526,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     workerId: string; socket: WebSocket; attemptId: string; startedAt: number;
     state: 'starting' | 'ready' | 'failed'; reason?: 'runtime' | 'configuration';
     modelResume?: { ref: string; model: string; proven: boolean };
+    receiptDispatch?: { deliveryId: string; dispatchAttemptId: string };
     deliveries: Map<string, number>; seen: Uint8Array;
   }>();
   const optionRequests = new Map<string, { requestId: string; optionId: string; socket: WebSocket; workerId: string; start: unknown; consumed: boolean }>();
@@ -665,6 +671,12 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     start.state = 'ready';
     return true;
   }
+  function supportsTurnReceipt(sessionId: SessionId, workerId: string, startAttemptId: string): boolean {
+    const entry = online(workerId);
+    if (!entry?.turnReceipts || !canInvoke(entry.capabilities, 'sessions')) return false;
+    const readiness = sessionStartReadiness(sessionId, workerId);
+    return readiness.state === 'ready' && readiness.startAttemptId === startAttemptId;
+  }
   function invalidateSocket(socket: WebSocket): void {
     for (const [id, start] of starts) if (start.socket === socket) starts.delete(id);
     for (const [id, end] of endedStarts) if (end.socket === socket) endedStarts.delete(id);
@@ -739,10 +751,14 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         return { ok: false, error: { ...conflict('Session start readiness changed before prompt dispatch; command not sent'), deliveryDeferred: true } };
       }
     }
+    if (command.kind === 'prompt' && command.dispatchAttemptId !== undefined &&
+        (!command.deliveryId || !command.startAttemptId || !supportsTurnReceipt(command.sessionId as SessionId, workerId, command.startAttemptId))) {
+      return { ok: false, error: { ...conflict('Turn receipt negotiation changed; prompt not sent'), deliveryDeferred: true } };
+    }
     // Reserve before send: even an exception may have handed off bytes. If the
     // ID is ever retried, neither receipt can prove which dispatch was refused.
     let newProof: { deliveries: Map<string, number>; deliveryId: string } | undefined;
-    if (command.kind === 'prompt' && command.deliveryId && command.startAttemptId) {
+    if (command.kind === 'prompt' && command.deliveryId && command.startAttemptId && command.dispatchAttemptId === undefined) {
       // A receipt for an earlier generation cannot identify which dispatch a
       // delivery-only callback refers to once this ID is sent again.
       for (const [proofSocket, retired] of retiredProofs) {
@@ -768,6 +784,10 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       return { ok: false, error: unavailable('Worker send failed; delivery outcome unknown, do not automatically replay') };
     }
     if (newProof) newProof.deliveries.set(newProof.deliveryId, 1);
+    if (command.kind === 'prompt' && command.deliveryId && command.dispatchAttemptId) {
+      const start = starts.get(command.sessionId);
+      if (start) start.receiptDispatch = { deliveryId: command.deliveryId, dispatchAttemptId: command.dispatchAttemptId };
+    }
     if (command.kind === 'start_session') {
       entry.branchAttempts.delete(command.sessionId);
       if (command.branchAttemptId !== undefined && command.branch) entry.branchAttempts.set(command.sessionId, { attemptId: command.branchAttemptId, sourceRef: command.branch.fromAgentSessionRef });
@@ -1330,6 +1350,11 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           modelResume: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_RESUME_V1) === true,
           modelReverify: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_REVERIFY_V2) === true,
           modelLiveInspect: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1) === true,
+          turnReceipts: !!hooks.onTurnReceipt && !!hooks.onTurnReceiptRefused &&
+            ((provenLocal && frame.origin === 'local') || ('via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId)) &&
+            canInvoke(verdict.capabilities ?? null, 'sessions') &&
+            frame.capabilities?.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) === true &&
+            frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
           helloSessions: new Set(frame.sessions),
           optionReceipt: frame.capabilities?.includes(WORKER_CAPABILITY_OPTION_RECEIPT) === true,
           branchAttempt: frame.capabilities?.includes(WORKER_CAPABILITY_BRANCH_ATTEMPT) === true,
@@ -1375,7 +1400,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         socket.send(
           JSON.stringify({
             kind: 'welcome',
-            accepts: [WORKER_CAPABILITY_METRICS, WORKER_CAPABILITY_NATIVE_BRANCH, WORKER_CAPABILITY_SESSION_START_READY],
+            accepts: [WORKER_CAPABILITY_METRICS, WORKER_CAPABILITY_NATIVE_BRANCH, WORKER_CAPABILITY_SESSION_START_READY,
+              ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : [])],
             heartbeat: { intervalMs: policy.intervalMs, missLimit: policy.missLimit, echoMs: policy.echoMs },
             ...(entry.capabilities ? { capabilities: [...entry.capabilities] } : {})
           } satisfies ServerToWorker)
@@ -1419,6 +1445,22 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       if (!entry || entry.socket !== socket || registry.get(entry.workerId) !== entry || socket.readyState !== WebSocket.OPEN) return; // 当前连接以外的帧不算
       entry.lastSeenAt = now();
 
+      if (frame.type === 'turn_receipt_v1') {
+        if (!entry.turnReceipts || !canInvoke(entry.capabilities, 'sessions') || isUnknownOutcomeEnded(frame.event)) return;
+        const { sessionId, startAttemptId, dispatchAttemptId, event } = frame;
+        // After reconnect this socket need not host any runtime. Authority comes from the
+        // original durable claim, not hello.sessions, idle, or the current start.
+        // The session queue may be waiting for an RPC reply on this socket. Schedule the
+        // ordered ingestion immediately but never hold the socket inbox while waiting for it.
+        const sender = entry;
+        void hooks.onTurnReceipt?.(sender.workerId, sessionId as SessionId, startAttemptId, dispatchAttemptId, event).then((committed) => {
+          if (!committed || sender.socket !== socket || registry.get(sender.workerId) !== sender || socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify({ kind: 'turn_receipt_ack_v1', sessionId, startAttemptId, dispatchAttemptId, deliveryId: event.deliveryId } satisfies ServerToWorker));
+          const start = starts.get(sessionId);
+          if (start?.attemptId === startAttemptId && start.receiptDispatch?.dispatchAttemptId === dispatchAttemptId) delete start.receiptDispatch;
+        }).catch(() => hooks.onLog?.('回合回执未确认；Worker 保留原回执'));
+        return;
+      }
       if (frame.type === 'rpc') {
         entry.channel?.receive(frame.frame);
         return;
@@ -1583,6 +1625,20 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           : metadata);
       } else if (frame.type === 'prompt_start_refused') {
         const start = starts.get(frame.sessionId);
+        if (frame.dispatchAttemptId !== undefined) {
+          if (!entry.turnReceipts || !start || start.socket !== socket || start.workerId !== from || start.attemptId !== frame.startAttemptId ||
+              placement.get(frame.sessionId) !== from || start.receiptDispatch?.deliveryId !== frame.deliveryId ||
+              start.receiptDispatch.dispatchAttemptId !== frame.dispatchAttemptId) return;
+          const sender = entry;
+          void hooks.onTurnReceiptRefused?.(from, frame.sessionId as SessionId, frame.deliveryId, frame.startAttemptId, frame.dispatchAttemptId).then((refused) => {
+            if (!refused || starts.get(frame.sessionId) !== start || start.receiptDispatch?.dispatchAttemptId !== frame.dispatchAttemptId) return;
+            delete start.receiptDispatch;
+            start.state = 'failed';
+            start.reason = 'runtime';
+            hooks.onSessionStartChanged?.(from, frame.sessionId as SessionId, sessionStartMetadata(frame.sessionId, from, sender, socket));
+          }).catch(() => hooks.onLog?.('拒收凭据未确认；未授权再次派发'));
+          return;
+        }
         if (start && start.socket === socket && start.workerId === from && start.attemptId === frame.startAttemptId && placement.get(frame.sessionId) === from && start.deliveries.get(frame.deliveryId) === 1) {
           // Retain consumed proof so redispatch cannot authorize a replay.
           start.deliveries.set(frame.deliveryId, 2);
@@ -1865,6 +1921,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     prepareModelResume,
     acceptModelResume,
     sessionStartReadiness,
+    supportsTurnReceipt,
     retrySessionStart(sessionId: SessionId, workerId?: string | null): void {
       const end = endedStarts.get(sessionId);
       if (end && (!workerId || end.workerId === workerId)) endedStarts.delete(sessionId);
@@ -2212,6 +2269,7 @@ function toWire(command: WorkerCommand): ServerToWorker {
         kind: 'prompt', sessionId: command.sessionId, text: command.text, parts: [...command.parts],
         ...(command.deliveryId ? { deliveryId: command.deliveryId } : {}),
         ...(command.startAttemptId === undefined ? {} : { startAttemptId: command.startAttemptId }),
+        ...(command.dispatchAttemptId === undefined ? {} : { dispatchAttemptId: command.dispatchAttemptId }),
         ...(command.messageOrigin === undefined ? {} : { messageOrigin: command.messageOrigin })
       };
     case 'interrupt':

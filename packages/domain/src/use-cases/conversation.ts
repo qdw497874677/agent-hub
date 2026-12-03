@@ -453,7 +453,36 @@ export function ingestWorkerEvent(
   sessionId: SessionId,
   event: SessionEvent
 ): Promise<Result<Session, DomainError>> {
+  return deps.queue.run(sessionId, () => ingestWorkerEventClaimed(deps, sessionId, event, false));
+}
+
+type IngestDeps = Parameters<typeof ingestWorkerEvent>[0];
+
+/** Ingest a receipt only against its durable dispatch fence; duplicates ACK only the same event. */
+export function ingestTurnReceipt(
+  deps: IngestDeps, workerId: string, sessionId: SessionId, startAttemptId: string, dispatchAttemptId: string,
+  event: Extract<SessionEvent, { kind: 'ended' }>
+): Promise<boolean> {
   return deps.queue.run(sessionId, async () => {
+    if (!workerId || !startAttemptId || !dispatchAttemptId || !event.deliveryId || isUnknownOutcomeEnded(event) || !deps.deliveries) return false;
+    const session = await deps.sessions.byId(sessionId);
+    if (!session || session.workerId !== workerId) return false;
+    const delivery = await deps.deliveries.byId(event.deliveryId);
+    if (!delivery || delivery.sessionId !== sessionId || (delivery.state !== 'sending' && delivery.state !== 'delivered')) return false;
+    const binding = await deps.deliveries.dispatchBinding(delivery.id);
+    if (!binding || binding.workerId !== workerId || binding.startAttemptId !== startAttemptId || binding.dispatchAttemptId !== dispatchAttemptId) return false;
+    const canonical = (value: SessionEvent) => JSON.stringify(Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => a.localeCompare(b)));
+    const same = (stored: SessionEvent) => canonical(stored) === canonical(event);
+    const existing = await findDeliveryEnded(deps, delivery);
+    if (existing) return same(existing.event);
+    if (delivery.state !== 'sending') return false;
+    await ingestWorkerEventClaimed(deps, sessionId, event, true);
+    const recorded = await findDeliveryEnded(deps, delivery);
+    return !!recorded && same(recorded.event);
+  });
+}
+
+async function ingestWorkerEventClaimed(deps: IngestDeps, sessionId: SessionId, event: SessionEvent, receipt: boolean): Promise<Result<Session, DomainError>> {
     const session = await deps.sessions.byId(sessionId);
     if (!session) return err(notFound('会话不存在'));
     if (await deps.modelResumes?.byId(sessionId)) return ok(session);
@@ -464,6 +493,7 @@ export function ingestWorkerEvent(
     if (event.kind === 'ended' && event.deliveryId !== undefined && isUnknownOutcomeEnded(event)) return ok(session);
     if (event.kind === 'ended' && deliveries) {
       const inFlight = await deliveries.inFlight(sessionId);
+      if (!receipt && inFlight && await deliveries.dispatchBinding(inFlight.id)) return ok(session);
       if (event.deliveryId !== undefined) {
         // 精确匹配才收：A 的迟到 ended 不能放掉 B。
         if (!inFlight || inFlight.id !== event.deliveryId) return ok(session);
@@ -518,7 +548,6 @@ export function ingestWorkerEvent(
       sessionId,
       event: await withBytes(deps, sessionId, safeEvent)
     });
-  });
 }
 
 /**

@@ -80,6 +80,7 @@ import {
   ingestAgentSessionRef,
   ingestRuntimeStatus,
   ingestWorkerEvent,
+  ingestTurnReceipt,
   flagStalledSessions,
   frameAccepted,
   ingestWorkerOptions,
@@ -330,6 +331,7 @@ const deps: Deps = {
     status: async () => withAssetNeeds(serverGateway?.workers() ?? [], await mcpWorkers()),
     probe: async (workerId) => serverGateway?.gateway.probe?.(workerId) ?? false,
     sessionStartReadiness: startReadiness,
+    supportsTurnReceipt: (sessionId, workerId, startAttemptId) => serverGateway?.gateway.supportsTurnReceipt?.(sessionId, workerId, startAttemptId) ?? false,
     sessionStartConnection: (workerId) => serverGateway?.gateway.sessionStartConnection?.(workerId) ?? null,
     sessionModelResumeConnection: (workerId, requireReverify) => serverGateway?.gateway.sessionModelResumeConnection?.(workerId, requireReverify) ?? null,
     sessionModelResumeInspectionConnection: (workerId) => serverGateway?.gateway.sessionModelResumeInspectionConnection?.(workerId) ?? null,
@@ -763,14 +765,17 @@ if (testAccount !== 'off') {
  * 核对是异步的（要查库），串成一条链才能保证 ingest 的调用顺序和帧到达的顺序一致。
  */
 let inbound: Promise<unknown> = Promise.resolve();
+function orderedWorkerFrame<T>(run: () => Promise<T>): Promise<T> {
+  const result = inbound.then(run);
+  inbound = result.catch((failure: unknown) => log(`处理 worker 帧失败：${(failure as Error).message}`));
+  return result;
+}
 function fromWorker(workerId: string, sessionId: SessionId, ingest: () => void | Promise<void>, allowResume = false): void {
-  inbound = inbound
-    .then(async () => {
-      if (!allowResume && modelResumes.byId(sessionId)) return;
-      if (await frameAccepted(deps, workerId, sessionId)) await ingest();
-      else log(`忽略 ${workerId} 发来的会话帧：会话 ${sessionId} 不在它身上`);
-    })
-    .catch((failure: unknown) => log(`处理 worker 帧失败：${(failure as Error).message}`));
+  void orderedWorkerFrame(async () => {
+    if (!allowResume && modelResumes.byId(sessionId)) return;
+    if (await frameAccepted(deps, workerId, sessionId)) await ingest();
+    else log(`忽略 ${workerId} 发来的会话帧：会话 ${sessionId} 不在它身上`);
+  });
 }
 
 /**
@@ -1238,6 +1243,13 @@ serverGateway = createServerGateway({
     fromWorker(workerId, sessionId, () => {
       void requeueRefusedPrompt({ ...deps, deliveries: store.deliveries }, sessionId, deliveryId).catch(() => log('重新排队未提交的消息失败'));
     });
+  },
+  onTurnReceipt(workerId, sessionId, startAttemptId, dispatchAttemptId, event) {
+    return orderedWorkerFrame(() => ingestTurnReceipt(deps, workerId, sessionId, startAttemptId, dispatchAttemptId, event));
+  },
+  onTurnReceiptRefused(workerId, sessionId, deliveryId, startAttemptId, dispatchAttemptId) {
+    return orderedWorkerFrame(async () => !modelResumes.byId(sessionId) && await frameAccepted(deps, workerId, sessionId)
+      && await requeueRefusedPrompt({ ...deps, deliveries: store.deliveries }, sessionId, deliveryId, { workerId, startAttemptId, dispatchAttemptId }));
   },
   onAgentSession(workerId, sessionId, agentSessionRef) {
     fromWorker(workerId, sessionId, () => void ingestAgentSessionRef(deps, sessionId, agentSessionRef));

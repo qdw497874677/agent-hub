@@ -14,6 +14,7 @@ import {
   WORKER_CAPABILITY_MODEL_REVERIFY_V2,
   WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
   WORKER_CAPABILITY_OPTION_RECEIPT,
+  WORKER_CAPABILITY_TURN_RECEIPT_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1,
   WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
@@ -35,6 +36,7 @@ export interface Transport {
   attach(handlers: TransportHandlers): void;
   connect(): void;
   send(frame: WorkerToServer): void;
+  sendTurnReceipt(frame: Extract<WorkerToServer, { type: 'turn_receipt_v1' }>): void;
   /** Never buffers: results are delivered only over the socket which received the command. */
   sendOnOrigin(command: object, frame: WorkerToServer): void;
   /** A lightweight identity retaining only the originating socket, not the command payload. */
@@ -175,14 +177,15 @@ export function installTransport(ctx: LinkCtx): Transport {
 
   const send = (frame: WorkerToServer): void => {
     if (frame.type === 'branch_attempt_result' || frame.type === 'session_start_result' || frame.type === 'prompt_start_refused') return; // origin-only evidence
-    if (ctx.socket && ctx.socket.readyState === WebSocket.OPEN && ctx.accepted) {
+    if (ctx.socket && ctx.socket.readyState === WebSocket.OPEN && ctx.accepted && outbox.length === 0) {
       ctx.socket.send(JSON.stringify(frame));
       return;
     }
     if (ctx.closed) return;
     outbox.push(frame);
     if (outbox.length > OUTBOX_LIMIT) {
-      outbox.shift();
+      const index = outbox.findIndex((item) => item.type !== 'turn_receipt_v1');
+      if (index >= 0) outbox.splice(index, 1);
       ctx.dropped += 1;
     }
   };
@@ -202,12 +205,18 @@ export function installTransport(ctx: LinkCtx): Transport {
   function flush(current: WebSocket): void {
     if (ctx.welcomeTimer) clearTimeout(ctx.welcomeTimer);
     ctx.welcomeTimer = null;
-    if (ctx.accepted || ctx.socket !== current || current.readyState !== WebSocket.OPEN) return;
+    if (ctx.socket !== current || current.readyState !== WebSocket.OPEN) return;
+    const alreadyAccepted = ctx.accepted;
     ctx.accepted = true;
     if (ctx.dropped > 0) options.onLog?.(`断线太久，丢了 ${ctx.dropped} 帧最旧的输出`);
     ctx.dropped = 0;
     ctx.droppedReported = 0;
-    for (const frame of outbox.splice(0)) current.send(JSON.stringify(frame));
+    for (const frame of outbox.splice(0)) {
+      // An unsupported receipt remains durable, but must not hold up legacy traffic.
+      if (frame.type === 'turn_receipt_v1' && !ctx.turnReceiptAccepted) continue;
+      current.send(JSON.stringify(frame));
+    }
+    if (alreadyAccepted) return;
     options.onAccepted?.();
     const pending = options.pendingUpdateReport?.();
     if (pending) {
@@ -290,6 +299,7 @@ export function installTransport(ctx: LinkCtx): Transport {
             WORKER_CAPABILITY_MODEL_REVERIFY_V2,
             WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
             WORKER_CAPABILITY_OPTION_RECEIPT,
+            ...(ctx.turnOutbox ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []),
             WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
             ...(options.workdirTerminal ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_V1] : []),
             ...(options.workdirTerminal && options.workdirTerminalManaged ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1] : []),
@@ -320,6 +330,7 @@ export function installTransport(ctx: LinkCtx): Transport {
         options.workdirTerminal?.detachAll();
         ctx.socket = null;
         ctx.accepted = false;
+        ctx.turnReceiptAccepted = false;
         stopMetrics();
         if (ctx.welcomeTimer) clearTimeout(ctx.welcomeTimer);
       }
@@ -393,6 +404,17 @@ export function installTransport(ctx: LinkCtx): Transport {
       if (!wired) return;
       if (command.kind === 'rpc') channel.receive(command.frame);
       else if (command.kind === 'workdir_terminal_input_v1' || command.kind === 'workdir_terminal_detach_v1') wired.workdirTerminalFrame(command);
+      else if (command.kind === 'turn_receipt_ack_v1') {
+        if (ctx.accepted && ctx.turnReceiptAccepted && !denial(ctx, 'sessions')) {
+          try {
+            ctx.turnOutbox?.ack(command);
+            for (let i = outbox.length - 1; i >= 0; i--) {
+              const frame = outbox[i]!;
+              if (frame.type === 'turn_receipt_v1' && frame.sessionId === command.sessionId && frame.startAttemptId === command.startAttemptId && frame.dispatchAttemptId === command.dispatchAttemptId && frame.event.deliveryId === command.deliveryId) outbox.splice(i, 1);
+            }
+          } catch (error) { options.onLog?.(`turn receipt ACK storage failed: ${error instanceof Error ? error.message : String(error)}`); }
+        }
+      }
       else if (command.kind !== 'welcome' && command.kind !== 'enrolled' && denial(ctx, commandCapability(command.kind))) wired.refuse(command);
       else if (command.kind === 'update') void wired.update(command.commit);
       else if (command.kind === 'update_commit') options.onUpdateCommit?.(command.id);
@@ -401,6 +423,16 @@ export function installTransport(ctx: LinkCtx): Transport {
         if (command.heartbeat) {
           ctx.watchdogMs = workerWatchdogMs(command.heartbeat);
           armWatchdog(current);
+        }
+        ctx.granted = command.capabilities ?? null;
+        ctx.turnReceiptAccepted = !!ctx.turnOutbox && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) && !denial(ctx, 'sessions');
+        if (ctx.turnReceiptAccepted) {
+          try {
+            const queued = new Set(outbox.filter((frame) => frame.type === 'turn_receipt_v1').map((frame) => JSON.stringify(frame)));
+            // Entries recovered after process restart predate all in-memory frames.
+            for (const frame of ctx.turnOutbox!.pending().reverse()) if (!queued.has(JSON.stringify(frame))) outbox.unshift(frame);
+          }
+          catch (error) { ctx.turnReceiptAccepted = false; options.onLog?.(`turn receipt replay failed: ${error instanceof Error ? error.message : String(error)}`); }
         }
         flush(current);
         // 老 hub 的 welcome 不带 accepts：不发 metrics，免得它每 15 秒记一条「无法解析的帧」
@@ -426,6 +458,10 @@ export function installTransport(ctx: LinkCtx): Transport {
     },
     connect,
     send,
+    sendTurnReceipt(frame): void {
+      if (ctx.turnReceiptAccepted && ctx.accepted && outbox.length === 0 && !denial(ctx, 'sessions') && ctx.socket?.readyState === WebSocket.OPEN) ctx.socket.send(JSON.stringify(frame));
+      else if (!ctx.closed && (!ctx.accepted || ctx.turnReceiptAccepted)) outbox.push(frame);
+    },
     originOf(command): object {
       const identity = {};
       const origin = origins.get(command);

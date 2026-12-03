@@ -7,7 +7,7 @@ import type { SessionId, Seq } from '../ids.ts';
 import type { PromptPart } from '../attachment.ts';
 import type { PromptMessageOrigin } from '../message-provenance.ts';
 import type { Deps } from './deps.ts';
-import type { DeliveryQueue } from '../ports/delivery-queue.ts';
+import type { DeliveryQueue, TurnDispatchBinding } from '../ports/delivery-queue.ts';
 import { ensureHosted } from './hosting.ts';
 import { recordEvent } from './sessions.ts';
 import { withActiveTask } from './task-admission.ts';
@@ -187,6 +187,7 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
     // A missing readiness method keeps the legacy dispatch behavior for older ports.
     let failure: DomainError | null = null;
     let startAttemptId: string | undefined;
+    let placedWorkerId: string | null | undefined = session?.workerId;
     const readiness = deps.gateway.sessionStartReadiness?.bind(deps.gateway);
     if (pendingHandoff) {
       if (!session?.agentSessionRef || session.workerId !== pendingHandoff.startup.workerId || !matchesStart()) return deferHandoffHead();
@@ -212,6 +213,7 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
       } else {
         // ensureHosted may have changed placement or initiated a new start.
         const placed = await deps.sessions.byId(sessionId);
+        placedWorkerId = placed?.workerId;
         const after = readiness(sessionId, placed?.workerId ?? session.workerId);
         if (after.state !== 'ready') {
           const now = deps.now();
@@ -223,7 +225,18 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
     }
     // 条件认领：定时泵、回合结束放行、立即重试可能同时看见这条，
     // 只有把状态原子翻成 sending 的那一个才派发，避免同一句话投递两次。
-    if (!(await deps.deliveries.claimSend(delivery.id, deps.now()))) return ok(undefined);
+    const currentSession = await deps.sessions.byId(sessionId);
+    const exactReady = readiness?.(sessionId, placedWorkerId);
+    if (readiness && startAttemptId && (!currentSession || currentSession.workerId !== placedWorkerId || exactReady?.state !== 'ready' || exactReady.startAttemptId !== startAttemptId)) {
+      const now = deps.now();
+      await deps.deliveries.reschedule(delivery.id, now, now + TURN_WAIT_MS);
+      return ok(undefined);
+    }
+    const binding: TurnDispatchBinding | undefined = placedWorkerId && startAttemptId && currentSession?.workerId === placedWorkerId
+      && exactReady?.state === 'ready' && exactReady.startAttemptId === startAttemptId
+      && deps.gateway.supportsTurnReceipt?.(sessionId, placedWorkerId, startAttemptId)
+      ? { workerId: placedWorkerId, startAttemptId, dispatchAttemptId: globalThis.crypto.randomUUID(), afterSeq: currentSession.lastSeq } : undefined;
+    if (!(await deps.deliveries.claimSend(delivery.id, deps.now(), binding))) return ok(undefined);
     // Once claimed, loss of the exact connection is uncertain; never send or retry on another socket.
     if (pendingHandoff && !matchesStart()) return ok(undefined);
     if (!session) failure = notFound('会话不存在');
@@ -233,7 +246,7 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
     }
     if (!failure && session) {
       const payload = delivery.payload as PromptPayload;
-      const sent = await deps.gateway.dispatch({ kind: 'prompt', sessionId, text: payload.text, parts: payload.parts, deliveryId: delivery.id, ...(payload.messageOrigin === undefined ? {} : { messageOrigin: payload.messageOrigin }), ...(startAttemptId === undefined ? {} : { startAttemptId }) });
+      const sent = await deps.gateway.dispatch({ kind: 'prompt', sessionId, text: payload.text, parts: payload.parts, deliveryId: delivery.id, ...(payload.messageOrigin === undefined ? {} : { messageOrigin: payload.messageOrigin }), ...(startAttemptId === undefined ? {} : { startAttemptId }), ...(binding ? { dispatchAttemptId: binding.dispatchAttemptId } : {}) });
       if (!sent.ok) failure = sent.error;
     }
     const now = deps.now();
@@ -243,7 +256,7 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
       return ok(undefined);
     }
     if (failure.deliveryDeferred && !pendingHandoff) {
-      await requeueRefusedPromptClaimed(deps, sessionId, delivery.id);
+      await requeueRefusedPromptClaimed(deps, sessionId, delivery.id, binding);
       return ok(undefined);
     }
     // Readiness-aware dispatch without an explicit unsent proof is uncertain: it may
@@ -263,15 +276,18 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
 }
 
 /** Only call after the gateway/worker has proved this exact prompt was never accepted. */
-export async function requeueRefusedPrompt(deps: DeliveryDeps, sessionId: SessionId, deliveryId: string): Promise<boolean> {
-  return deps.queue.run(sessionId, () => requeueRefusedPromptClaimed(deps, sessionId, deliveryId));
+export async function requeueRefusedPrompt(deps: DeliveryDeps, sessionId: SessionId, deliveryId: string, proof?: Pick<TurnDispatchBinding, 'workerId' | 'startAttemptId' | 'dispatchAttemptId'>): Promise<boolean> {
+  return deps.queue.run(sessionId, () => requeueRefusedPromptClaimed(deps, sessionId, deliveryId, proof));
 }
 
-async function requeueRefusedPromptClaimed(deps: DeliveryDeps, sessionId: SessionId, deliveryId: string): Promise<boolean> {
+async function requeueRefusedPromptClaimed(deps: DeliveryDeps, sessionId: SessionId, deliveryId: string, proof?: Pick<TurnDispatchBinding, 'workerId' | 'startAttemptId' | 'dispatchAttemptId'>): Promise<boolean> {
   const handoff = await handoffRecord(deps, sessionId);
   if (!handoff.ok || (handoff.value?.first?.delivery.id === deliveryId && !(await handoffFirstEnded(deps, handoff.value)))) return false;
   const current = await deps.deliveries.inFlight(sessionId);
   if (!current || current.sessionId !== sessionId || current.id !== deliveryId || await findDeliveryEnded(deps, current)) return false;
+  const binding = await deps.deliveries.dispatchBinding(deliveryId);
+  if (binding ? !proof || binding.workerId !== proof.workerId || binding.startAttemptId !== proof.startAttemptId || binding.dispatchAttemptId !== proof.dispatchAttemptId : !!proof) return false;
+  if (binding && (await deps.sessions.byId(sessionId))?.workerId !== binding.workerId) return false;
   const fresh = await deps.deliveries.byId(deliveryId);
   if (!fresh || fresh.sessionId !== sessionId || fresh.state !== 'sending' || (await deps.deliveries.inFlight(sessionId))?.id !== deliveryId) return false;
   const now = deps.now();
@@ -286,9 +302,10 @@ async function requeueRefusedPromptClaimed(deps: DeliveryDeps, sessionId: Sessio
  * `deliveryId === delivery.id`。这样即使 A 的 ended 在 B 的 prompt 之后才落盘，
  * 也只能收掉 A，绝不会把 B 的 `sending` 放掉。
  */
-export async function findDeliveryEnded(deps: Pick<Deps, 'sessions'>, delivery: Delivery): Promise<JournalEntry | null> {
+export async function findDeliveryEnded(deps: Pick<Deps, 'sessions'> & Partial<Pick<Deps, 'deliveries'>>, delivery: Delivery): Promise<JournalEntry | null> {
   const sessionId = delivery.sessionId as SessionId;
-  const after = await deps.sessions.eventsAfter(sessionId, delivery.seq as Seq);
+  const binding = await deps.deliveries?.dispatchBinding(delivery.id);
+  const after = await deps.sessions.eventsAfter(sessionId, (binding?.afterSeq ?? delivery.seq) as Seq);
   for (const entry of after) {
     if (entry.event.kind === 'ended' && entry.event.deliveryId === delivery.id && !isUnknownOutcomeEnded(entry.event)) return entry;
   }

@@ -7,6 +7,7 @@ import { installTransport } from './transport.ts';
 import { installChannels } from './channels.ts';
 import { installSessions } from './sessions.ts';
 import { installFrames } from './frames.ts';
+import { TurnOutbox } from './turn-outbox.ts';
 
 export interface WorkerLink {
   /** 双权威的桥：agent 自己的会话 id 要送回 server 存进 agentSessionRef。 */
@@ -42,6 +43,10 @@ export interface WorkerLink {
  */
 export function connectWorkerLink(options: WorkerLinkOptions): WorkerLink {
   const ctx = createLinkCtx(options);
+  if (options.turnReceiptDir) {
+    try { ctx.turnOutbox = new TurnOutbox(options.turnReceiptDir, options.url, options.workerId); }
+    catch (error) { options.onLog?.(`turn receipt storage unavailable: ${error instanceof Error ? error.message : String(error)}`); }
+  }
   const transport = installTransport(ctx);
   const channels = installChannels(ctx, transport);
   const sessions = installSessions(ctx, transport);
@@ -103,6 +108,7 @@ export function connectWorkerLink(options: WorkerLinkOptions): WorkerLink {
       await ctx.providerRelay.stop();
       await channels.close();
       await sessions.closeAll();
+      ctx.turnOutbox?.close();
       if (ctx.socket) ctx.socket.close();
       else options.onClose?.();
     }

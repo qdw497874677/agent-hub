@@ -137,21 +137,24 @@ export function inMemoryAccess(): { grants: AccessGrantRepository; roles: TeamRo
 export function inMemoryDeliveries(): import('../../ports/delivery-queue.ts').DeliveryQueue & { rows: Map<string, import('../../delivery.ts').Delivery> } {
   type D = import('../../delivery.ts').Delivery;
   const rows = new Map<string, D>();
+  const bindings = new Map<string, import('../../ports/delivery-queue.ts').TurnDispatchBinding>();
   const pendingStates = new Set(['queued', 'sending', 'undelivered']);
   const order = (a: D, b: D) => a.createdAt - b.createdAt || a.seq - b.seq || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   const pendingFor = (sid: string) => [...rows.values()].filter((d) => d.sessionId === sid && d.kind === 'prompt' && pendingStates.has(d.state)).sort(order);
   return {
     rows,
     async save(d) { rows.set(d.id, d); },
-    async claimSend(id, now) {
+    async claimSend(id, now, binding) {
       const d = rows.get(id);
       if (!d || d.kind !== 'prompt' || (d.state !== 'queued' && d.state !== 'undelivered')) return false;
       const open = pendingFor(d.sessionId);
       if (open[0]?.id !== d.id) return false;
       if (open.some((row) => row.id !== d.id && row.state === 'sending')) return false;
       rows.set(id, { ...d, state: 'sending', updatedAt: now });
+      if (binding) bindings.set(id, binding); else bindings.delete(id);
       return true;
     },
+    async dispatchBinding(id) { return bindings.get(id) ?? null; },
     async finishSending(sessionId, id, now) {
       const d = rows.get(id);
       if (!d || d.sessionId !== sessionId || d.state !== 'sending') return false;

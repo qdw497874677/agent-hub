@@ -83,6 +83,7 @@ export type WorkerCommand =
       /** 送达队列里的 id（ADR 0031）：Worker 按它去重，重试不会让 agent 收到两遍。 */
       readonly deliveryId?: string;
       readonly startAttemptId?: string;
+      readonly dispatchAttemptId?: string;
     }
   | { readonly kind: 'interrupt'; readonly sessionId: SessionId }
   /** 手动压缩上下文（ADR 0020）。老 worker 不认，只记一条日志。 */
@@ -151,6 +152,7 @@ export interface ProcessInfo {
 }
 
 export interface NodeGateway {
+  supportsTurnReceipt?(sessionId: SessionId, workerId: string, startAttemptId: string): boolean;
   /** Opaque identity of the current eligible connection, or null if unavailable. */
   sessionStartConnection?(workerId: string): string | null;
   sessionModelResumeConnection?(workerId: string, requireReverify?: boolean): string | null;

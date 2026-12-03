@@ -136,6 +136,8 @@ interface HarnessOptions {
   readonly onSessionStartChanged?: GatewayHooks['onSessionStartChanged'];
   readonly onSessionStartEnded?: GatewayHooks['onSessionStartEnded'];
   readonly onPromptStartRefused?: GatewayHooks['onPromptStartRefused'];
+  readonly onTurnReceipt?: GatewayHooks['onTurnReceipt'];
+  readonly onTurnReceiptRefused?: GatewayHooks['onTurnReceiptRefused'];
   readonly onStatus?: GatewayHooks['onStatus'];
   readonly onEvent?: GatewayHooks['onEvent'];
   readonly onAgentSession?: GatewayHooks['onAgentSession'];
@@ -168,6 +170,8 @@ async function harness(options: HarnessOptions = {}) {
     ...(options.onSessionStartChanged ? { onSessionStartChanged: options.onSessionStartChanged } : {}),
     ...(options.onSessionStartEnded ? { onSessionStartEnded: options.onSessionStartEnded } : {}),
     ...(options.onPromptStartRefused ? { onPromptStartRefused: options.onPromptStartRefused } : {}),
+    ...(options.onTurnReceipt ? { onTurnReceipt: options.onTurnReceipt } : {}),
+    ...(options.onTurnReceiptRefused ? { onTurnReceiptRefused: options.onTurnReceiptRefused } : {}),
     ...(options.agentConfig ? { agentConfig: options.agentConfig } : {}),
     onHello: () => {
       helloSeen = true;
@@ -785,6 +789,52 @@ test('explicit start attempt is delivered exactly and fenced to its live connect
     await sync(first);
     assert.equal(first.frames.filter((f) => f.kind === 'start_session').length, 1);
   } finally { await h.stop(first, other, old); }
+});
+
+test('turn receipt negotiation requires a bound worker; ACK requires durable acceptance, even after reconnect', async () => {
+  const callbacks: string[] = [];
+  const waiters: Array<(committed: boolean) => void> = [];
+  let markers = 0;
+  const h = await harness({ gateway: { echoMs: 0 },
+    authenticate: async ({workerId}) => workerId === 'shared' ? {ok:true, via:'shared'} : {ok:true, via:'credential',
+      enrollment:{workerId:workerId === 'wrong' ? 'another' : workerId, enrolledBy:'tester', createdAt:1},
+      ...(workerId === 'limited' ? {capabilities:['files.read']} : {})},
+    onTerminalData: () => { markers++; },
+    onTurnReceipt: async (worker, session, generation, dispatch, end) => {
+      callbacks.push([worker, session, generation, dispatch, end.deliveryId].join(':'));
+      return new Promise<boolean>(resolve => waiters.push(resolve));
+    },
+    onTurnReceiptRefused: async () => false
+  });
+  const caps = {capabilities:['turn_receipt_v1', WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_SESSION_START_READY]};
+  const good = await h.connect('good', caps);
+  const wires: Wire[] = [good];
+  const event = {kind:'ended', outcome:'done', deliveryId:'d'};
+  const receipt = {type:'turn_receipt_v1', sessionId:'s', startAttemptId:'gen', dispatchAttemptId:'dispatch', event};
+  const sync = async (wire: Wire) => { const n = markers; wire.ws.send(JSON.stringify({type:'terminal_data', terminalId:'sync',data:'YQ=='})); await until(() => markers > n); };
+  const accepts = (wire: Wire) => wire.frames.some(f => f.kind === 'welcome' && f.accepts?.includes('turn_receipt_v1'));
+  const acks = (wire: Wire) => wire.frames.filter(f => f.kind === 'turn_receipt_ack_v1');
+  try {
+    assert.equal(accepts(good),true);
+    for (const id of ['shared','wrong','limited','old']) {
+      const denied = await h.connect(id, id === 'old' ? {} : caps);
+      wires.push(denied);
+      assert.equal(accepts(denied),false);
+      denied.ws.send(JSON.stringify(receipt)); await sync(denied);
+      assert.equal(acks(denied).length,0);
+    }
+    assert.deepEqual(callbacks,[]);
+    good.ws.send(JSON.stringify(receipt)); await sync(good);
+    assert.equal(acks(good).length,0); assert.deepEqual(callbacks,['good:s:gen:dispatch:d']);
+    const next = await h.connect('good',caps); wires.push(next);
+    waiters.shift()!(true); await sync(next);
+    assert.equal(acks(next).length,0); // don't send a late ACK to an unrelated socket
+    next.ws.send(JSON.stringify(receipt)); await sync(next); waiters.shift()!(false); await sync(next);
+    assert.equal(acks(next).length,0);
+    next.ws.send(JSON.stringify(receipt)); await sync(next); waiters.shift()!(true);
+    await until(() => acks(next).length === 1);
+    assert.deepEqual(acks(next)[0],{kind:'turn_receipt_ack_v1',sessionId:'s',startAttemptId:'gen',dispatchAttemptId:'dispatch',deliveryId:'d'});
+  } finally { for (const done of waiters) done(false); await h.stop(...wires); }
 });
 
 test('start connection identity rejects a replaced socket and is never sent on the wire', async () => {

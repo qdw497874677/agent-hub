@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { AsyncQueue } from '@agent-hub/contract';
 import type { ServerToWorker, WorkerToServer } from '@agent-hub/contract';
 import {
@@ -19,6 +20,7 @@ import { createLinkCtx } from './ctx.ts';
 import type { WorkerLinkOptions } from './ctx.ts';
 import { installSessions } from './sessions.ts';
 import type { Transport } from './transport.ts';
+import { TurnOutbox } from './turn-outbox.ts';
 
 type StartCommand = Extract<ServerToWorker, { kind: 'start_session' }>;
 interface TaggedSession extends RuntimeSession {
@@ -94,6 +96,7 @@ function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}) {
   const transport = {
     channel: channel as unknown as Transport['channel'],
     send: (frame: WorkerToServer) => frames.push(frame),
+    sendTurnReceipt: (frame: WorkerToServer) => frames.push(frame),
     originOf: () => ({}),
     isOrigin: (_command: ServerToWorker, socket: object) => ctx.socket === socket,
     sendOnOrigin: (_command: ServerToWorker, frame: WorkerToServer) => {
@@ -103,6 +106,94 @@ function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}) {
   } as unknown as Transport;
   return { ctx, sessions: installSessions(ctx, transport), frames, handlers };
 }
+
+test('tagged dispatch reserves before adapter and only matching definitive runtime ended becomes receipt', async () => {
+  const root = mkdtempSync('/tmp/opencode/receipt-session-');
+  const queue = new AsyncQueue<SessionEvent>();
+  let calls = 0;
+  const runtime: AgentRuntime = { descriptor: descriptor(), async start() {
+    return { ok: true, value: { ...fakeSession('s', 'x', []), events: () => queue, async prompt() { calls++; return { ok: true, value: undefined }; }, async dispose() { queue.close(); } } };
+  } };
+  const { ctx, sessions, frames } = setup(runtime);
+  ctx.turnOutbox = new TurnOutbox(root, 'ws://hub/worker', 'w');
+  ctx.turnReceiptAccepted = true;
+  ctx.socket = Object.assign(new EventEmitter(), { readyState: 1 }) as typeof ctx.socket;
+  try {
+    await sessions.run(startCommand('s', '/tmp', { startAttemptId: 'start' }));
+    await sessions.run({ kind: 'prompt', sessionId: 's', text: '', parts: [], startAttemptId: 'start', deliveryId: 'delivery', dispatchAttemptId: 'dispatch' });
+    assert.equal(calls, 1); assert.deepEqual(ctx.turnOutbox.pending(), []);
+    queue.push({ kind: 'ended', outcome: 'done', deliveryId: 'wrong' });
+    queue.push({ kind: 'ended', outcome: 'done', deliveryId: 'delivery', outcomeUnknown: true });
+    queue.push({ kind: 'ended', outcome: 'done', deliveryId: 'delivery' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const receipts = frames.filter((frame) => frame.type === 'turn_receipt_v1');
+    assert.equal(receipts.length, 1); assert.equal(ctx.turnOutbox.pending().length, 1);
+    assert.equal(frames.some((frame) => frame.type === 'event' && frame.event.kind === 'ended'), false);
+    assert.equal(frames.some((frame) => frame.type === 'status' && frame.status === 'idle'), false);
+  } finally { await sessions.closeAll(); ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('full receipt store refuses new tagged dispatch without adapter execution, restart duplicate stays uncertain', async () => {
+  const root = mkdtempSync('/tmp/opencode/receipt-capacity-');
+  let calls = 0;
+  const runtime: AgentRuntime = { descriptor: descriptor(), async start() {
+    return { ok: true, value: { ...fakeSession('s', 'x', []), async prompt() { calls++; return { ok: true, value: undefined }; } } };
+  } };
+  const { ctx, sessions, frames } = setup(runtime);
+  const key = { sessionId: 's', startAttemptId: 'start', dispatchAttemptId: 'dispatch', deliveryId: 'delivery' };
+  ctx.turnOutbox = new TurnOutbox(root, 'ws://hub/worker', 'w');
+  ctx.turnOutbox.reserve(key); ctx.turnOutbox.close();
+  ctx.turnOutbox = new TurnOutbox(root, 'ws://hub/worker', 'w');
+  ctx.turnReceiptAccepted = true;
+  ctx.socket = Object.assign(new EventEmitter(), { readyState: 1 }) as typeof ctx.socket;
+  try {
+    await sessions.run(startCommand('s', '/tmp', { startAttemptId: 'start' }));
+    await sessions.run({ kind: 'prompt', text: '', parts: [], ...key });
+    assert.equal(calls, 0); assert.equal(frames.some((f) => f.type === 'prompt_start_refused'), false);
+    for (let i = 0; i < 63; i++) assert.equal(ctx.turnOutbox.reserve({ ...key, sessionId: `other${i}`, deliveryId: `d${i}` }), 'reserved');
+    await sessions.run({ kind: 'prompt', text: '', parts: [], ...key, deliveryId: 'new', dispatchAttemptId: 'new-dispatch' });
+    assert.equal(calls, 0);
+    assert.ok(frames.some((f) => f.type === 'prompt_start_refused' && f.deliveryId === 'new' && f.dispatchAttemptId === 'new-dispatch'));
+  } finally { await sessions.closeAll(); ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('restarted durable reservation suppresses early tagged refusal and storage errors fail closed', async () => {
+  const root = mkdtempSync('/tmp/opencode/receipt-refusal-');
+  const runtime: AgentRuntime = { descriptor: descriptor(), async start() { return { ok: true, value: fakeSession('s', 'x', []) }; } };
+  const { ctx, sessions, frames } = setup(runtime);
+  const key = { sessionId: 's', startAttemptId: 'start', dispatchAttemptId: 'dispatch', deliveryId: 'delivery' };
+  let box = new TurnOutbox(root, 'ws://hub/worker', 'w'); box.reserve(key); box.close();
+  box = new TurnOutbox(root, 'ws://hub/worker', 'w'); ctx.turnOutbox = box;
+  const command = { kind: 'prompt' as const, text: '', parts: [], ...key };
+  try {
+    await sessions.run(command); sessions.refuse(command);
+    assert.equal(frames.some((f) => f.type === 'prompt_start_refused'), false);
+    box.close();
+    await sessions.run({ ...command, deliveryId: 'other' });
+    sessions.refuse({ ...command, deliveryId: 'other' });
+    assert.equal(frames.some((f) => f.type === 'prompt_start_refused'), false);
+  } finally { await sessions.closeAll(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('tagged definitive end preserves background subagent resync without idle status', async () => {
+  const root = mkdtempSync('/tmp/opencode/receipt-resync-');
+  const queue = new AsyncQueue<SessionEvent>(); let resyncs = 0;
+  const runtime: AgentRuntime = { descriptor: descriptor(), async start() {
+    return { ok: true, value: { ...fakeSession('s', 'x', []), events: () => queue, pendingSubagents: () => 1, async resync() { resyncs++; return []; }, async dispose() { queue.close(); } } };
+  } };
+  const { ctx, sessions, frames } = setup(runtime, { resyncIntervalMs: 5 });
+  ctx.turnOutbox = new TurnOutbox(root, 'ws://hub/worker', 'w'); ctx.turnReceiptAccepted = true;
+  ctx.socket = Object.assign(new EventEmitter(), { readyState: 1 }) as typeof ctx.socket;
+  try {
+    await sessions.run(startCommand('s', '/tmp', { startAttemptId: 'start' }));
+    await sessions.run({ kind: 'prompt', sessionId: 's', text: '', parts: [], startAttemptId: 'start', deliveryId: 'delivery', dispatchAttemptId: 'dispatch' });
+    queue.push({ kind: 'ended', outcome: 'done', deliveryId: 'delivery' });
+    for (let i = 0; i < 100 && !resyncs; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.ok(resyncs > 0);
+    assert.equal(frames.filter((f) => f.type === 'turn_receipt_v1').length, 1);
+    assert.equal(frames.some((f) => f.type === 'status' && f.status === 'idle'), false);
+  } finally { await sessions.closeAll(); ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true }); }
+});
 
 test('live inspection is read-only, hello-bound and fenced through reserve and cutover', async () => {
   const log: string[] = [];

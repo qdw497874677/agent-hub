@@ -162,7 +162,7 @@ child.on('exit', code => process.exit(code ?? 1));
           await page.getByRole('button', { name: '开会话：隔离测试' }).click();
           const launch = page.getByRole('dialog', { name: '开始会话' });
           const agent = launch.locator('#derive-agent');
-          if (!(await agent.isVisible())) await launch.getByTestId('derive-agent-section').locator('summary').click();
+          if (!(await agent.isVisible())) await launch.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ }).click();
           await agent.selectOption('opencode');
           await launch.getByTestId('ws-new-empty').click();
           const creating = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/sessions/derive' && response.request().method() === 'POST');

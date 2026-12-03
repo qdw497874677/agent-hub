@@ -1,0 +1,65 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { createLinkCtx } from './ctx.ts';
+import { installTransport } from './transport.ts';
+import { TurnOutbox } from './turn-outbox.ts';
+
+test('real websocket requires accepting welcome and sessions grant, replays and conditionally acknowledges', async () => {
+  const root = mkdtempSync('/tmp/opencode/receipt-transport-');
+  const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const address = server.address(); if (typeof address === 'string' || !address) throw new Error('missing address');
+  const url = `ws://127.0.0.1:${address.port}/worker`;
+  const ctx = createLinkCtx({ url, token: '', workerId: 'worker', label: 'test', runtimes: [], heartbeatTimeoutMs: 0, welcomeFallbackMs: 10_000, initialBackoffMs: 1, maxBackoffMs: 1 });
+  ctx.turnOutbox = new TurnOutbox(root, url, 'worker');
+  const key = { sessionId: 's', startAttemptId: 'a', dispatchAttemptId: 'b', deliveryId: 'd' };
+  ctx.turnOutbox.reserve(key); ctx.turnOutbox.complete(key, { kind: 'ended', outcome: 'done', deliveryId: 'd' });
+  const transport = installTransport(ctx);
+  transport.attach({ captureHello() {}, async handle() {}, refuse() {}, async update() {}, async runtimeJob() {}, terminalInput() {}, workdirTerminalFrame() {} });
+  const sockets: WebSocket[] = [];
+  const frames: any[] = [];
+  server.on('connection', (socket) => { sockets.push(socket); socket.on('message', (raw) => frames.push(JSON.parse(raw.toString()))); });
+  const wait = async (predicate: () => boolean) => { for (let i = 0; i < 100 && !predicate(); i++) await new Promise((resolve) => setTimeout(resolve, 5)); assert.ok(predicate()); };
+  try {
+    transport.connect(); await wait(() => frames.some((f) => f.type === 'hello'));
+    assert.ok(frames[0].capabilities.includes('turn_receipt_v1'));
+    transport.send({ type: 'status', sessionId: 'before', status: 'idle' });
+    transport.sendTurnReceipt(ctx.turnOutbox.pending()[0]!);
+    transport.send({ type: 'status', sessionId: 'after', status: 'idle' });
+    sockets[0]!.send(JSON.stringify({ kind: 'welcome', accepts: ['turn_receipt_v1'], capabilities: [] }));
+    await wait(() => ctx.accepted); assert.equal(frames.some((f) => f.type === 'turn_receipt_v1'), false);
+    await wait(() => frames.some((f) => f.sessionId === 'after'));
+    assert.deepEqual(frames.filter((f) => f.sessionId === 'before' || f.sessionId === 'after').map((f) => f.sessionId), ['before', 'after']);
+    transport.send({ type: 'status', sessionId: 'later', status: 'idle' });
+    await wait(() => frames.some((f) => f.sessionId === 'later'));
+    sockets[0]!.send(JSON.stringify({ kind: 'turn_receipt_ack_v1', ...key }));
+    await new Promise((resolve) => setTimeout(resolve, 20)); assert.equal(ctx.turnOutbox.pending().length, 1);
+    sockets[0]!.close(); await wait(() => sockets.length === 2); await wait(() => frames.filter((f) => f.type === 'hello').length === 2);
+    transport.send({ type: 'status', sessionId: 'legacy-before', status: 'idle' });
+    transport.sendTurnReceipt(ctx.turnOutbox.pending()[0]!);
+    transport.send({ type: 'status', sessionId: 'legacy-after', status: 'idle' });
+    sockets[1]!.send(JSON.stringify({ kind: 'welcome' }));
+    await wait(() => frames.some((f) => f.sessionId === 'legacy-after'));
+    assert.deepEqual(frames.filter((f) => f.sessionId === 'legacy-before' || f.sessionId === 'legacy-after').map((f) => f.sessionId), ['legacy-before', 'legacy-after']);
+    assert.equal(frames.some((f) => f.type === 'turn_receipt_v1'), false);
+    transport.send({ type: 'status', sessionId: 'legacy-later', status: 'idle' });
+    await wait(() => frames.some((f) => f.sessionId === 'legacy-later'));
+    sockets[1]!.close(); await wait(() => sockets.length === 3); await wait(() => frames.filter((f) => f.type === 'hello').length === 3);
+    sockets[2]!.send(JSON.stringify({ kind: 'welcome', accepts: ['turn_receipt_v1'], capabilities: ['sessions'] }));
+    await wait(() => frames.filter((f) => f.type === 'turn_receipt_v1').length === 1);
+    sockets[2]!.send(JSON.stringify({ kind: 'turn_receipt_ack_v1', ...key, deliveryId: 'wrong' }));
+    await new Promise((resolve) => setTimeout(resolve, 20)); assert.equal(ctx.turnOutbox.pending().length, 1);
+    sockets[2]!.close(); await wait(() => sockets.length === 4); await wait(() => frames.filter((f) => f.type === 'hello').length === 4);
+    sockets[3]!.send(JSON.stringify({ kind: 'welcome', accepts: ['turn_receipt_v1'], capabilities: ['sessions'] }));
+    await wait(() => frames.filter((f) => f.type === 'turn_receipt_v1').length === 2);
+    sockets[3]!.send(JSON.stringify({ kind: 'turn_receipt_ack_v1', ...key }));
+    await wait(() => ctx.turnOutbox!.pending().length === 0);
+  } finally {
+    ctx.closed = true; transport.close(); ctx.socket?.terminate();
+    for (const socket of sockets) socket.terminate();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true });
+  }
+});

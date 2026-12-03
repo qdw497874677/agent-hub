@@ -33,6 +33,7 @@ export const WORKER_CAPABILITY_MODEL_REVERIFY_V1 = 'model_reverify_v1';
 export const WORKER_CAPABILITY_MODEL_REVERIFY_V2 = 'model_reverify_v2';
 export const WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1 = 'model_live_inspect_v1';
 export const WORKER_CAPABILITY_OPTION_RECEIPT = 'option_receipt';
+export const WORKER_CAPABILITY_TURN_RECEIPT_V1 = 'turn_receipt_v1';
 export const WORKER_CAPABILITY_WORKDIR_TERMINAL_V1 = 'workdir_terminal_v1';
 export const WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1 = 'workdir_terminal_managed_v1';
 /** Safe group initialization and explicit settled proofs for workspace mutations. */
@@ -126,6 +127,13 @@ export const workerBranchResultSchema = z.object({
 
 export const branchAttemptIdSchema = z.string().min(1).max(128);
 export const startAttemptIdSchema = z.string().min(1).max(128);
+export const dispatchAttemptIdSchema = z.string().min(1).max(128);
+export const workerTurnReceiptV1Schema = z.object({
+  type: z.literal('turn_receipt_v1'), sessionId: id, startAttemptId: startAttemptIdSchema,
+  dispatchAttemptId: dispatchAttemptIdSchema,
+  event: z.object({ kind: z.literal('ended'), outcome: z.enum(['done', 'stopped', 'interrupted', 'failed']), reason: z.string().optional(), deliveryId: z.string().min(1).max(128) }).strict()
+}).strict().refine((value) => new TextEncoder().encode(JSON.stringify(value)).length <= 16384, 'receipt exceeds byte budget');
+export const turnReceiptAckV1Schema = z.object({ kind: z.literal('turn_receipt_ack_v1'), sessionId: id, startAttemptId: startAttemptIdSchema, dispatchAttemptId: dispatchAttemptIdSchema, deliveryId: z.string().min(1).max(128) }).strict();
 export const branchAgentSessionRefSchema = z.string().refine(
   (ref) => ref.trim().length > 0 && ref.trim().toLowerCase() !== 'pending' && new TextEncoder().encode(ref).length <= 512,
   'invalid attested agent session ref'
@@ -164,7 +172,8 @@ export const workerPromptStartRefusedSchema = z.object({
   type: z.literal('prompt_start_refused'),
   sessionId: id,
   startAttemptId: startAttemptIdSchema,
-  deliveryId: z.string().min(1).max(128)
+  deliveryId: z.string().min(1).max(128),
+  dispatchAttemptId: dispatchAttemptIdSchema.optional()
 });
 const attemptResultBase = { type: z.literal('branch_attempt_result'), sessionId: id, attemptId: branchAttemptIdSchema };
 export const workerBranchAttemptResultSchema = z.discriminatedUnion('outcome', [
@@ -390,6 +399,7 @@ export const workerServiceLogSchema = z.object({
 });
 
 export const workerToServerSchema = z.union([
+  workerTurnReceiptV1Schema,
   z.object({ type: z.literal('workdir_terminal_data_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId, data: z.string().max(131_072) }).strict(),
   z.object({ type: z.literal('workdir_terminal_exit_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId, code: z.number().int() }).strict(),
   workerInventoryFrameSchema,
@@ -507,6 +517,7 @@ export const agentAliasSchema = z.object({
 });
 
 export const serverToWorkerSchema = z.discriminatedUnion('kind', [
+  turnReceiptAckV1Schema,
   z.object({ kind: z.literal('workdir_terminal_input_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId, data: z.string().max(131_072) }).strict(),
   z.object({ kind: z.literal('workdir_terminal_detach_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId }).strict(),
   z.object({ kind: z.literal('rpc'), frame: rpcFrameSchema }),
@@ -531,7 +542,7 @@ export const serverToWorkerSchema = z.discriminatedUnion('kind', [
     capabilities: z.array(z.string().max(32)).max(16).optional()
   }),
   startSessionCommandSchema,
-  z.object({ kind: z.literal('prompt'), sessionId: id, text: z.string(), parts: z.array(promptPartSchema).default([]), deliveryId: z.string().max(128).optional(), startAttemptId: startAttemptIdSchema.optional(), messageOrigin: promptMessageOriginSchema.optional() }),
+  z.object({ kind: z.literal('prompt'), sessionId: id, text: z.string(), parts: z.array(promptPartSchema).default([]), deliveryId: z.string().max(128).optional(), startAttemptId: startAttemptIdSchema.optional(), dispatchAttemptId: dispatchAttemptIdSchema.optional(), messageOrigin: promptMessageOriginSchema.optional() }),
   z.object({ kind: z.literal('interrupt'), sessionId: id }),
   /** 手动压缩上下文（ADR 0020）。老 worker 不认，只记一条日志。 */
   z.object({ kind: z.literal('compact'), sessionId: id, instructions: z.string().max(2000).optional() }),

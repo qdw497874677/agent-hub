@@ -11,6 +11,44 @@ const row = (id: string, sessionId: string, createdAt: number, over: Partial<Del
   id, sessionId, seq: createdAt, kind: 'prompt', payload: { text: id, parts: [] }, state: 'queued', attempt: 0, nextAt: null, lastError: null, createdAt, updatedAt: createdAt, ...over
 });
 
+test('dispatch binding survives SQLite recreation, remains private and is replaced on another claim', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-binding-'));
+  const path = join(dir, 'hub.db');
+  try {
+    const db = new DatabaseSync(path);
+    const q = createSqliteDeliveries(db);
+    await q.save(row('a', 'A', 1));
+    const first = { workerId: 'w', startAttemptId: 's', dispatchAttemptId: 'd1', afterSeq: 4 };
+    assert.equal(await q.claimSend('a', 10, first), true);
+    assert.deepEqual(await q.dispatchBinding('a'), first);
+    assert.equal('dispatchAttemptId' in (await q.byId('a'))!, false);
+    db.close();
+    const reopened = new DatabaseSync(path);
+    const q2 = createSqliteDeliveries(reopened);
+    assert.deepEqual(await q2.dispatchBinding('a'), first);
+    const claimed = (await q2.byId('a'))!;
+    await q2.save({ ...claimed, state: 'queued' });
+    const second = { ...first, dispatchAttemptId: 'd2', afterSeq: 8 };
+    assert.equal(await q2.claimSend('a', 11, second), true);
+    assert.deepEqual(await q2.dispatchBinding('a'), second);
+    await q2.finishSending('A', 'a', 12);
+    assert.deepEqual(await q2.dispatchBinding('a'), second);
+    reopened.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('legacy delivery schema upgrades in place without changing existing rows', async () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE message_delivery (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL,
+    payload TEXT NOT NULL, state TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, next_at INTEGER, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+  db.prepare('INSERT INTO message_delivery VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run('a', 'A', 1, 'prompt', '{}', 'sending', 0, null, null, 1, 1);
+  const q = createSqliteDeliveries(db);
+  assert.equal((await q.byId('a'))?.state, 'sending');
+  assert.equal(await q.dispatchBinding('a'), null);
+  assert.equal(await q.finishSending('A', 'a', 2), true);
+  db.close();
+});
+
 test('认领：同一会话并发只放行一条；未送达的队首被重新排队，新的一句不越过', async () => {
   const db = new DatabaseSync(':memory:');
   const q = createSqliteDeliveries(db);
