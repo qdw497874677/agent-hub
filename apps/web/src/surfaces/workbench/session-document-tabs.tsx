@@ -11,10 +11,40 @@ import { SessionTabCreate } from './session-tab-create.tsx';
 import { DevelopmentServicesButton, DevelopmentServicesHost } from './development-services.tsx';
 import { useCoordinators } from '../../shell/coordinators.ts';
 import { useNarrow } from '../../shell/device.ts';
+import { WorkspaceResourceContext } from '../../atoms/workspace-resource-context.ts';
+import { workspaceResourceKey, type WorkspaceResource } from '../../atoms/workspace-resource.ts';
+import { WorkspaceFileDocument } from '../../atoms/workspace-file-document.tsx';
+import { WorkspaceWebDocument } from '../../atoms/workspace-web-document.tsx';
 
 type Tab = { kind: 'session' | 'terminal' | 'legacy'; id: string; workspaceId?: string; taskId?: string | null; workerId?: string | null; accountId?: string };
 type Layout = { tabs: Tab[]; selected: string | null; closing: string[]; closed: string[]; pendingCreate: string | null; pendingWorkspaceId?: string | null };
+type ResourceTab = { key: string; resource: WorkspaceResource; revealNonce: number; source: string | null };
+type ResourceState = { owner: string; tabs: ResourceTab[]; selected: string | null };
+const resourceTitle = (resource: WorkspaceResource) => resource.kind === 'file' ? resource.path.split('/').pop() || resource.path : resource.source.kind === 'service' ? resource.source.name : (() => { try { return new URL(resource.source.href).hostname; } catch { return '网页'; } })();
+const resourceDetail = (resource: WorkspaceResource) => resource.kind === 'file' ? `${resource.member ? `${resource.member} · ` : ''}${resource.path}` : resource.source.kind === 'service' ? `${resource.source.workerName} · ${resource.source.workspaceName}` : '';
+function ResourceTabItem({ tab, active, origin, onSelect, onClose }: { tab: ResourceTab; active: boolean; origin: string; onSelect: () => void; onClose: () => void }) {
+  const title = resourceTitle(tab.resource);
+  const detail = [resourceDetail(tab.resource), origin].filter(Boolean).join(' · ');
+  return <div className={`flex min-w-0 shrink-0 items-center border-b-2 ${active ? 'border-ring bg-selected text-primary' : 'border-transparent text-secondary'}`}>
+    <button type="button" data-testid="session-tab-item" title={detail || title} aria-label={detail ? `${title}，${detail}` : title} aria-current={active ? 'page' : undefined} className="min-h-[44px] max-w-48 rounded-md px-2 text-left text-sub hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={onSelect}>
+      <span className="block truncate">{title}</span>{detail && detail !== title ? <span className="block max-w-44 truncate text-meta text-tertiary" dir="rtl">{detail}</span> : null}
+    </button>
+    <button type="button" data-testid="workspace-resource-close" aria-label={`关闭 ${detail || title}`} className="min-h-[44px] min-w-[44px] rounded-md text-tertiary hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={onClose}>×</button>
+  </div>;
+}
+function ResourceActions({ resource, returnLabel, canSplit, split, onBack, onSplit }: { resource: WorkspaceResource; returnLabel: string; canSplit: boolean; split: boolean; onBack: () => void; onSplit: () => void }) {
+  const detail = resourceDetail(resource);
+  return <div className="flex min-h-[44px] items-center gap-2 border-b border-hair px-2">
+    <button type="button" data-testid="workspace-resource-back" className="min-h-[44px] rounded-md px-2 text-sub text-link hover:bg-hover" onClick={onBack}>{returnLabel}</button>
+    {canSplit ? <button type="button" data-testid="workspace-resource-split" aria-pressed={split} className="min-h-[44px] rounded-md px-2 text-sub text-link hover:bg-hover" onClick={onSplit}>{split ? '仅看资源' : '与会话并排'}</button> : null}
+    {detail ? <span className="min-w-0 truncate text-meta text-tertiary" title={detail}>{detail}</span> : null}
+  </div>;
+}
 const keyOf = (tab: Tab) => `${tab.kind}:${tab.id}`;
+function persistentLayout(layout: Layout): Layout {
+  const tabs = layout.tabs.filter((tab) => tab.kind === 'session' || tab.kind === 'terminal');
+  return { ...layout, tabs, selected: tabs.some((tab) => keyOf(tab) === layout.selected) ? layout.selected : tabs[0] ? keyOf(tabs[0]) : null };
+}
 function initial(key: string, sessionId: string | null, legacyKey?: string): Layout {
   try {
     const raw = JSON.parse(localStorage.getItem(key) ?? (legacyKey ? localStorage.getItem(legacyKey) : null) ?? 'null') as Layout | null;
@@ -43,6 +73,31 @@ export function SessionDocumentTabs({ accountId, canvas, scopeKey, initialSessio
     const tab: Tab = { kind: 'session', id: initialSessionId };
     return { ...saved, tabs: saved.tabs.some((item) => keyOf(item) === keyOf(tab)) ? saved.tabs : [...saved.tabs, tab], selected: keyOf(tab) };
   });
+  const resourceOwner = JSON.stringify([accountId, canvas.project.id, scopeKey]);
+  const [resourceState, setResourceState] = useState<ResourceState>(() => ({ owner: resourceOwner, tabs: [], selected: null }));
+  const resources = resourceState.owner === resourceOwner ? resourceState.tabs : [];
+  const selectedResource = resourceState.owner === resourceOwner ? resourceState.selected : null;
+  const [splitResource, setSplitResource] = useState(false);
+  const openResource = (resource: WorkspaceResource) => {
+    const key = workspaceResourceKey(resource);
+    setResourceState((old) => {
+      const current = old.owner === resourceOwner ? old.tabs : [];
+      const existing = current.find((tab) => tab.key === key);
+      const source = layout.tabs.some((tab) => keyOf(tab) === layout.selected) ? layout.selected : null;
+      const item = { key, resource, revealNonce: (existing?.revealNonce ?? 0) + 1, source };
+      return { owner: resourceOwner, tabs: existing ? current.map((tab) => tab.key === key ? item : tab) : [...current, item], selected: key };
+    });
+    setMenu(null);
+  };
+  useEffect(() => { setResourceState((old) => old.owner === resourceOwner ? old : { owner: resourceOwner, tabs: [], selected: null }); setSplitResource(false); }, [resourceOwner]);
+  const returnToSource = (tab: ResourceTab | undefined) => {
+    setResourceState((old) => old.owner === resourceOwner ? { ...old, selected: null } : old);
+    const sourceTab = layout.tabs.find((item) => keyOf(item) === tab?.source) ?? layout.tabs.find((item) => keyOf(item) === layout.selected) ?? layout.tabs[0];
+    if (sourceTab) {
+      setLayout((old) => ({ ...old, selected: keyOf(sourceTab) }));
+      onSession(sourceTab.kind === 'session' ? sourceTab.id : null);
+    } else onSession(null);
+  };
   const [menu, setMenu] = useState<'add' | 'tabs' | null>(null);
   const [creatingSession, setCreatingSession] = useState(false);
   const [uncertainSession, setUncertainSession] = useState(false);
@@ -84,8 +139,8 @@ export function SessionDocumentTabs({ accountId, canvas, scopeKey, initialSessio
   const projectId = canvas.project.id;
   const query = useQuery({ queryKey: ['workdir-terminals', accountId, projectId, workdir?.id], queryFn: () => api.workdirTerminals(projectId, workdir!.id), enabled: !!workdir, retry: false, refetchInterval: (q) => terminalPollInterval(q.state.error instanceof RequestFailed ? q.state.error.status : undefined, q.state.data, !!layout.pendingCreate || layout.closing.length > 0 || creatingTerminal, q.state.status === 'error') });
   const terminals = query.isError ? [] : query.data?.terminals ?? [];
-  // Legacy tabs are deliberately ephemeral: restoring one could create a shell.
-  useEffect(() => { try { const tabs = layout.tabs.filter((tab) => tab.kind !== 'legacy'); localStorage.setItem(storage, JSON.stringify({ ...layout, tabs, selected: layout.selected?.startsWith('legacy:') ? (tabs[0] ? keyOf(tabs[0]) : null) : layout.selected })); } catch { /* storage optional */ } }, [storage, layout]);
+  // Only sessions and independent terminals are persisted; resources and legacy shells are ephemeral.
+  useEffect(() => { try { localStorage.setItem(storage, JSON.stringify(persistentLayout(layout))); } catch { /* storage optional */ } }, [storage, layout]);
   const legacySource = activeSession ? canvas.sessions.find((s) => s.id === activeSession.id) : undefined;
   useEffect(() => {
     let cancelled = false;
@@ -96,12 +151,16 @@ export function SessionDocumentTabs({ accountId, canvas, scopeKey, initialSessio
     return () => { cancelled = true; };
   }, [menu, accountId, legacySource?.id, workdir?.id, query.data?.available, query.isError, query.isFetching, layout.pendingCreate, legacyRetry]);
   useEffect(() => {
-    if (anchorSessionId !== undefined || initialSessionId === lastInput.current) return;
+    if (initialSessionId === lastInput.current) return;
     lastInput.current = initialSessionId;
     if (!initialSessionId) return;
     const tab: Tab = { kind: 'session', id: initialSessionId };
+    // Host callbacks echo the selected session back as input. Only a different
+    // session is external navigation; the echo must not dismiss a resource.
+    if (layout.selected === keyOf(tab)) return;
+    setResourceState((old) => ({ ...old, selected: null }));
     setLayout((old) => ({ ...old, tabs: old.tabs.some((t) => keyOf(t) === keyOf(tab)) ? old.tabs : [...old.tabs, tab], selected: keyOf(tab) }));
-  }, [initialSessionId, anchorSessionId]);
+  }, [initialSessionId]);
   useEffect(() => {
     if (!query.data || query.isError) return;
     setLayout((old) => {
@@ -138,9 +197,11 @@ export function SessionDocumentTabs({ accountId, canvas, scopeKey, initialSessio
   }, [accountId]);
   const onSessionRef = useRef(onSession);
   onSessionRef.current = onSession;
-  useEffect(() => { onSessionRef.current(selected?.kind === 'session' ? selected.id : null); }, [selected?.kind, selected?.id]);
-  const select = (tab: Tab) => { if (layout.selected !== keyOf(tab)) setAttachedLegacy(null); setLayout((old) => ({ ...old, selected: keyOf(tab) })); setMenu(null); onSession(tab.kind === 'session' ? tab.id : null); };
-  const addSession = (id: string) => { setAttachedLegacy(null); const tab: Tab = { kind: 'session', id }; setLayout((old) => ({ ...old, tabs: old.tabs.some((t) => keyOf(t) === keyOf(tab)) ? old.tabs : [...old.tabs, tab], selected: keyOf(tab) })); setMenu(null); onSession(id); };
+  const resourceSelectionRef = useRef(selectedResource);
+  resourceSelectionRef.current = selectedResource;
+  useEffect(() => { if (!resourceSelectionRef.current) onSessionRef.current(selected?.kind === 'session' ? selected.id : null); }, [selected?.kind, selected?.id]);
+  const select = (tab: Tab) => { setResourceState((old) => ({ ...old, selected: null })); if (layout.selected !== keyOf(tab)) setAttachedLegacy(null); setLayout((old) => ({ ...old, selected: keyOf(tab) })); setMenu(null); onSession(tab.kind === 'session' ? tab.id : null); };
+  const addSession = (id: string) => { setResourceState((old) => ({ ...old, selected: null })); setAttachedLegacy(null); const tab: Tab = { kind: 'session', id }; setLayout((old) => ({ ...old, tabs: old.tabs.some((t) => keyOf(t) === keyOf(tab)) ? old.tabs : [...old.tabs, tab], selected: keyOf(tab) })); setMenu(null); onSession(id); };
   const close = async (tab: Tab) => {
     setMenu(null);
     if (tab.kind === 'session' || tab.kind === 'legacy') {
@@ -148,7 +209,7 @@ export function SessionDocumentTabs({ accountId, canvas, scopeKey, initialSessio
       const tabs = layout.tabs.filter((t) => keyOf(t) !== keyOf(tab));
       const next = layout.selected === keyOf(tab) ? tabs[0] : selected;
       setLayout((old) => ({ ...old, tabs: old.tabs.filter((t) => keyOf(t) !== keyOf(tab)), selected: old.selected === keyOf(tab) ? (next ? keyOf(next) : null) : old.selected }));
-      if (layout.selected === keyOf(tab)) onSession(next?.kind === 'session' ? next.id : null);
+      if (!selectedResource && layout.selected === keyOf(tab)) onSession(next?.kind === 'session' ? next.id : null);
       return;
     }
     const target = tab.workspaceId ?? workspace?.id;
@@ -161,17 +222,19 @@ export function SessionDocumentTabs({ accountId, canvas, scopeKey, initialSessio
     if (canCreateLegacy && legacySource) {
       const tab: Tab = { kind: 'legacy', id: legacySource.id, workerId: legacySource.workerId, accountId };
       setLayout((old) => ({ ...old, tabs: old.tabs.some((t) => keyOf(t) === keyOf(tab)) ? old.tabs : [...old.tabs, tab], selected: keyOf(tab) }));
+      setResourceState((old) => ({ ...old, selected: null }));
       setAttachedLegacy(tab.id); setMenu(null); setError(''); setLegacyNotice(''); onSession(null); return;
     }
     if (!workdir || query.isError || query.data?.available !== true || terminalLock.current) return;
     if (layout.pendingCreate && layout.pendingWorkspaceId !== workdir.id) { setError('请先回到原工作目录确认上次创建'); return; }
     terminalLock.current = true; setCreatingTerminal(true); setMenu(null); setError('');
     const requestId = layout.pendingCreate ?? newClientMessageId();
-    try { localStorage.setItem(storage, JSON.stringify({ ...layout, pendingCreate: requestId, pendingWorkspaceId: workdir.id })); } catch { /* storage optional */ }
+    try { localStorage.setItem(storage, JSON.stringify(persistentLayout({ ...layout, pendingCreate: requestId, pendingWorkspaceId: workdir.id }))); } catch { /* storage optional */ }
     setLayout((old) => ({ ...old, pendingCreate: requestId, pendingWorkspaceId: workdir.id }));
     try {
       const terminal = await api.createWorkdirTerminal(projectId, workdir.id, requestId);
       setLayout((old) => ({ ...old, pendingCreate: null, pendingWorkspaceId: null, tabs: [...old.tabs.filter((t) => keyOf(t) !== `terminal:${terminal.id}`), { kind: 'terminal', id: terminal.id, workspaceId: workdir.id, taskId: targetTaskId }], selected: `terminal:${terminal.id}` }));
+      setResourceState((old) => ({ ...old, selected: null }));
       onSession(null); void query.refetch();
     } catch { setError('创建结果未确认，请重试；重试不会重复创建'); }
     finally { terminalLock.current = false; setCreatingTerminal(false); }
@@ -188,20 +251,30 @@ export function SessionDocumentTabs({ accountId, canvas, scopeKey, initialSessio
   const unavailable = !workdir ? '当前会话没有可用于独立终端的单个工作目录' : query.isError ? terminalErrorText(query.error instanceof RequestFailed ? query.error.status : undefined) : query.data?.available === false ? query.data.reason || '独立终端不可用' : null;
   const terminal = selected?.kind === 'terminal' ? terminals.find((t) => t.id === selected.id) : undefined;
   const list = (hideActiveLabel: boolean) => <>{layout.tabs.map((tab) => {
-    const currentSession = hideActiveLabel && tab.kind === 'session' && layout.selected === keyOf(tab);
-    return <div key={keyOf(tab)} className={`flex min-w-0 shrink-0 items-center border-b-2 ${layout.selected === keyOf(tab) ? 'border-ring bg-selected text-primary' : 'border-transparent text-secondary'}`}>{!currentSession ? <button type="button" data-testid="session-tab-item" {...itemAttrs(tab)} aria-current={layout.selected === keyOf(tab) ? 'page' : undefined} className="min-h-[44px] max-w-40 truncate rounded-md px-2 text-left text-sub hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => select(tab)}>{label(tab)}{tab.kind === 'terminal' && layout.closing.includes(tab.id) ? ' · 关闭待确认' : ''}</button> : null}<button type="button" data-testid="session-tab-close" {...itemAttrs(tab)} aria-label={currentSession ? '关闭当前会话标签' : `${tab.kind === 'legacy' ? '断开' : '关闭'}${label(tab)}`} className="min-h-[44px] min-w-[44px] rounded-md text-tertiary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => void close(tab)}>×</button></div>;
-  })}</>;
+    const currentSession = !selectedResource && hideActiveLabel && tab.kind === 'session' && layout.selected === keyOf(tab);
+    return <div key={keyOf(tab)} className={`flex min-w-0 shrink-0 items-center border-b-2 ${!selectedResource && layout.selected === keyOf(tab) ? 'border-ring bg-selected text-primary' : 'border-transparent text-secondary'}`}>{!currentSession ? <button type="button" data-testid="session-tab-item" {...itemAttrs(tab)} aria-current={!selectedResource && layout.selected === keyOf(tab) ? 'page' : undefined} className="min-h-[44px] max-w-40 truncate rounded-md px-2 text-left text-sub hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => select(tab)}>{label(tab)}{tab.kind === 'terminal' && layout.closing.includes(tab.id) ? ' · 关闭待确认' : ''}</button> : null}<button type="button" data-testid="session-tab-close" {...itemAttrs(tab)} aria-label={currentSession ? '关闭当前会话标签' : `${tab.kind === 'legacy' ? '断开' : '关闭'}${label(tab)}`} className="min-h-[44px] min-w-[44px] rounded-md text-tertiary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => void close(tab)}>×</button></div>;
+  })}{resources.map((tab) => <ResourceTabItem key={tab.key} tab={tab} active={selectedResource === tab.key} origin={(() => { const sourceTab = layout.tabs.find((item) => keyOf(item) === tab.source); return tab.resource.kind === 'file' && sourceTab ? label(sourceTab) : ''; })()} onSelect={() => { setResourceState((old) => ({ ...old, selected: tab.key })); setMenu(null); }} onClose={() => {
+    if (selectedResource === tab.key) returnToSource(tab);
+    setResourceState((old) => ({ ...old, tabs: old.tabs.filter((item) => item.key !== tab.key), selected: old.selected === tab.key ? null : old.selected }));
+    setMenu(null);
+    requestAnimationFrame(() => menuRef.current?.querySelector<HTMLButtonElement>('[data-testid="session-tab-trigger"]')?.focus());
+  }} />)}</>;
   const addContents = <><button type="button" data-testid="session-tab-new-session" className="min-h-[44px] w-full px-3 text-left text-sub hover:bg-hover" disabled={uncertainSession} onClick={() => { setMenu(null); setCreatingSession(true); }}>新建会话</button><button type="button" data-testid="session-tab-new-terminal" disabled={creatingTerminal || !(workdir && query.data?.available === true && !query.isError) && !canCreateLegacy} className="min-h-[44px] w-full px-3 text-left text-sub hover:bg-hover disabled:opacity-50" onClick={() => void createTerminal()}>{layout.pendingCreate ? '确认上次创建' : '新建终端'}</button>{worktreeAction ? <div className="border-t border-hair px-1">{worktreeAction}</div> : null}{uncertainSession ? <p role="status" className="px-3 py-2 text-meta text-tertiary">创建结果待确认，请查看项目会话列表。</p> : null}{checkingLegacy ? <p role="status" className="px-3 py-2 text-meta text-tertiary">正在确认会话终端是否可用…</p> : null}{!error && legacyAvailability === 'error' ? <button type="button" className="min-h-[44px] px-3 text-left text-meta text-link" onClick={() => setLegacyRetry((n) => n + 1)}>无法确认会话终端，重试</button> : null}{error || (!checkingLegacy && legacyAvailability !== 'error' && !canCreateLegacy && unavailable) ? <p role="status" className="px-3 py-2 text-meta text-tertiary">{error || unavailable}</p> : null}</>;
   const navigation = (hideActiveLabel: boolean) => <div ref={menuRef} data-testid="session-document-tabs" className="relative flex min-w-0 shrink items-center gap-1">
     {!compact && workdir && selected?.kind !== 'session' ? <DevelopmentServicesButton /> : null}
     {!compact ? <div className="flex min-w-0 overflow-x-auto">{list(hideActiveLabel)}</div> : null}
-    <button type="button" data-testid="session-tab-trigger" aria-label={`切换标签，共 ${layout.tabs.length} 个`} aria-expanded={menu === 'tabs'} className="min-h-[44px] min-w-[44px] shrink-0 rounded-md text-meta text-secondary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => setMenu(menu === 'tabs' ? null : 'tabs')}>{layout.tabs.length} ▾</button>
+    <button type="button" data-testid="session-tab-trigger" aria-label={`切换标签，共 ${layout.tabs.length + resources.length} 个`} aria-expanded={menu === 'tabs'} className="min-h-[44px] min-w-[44px] shrink-0 rounded-md text-meta text-secondary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => setMenu(menu === 'tabs' ? null : 'tabs')}>{layout.tabs.length + resources.length} ▾</button>
     {<button type="button" data-testid="session-tab-add" aria-label="新建标签" aria-expanded={menu === 'add'} className="min-h-[44px] min-w-[44px] shrink-0 rounded-md text-lg text-secondary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" onClick={() => { setLegacyAvailability('idle'); setMenu(menu === 'add' ? null : 'add'); }}>＋</button>}
     {menu === 'add' ? sheetMenus ? <Sheet title="新建标签" testId="session-tab-add-sheet" onClose={() => { setMenu(null); focusMenuTrigger('add'); }}>{addContents}</Sheet> : <div data-menu-popover role="dialog" aria-label="新建标签" data-testid="session-tab-add-menu" className="absolute right-0 top-full z-40 w-64 rounded-md border border-hair bg-panel p-1 shadow-lg">{addContents}</div> : null}
     {menu === 'tabs' ? sheetMenus ? <Sheet title="打开的标签" testId="session-tab-picker" onClose={() => { setMenu(null); focusMenuTrigger('tabs'); }}>{compact && workdir && selected?.kind !== 'session' ? <DevelopmentServicesButton inPicker onOpen={() => setMenu(null)} /> : null}<div className="flex flex-col">{list(false)}</div><p className="border-t border-hair px-3 pt-3 text-meta text-tertiary">打开已有会话</p>{unopened.length ? unopened.map((s) => <button type="button" key={s.id} data-testid="session-tab-open-existing" data-session-id={s.id} onClick={() => addSession(s.id)} className="block min-h-[44px] w-full truncate px-3 text-left text-sub hover:bg-hover">{labelItem({ kind: 'session', id: s.id }).title}</button>) : <p className="px-3 py-2 text-meta text-tertiary">当前范围没有其他会话</p>}</Sheet> : <div data-menu-popover role="dialog" aria-label="打开的标签" data-testid="session-tab-picker" className="absolute right-0 top-full z-40 max-h-[min(70vh,480px)] w-72 max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-md border border-hair bg-panel p-1 shadow-lg">{compact && workdir && selected?.kind !== 'session' ? <DevelopmentServicesButton inPicker onOpen={() => setMenu(null)} /> : null}<div className="flex flex-col">{list(false)}</div><p className="border-t border-hair px-3 pt-3 text-meta text-tertiary">打开已有会话</p>{unopened.length ? unopened.map((s) => <button type="button" key={s.id} data-testid="session-tab-open-existing" data-session-id={s.id} onClick={() => addSession(s.id)} className="block min-h-[44px] w-full truncate px-3 text-left text-sub hover:bg-hover">{labelItem({ kind: 'session', id: s.id }).title}</button>) : <p className="px-3 py-2 text-meta text-tertiary">当前范围没有其他会话</p>}</div> : null}
   </div>;
-  const standaloneHeader = <header className="flex min-h-[48px] items-center gap-2 border-b border-hair bg-panel px-2 window-drag-handle">{standaloneProjectNav}{standaloneGlobalNav}{onBack ? <button type="button" onClick={onBack} className="min-h-[44px] min-w-[44px] rounded-md hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" aria-label="返回">←</button> : null}{compact ? <span className="min-w-0 flex-1 truncate text-sub text-primary">{selected ? label(selected) : '打开的标签'}</span> : null}{navigation(false)}{standaloneActions}</header>;
-  const sessionContent = selected?.kind === 'session' ? renderSession(selected.id, navigation(true)) : null;
+  const standaloneHeader = <header className="flex min-h-[48px] items-center gap-2 border-b border-hair bg-panel px-2 window-drag-handle">{standaloneProjectNav}{standaloneGlobalNav}{onBack ? <button type="button" onClick={onBack} className="min-h-[44px] min-w-[44px] rounded-md hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" aria-label="返回">←</button> : null}{compact ? <span className="min-w-0 flex-1 truncate text-sub text-primary">{selectedResource ? resourceTitle(resources.find((tab) => tab.key === selectedResource)!.resource) : selected ? label(selected) : '打开的标签'}</span> : null}{navigation(false)}{standaloneActions}</header>;
+  const sessionContent = selected?.kind === 'session' ? renderSession(selected.id, selectedResource ? null : navigation(true)) : null;
   const unavailableContent = selected?.kind === 'session' ? (typeof sessionUnavailable === 'function' ? sessionUnavailable(selected.id) : sessionUnavailable) : null;
-  return <div ref={hostRef} className="flex min-h-0 min-w-0 flex-1"><DevelopmentServicesHost accountId={accountId} workspaceId={workdir?.id} workspacePath={workdir?.path} workerId={workdir?.workerId} sessionId={selected?.kind === 'session' ? selected.id : null} forceSheet={forceServicesSheet}><div className="flex min-h-0 min-w-0 flex-1 flex-col">{selected?.kind === 'session' ? sessionContent ?? <>{standaloneHeader}{unavailableContent ?? <div role="status" className="p-6 text-sub text-tertiary">正在读取会话…</div>}</> : <>{standaloneHeader}{selected?.kind === 'legacy' && selected.accountId === accountId ? <div className="flex min-h-0 flex-1 flex-col"><p role="status" className="border-b border-hair px-3 py-2 text-meta text-tertiary">会话终端：关闭标签只会断开连接，无法确认进程退出。</p>{attachedLegacy === selected.id ? <TerminalPanel key={`${accountId}:legacy:${selected.id}`} sessionId={selected.id} workerId={selected.workerId ?? null} active /> : <div className="p-6 text-sub text-tertiary"><p>连接已断开，进程状态无法确认。</p><button type="button" className="min-h-[44px] text-link" onClick={() => setAttachedLegacy(selected.id)}>重新连接会话终端</button></div>}</div> : terminal && !query.isError ? terminal.state === 'ended' ? <div className="p-6 text-sub text-tertiary">终端已结束</div> : terminal.state === 'closing' || layout.closing.includes(terminal.id) ? <div className="p-6 text-sub text-tertiary">关闭待确认</div> : terminal.state === 'pending' ? <div className="p-6 text-sub text-tertiary">终端启动待确认</div> : workdir && (query.data?.available || query.data?.reason === '工作目录终端未启用') ? <TerminalPanel key={`${accountId}:${terminal.id}`} sessionId={terminal.id} workerId={workdir.workerId} active socketPath={`${workdirTerminalPath(projectId, workdir.id)}/${encodeURIComponent(terminal.id)}/socket`} /> : <div role="status" className="p-6 text-tertiary">{unavailable}</div> : selected?.kind === 'terminal' ? <div role="status" className="p-6 text-tertiary">{error || unavailable || '终端状态暂不可用'}</div> : <div className="flex flex-1 items-center justify-center p-6 text-sub text-tertiary">用右上角的 ＋ 新建会话或终端。</div>}</>}{legacyNotice ? <div role="status" className="border-t border-hair px-3 py-2 text-meta text-tertiary">{legacyNotice}<button type="button" aria-label="关闭提示" className="ml-2 min-h-[44px] px-2" onClick={() => setLegacyNotice('')}>×</button></div> : null}{creatingSession ? <SessionTabCreate canvas={canvas} source={currentSource} workspace={workdir} onUncertain={() => { setUncertainSession(true); onRefresh(); }} onClose={() => setCreatingSession(false)} onCreated={(session) => { setCreatingSession(false); onNewSessionCreated(session); addSession(session.id); }} /> : null}</div></DevelopmentServicesHost></div>;
+  const resource = resources.find((tab) => tab.key === selectedResource);
+  const resourceSource = layout.tabs.find((tab) => keyOf(tab) === resource?.source) ?? layout.tabs.find((tab) => keyOf(tab) === layout.selected) ?? layout.tabs[0];
+  const returnLabel = resourceSource?.kind === 'session' ? '返回会话' : resourceSource ? '返回终端' : '返回工作区';
+  const canSplitResource = !!resource && hostWidth >= 1140 && selected?.kind === 'session' && keyOf(selected) === resource.source;
+  const showSideBySide = canSplitResource && splitResource;
+  return <WorkspaceResourceContext.Provider value={openResource}><div ref={hostRef} className="flex min-h-0 min-w-0 flex-1"><DevelopmentServicesHost accountId={accountId} workspaceId={workdir?.id} workspacePath={workdir?.path} workerId={workdir?.workerId} sessionId={selected?.kind === 'session' ? selected.id : null} forceSheet={forceServicesSheet}><div className="flex min-h-0 min-w-0 flex-1 flex-col">{resource ? <>{standaloneHeader}<ResourceActions resource={resource.resource} returnLabel={returnLabel} canSplit={canSplitResource} split={splitResource} onBack={() => returnToSource(resource)} onSplit={() => setSplitResource((value) => !value)} /></> : null}<div className="flex min-h-0 min-w-0 flex-1"><div className="flex min-h-0 min-w-0 flex-1 flex-col" style={resource && !showSideBySide ? { display: 'none' } : undefined}>{selected?.kind === 'session' ? sessionContent ?? <>{!resource ? standaloneHeader : null}{unavailableContent ?? <div role="status" className="p-6 text-sub text-tertiary">正在读取会话…</div>}</> : <>{!resource ? standaloneHeader : null}{selected?.kind === 'legacy' && selected.accountId === accountId ? <div className="flex min-h-0 flex-1 flex-col"><p role="status" className="border-b border-hair px-3 py-2 text-meta text-tertiary">会话终端：关闭标签只会断开连接，无法确认进程退出。</p>{attachedLegacy === selected.id ? <TerminalPanel key={`${accountId}:legacy:${selected.id}`} sessionId={selected.id} workerId={selected.workerId ?? null} active /> : <div className="p-6 text-sub text-tertiary"><p>连接已断开，进程状态无法确认。</p><button type="button" className="min-h-[44px] text-link" onClick={() => setAttachedLegacy(selected.id)}>重新连接会话终端</button></div>}</div> : terminal && !query.isError ? terminal.state === 'ended' ? <div className="p-6 text-sub text-tertiary">终端已结束</div> : terminal.state === 'closing' || layout.closing.includes(terminal.id) ? <div className="p-6 text-sub text-tertiary">关闭待确认</div> : terminal.state === 'pending' ? <div className="p-6 text-sub text-tertiary">终端启动待确认</div> : workdir && (query.data?.available || query.data?.reason === '工作目录终端未启用') ? <TerminalPanel key={`${accountId}:${terminal.id}`} sessionId={terminal.id} workerId={workdir.workerId} active socketPath={`${workdirTerminalPath(projectId, workdir.id)}/${encodeURIComponent(terminal.id)}/socket`} /> : <div role="status" className="p-6 text-tertiary">{unavailable}</div> : selected?.kind === 'terminal' ? <div role="status" className="p-6 text-tertiary">{error || unavailable || '终端状态暂不可用'}</div> : <div className="flex flex-1 items-center justify-center p-6 text-sub text-tertiary">用右上角的 ＋ 新建会话或终端。</div>}</>}</div>{resource ? <div key={resource.key} data-testid="workspace-resource-view" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto border-l border-hair">{resource.resource.kind === 'file' ? <WorkspaceFileDocument resource={resource.resource} revealNonce={resource.revealNonce} /> : <WorkspaceWebDocument resource={resource.resource} />}</div> : null}</div>{legacyNotice ? <div role="status" className="border-t border-hair px-3 py-2 text-meta text-tertiary">{legacyNotice}<button type="button" aria-label="关闭提示" className="ml-2 min-h-[44px] px-2" onClick={() => setLegacyNotice('')}>×</button></div> : null}{creatingSession ? <SessionTabCreate canvas={canvas} source={currentSource} workspace={workdir} onUncertain={() => { setUncertainSession(true); onRefresh(); }} onClose={() => setCreatingSession(false)} onCreated={(session) => { setCreatingSession(false); onNewSessionCreated(session); addSession(session.id); }} /> : null}</div></DevelopmentServicesHost></div></WorkspaceResourceContext.Provider>;
 }

@@ -25,6 +25,10 @@ export interface PendingPrompt {
   readonly seq?: number;
   /** 这一轮发送的起点（重试会刷新），超时按它算。 */
   readonly sentAt: number;
+  /** Only identity survives a reload; the original content is never persisted. */
+  readonly recovered?: boolean;
+  /** The journal confirmed this identity; wait for the transcript to catch up. */
+  readonly checkedFound?: boolean;
 }
 
 /** 回执等这么久还没来，送达结果仍未知。 */

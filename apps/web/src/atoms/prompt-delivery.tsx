@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { useWorkbenchDraft } from './workbench-drafts.tsx';
 import type { AttachmentInputDto, DeliveryDto, PromptAckDto } from '../shell/api.ts';
+import { api, RequestFailed } from '../shell/api.ts';
 import { queuedDeliveryText, uncertainSending, type QueueReason } from './turn-hint.ts';
 import {
   expirePending,
+  ACK_TIMEOUT_MS,
   newClientMessageId,
   pendingLabel,
   reconcilePending,
@@ -29,7 +32,7 @@ export interface PromptSend {
 }
 
 export interface UsePromptDeliveryOptions {
-  /** 换会话就丢掉上一条会话的 pending：挂在别的会话的输入框上会误导人。 */
+  /** Pending is scoped to this account and session; switching views preserves it. */
   readonly sessionId: string;
   /** 这条会话的对话块；带 clientMessageId 的 prompt 块出现时，对应气泡让位。 */
   readonly blocks: readonly { readonly kind: string; readonly clientMessageId?: string }[];
@@ -39,28 +42,28 @@ export interface UsePromptDeliveryOptions {
 export interface PromptDelivery {
   /** 还没写进对话的消息，按发送顺序。它们画在消息列表末尾（不是独立区块）。 */
   readonly pending: readonly PendingPrompt[];
-  /** 发一条：先插气泡，回执到了标 queued，出错就撤掉气泡并把错误抛给调用方。 */
-  readonly deliver: (text: string, attachments?: readonly AttachmentInputDto[]) => Promise<PromptAckDto>;
+  /** Definite rejection throws; an ambiguous outcome returns null and retains its identity. */
+  readonly deliver: (text: string, attachments?: readonly AttachmentInputDto[]) => Promise<PromptAckDto | null>;
   /** 未送达重发：沿用同一个 clientMessageId，服务端幂等，不会变成两条。 */
-  readonly retry: (prompt: PendingPrompt) => Promise<PromptAckDto>;
+  readonly retry: (prompt: PendingPrompt) => Promise<PromptAckDto | null>;
+  /** Only reads the journal; a missing record does not establish failure. */
+  readonly check: (prompt: PendingPrompt) => Promise<boolean>;
   /** 只撤本地气泡：服务端要是其实收到了，它已经在对话里了。 */
   readonly discard: (id: string) => void;
 }
 
 export function usePromptDelivery({ sessionId, blocks, send }: UsePromptDeliveryOptions): PromptDelivery {
-  const [pending, setPending] = useState<readonly PendingPrompt[]>([]);
+  const { store } = useWorkbenchDraft(sessionId);
+  const pending = useSyncExternalStore(store.subscribe, () => store.getPrompts(sessionId), () => store.getPrompts(sessionId));
+  const setPending = useCallback((update: (previous: readonly PendingPrompt[]) => readonly PendingPrompt[]) => store.setPrompts(sessionId, update), [store, sessionId]);
   // 调用方一般写成内联箭头函数，每次渲染都换身份；用 ref 拿最新那份，别让它触发 effect。
   const sendRef = useRef(send);
   sendRef.current = send;
 
-  useEffect(() => {
-    setPending([]);
-  }, [sessionId]);
-
   // journal 里出现同 id 的 prompt 后，乐观气泡让位给真实事件；同文的另一条不受影响。
   useEffect(() => {
     setPending((previous) => reconcilePending(previous, blocks));
-  }, [blocks]);
+  }, [blocks, setPending]);
 
   // 回执超时只代表结果未知，不能断言消息没有送达。
   useEffect(() => {
@@ -70,10 +73,10 @@ export function usePromptDelivery({ sessionId, blocks, send }: UsePromptDelivery
       setPending((previous) => expirePending(previous, Date.now()));
     }, delay + ACK_GRACE_MS);
     return () => clearTimeout(timer);
-  }, [pending]);
+  }, [pending, setPending]);
 
   const deliver = useCallback(
-    async (text: string, attachments: readonly AttachmentInputDto[] = []): Promise<PromptAckDto> => {
+    async (text: string, attachments: readonly AttachmentInputDto[] = []): Promise<PromptAckDto | null> => {
       const id = newClientMessageId();
       const sentAt = Date.now();
       setPending((previous) => [
@@ -81,49 +84,88 @@ export function usePromptDelivery({ sessionId, blocks, send }: UsePromptDelivery
         { id, text, attachments: [...attachments], state: 'sending', sentAt }
       ]);
       try {
-        const ack = await sendRef.current(text, attachments, id);
+        const ack = checkedAck(await withAckTimeout(sendRef.current(text, attachments, id)));
         setPending((previous) =>
           previous.map((item) => (item.id === id ? { ...item, state: ack.state, seq: ack.seq } : item))
         );
         return ack;
       } catch (failure) {
-        setPending((previous) => previous.filter((item) => item.id !== id));
-        throw failure;
+        if (definitelyRejected(failure)) {
+          setPending((previous) => previous.filter((item) => item.id !== id));
+          throw failure;
+        }
+        setPending((previous) => previous.map((item) => item.id === id ? { ...item, state: 'unknown' } : item));
+        return null;
       }
     },
-    []
+    [setPending]
   );
 
-  const retry = useCallback(async (prompt: PendingPrompt): Promise<PromptAckDto> => {
+  const check = useCallback(async (prompt: PendingPrompt): Promise<boolean> => {
+    const events = await api.events(sessionId);
+    const found = events.some(({ event }) => event.kind === 'prompt' && event.clientMessageId === prompt.id);
+    if (found) setPending((previous) => previous.map((item) => item.id === prompt.id ? { ...item, state: 'unknown', checkedFound: true } : item));
+    return found;
+  }, [sessionId, setPending]);
+
+  const retry = useCallback(async (prompt: PendingPrompt): Promise<PromptAckDto | null> => {
     setPending((previous) =>
       previous.map((item) =>
         item.id === prompt.id ? { ...item, state: 'sending', sentAt: Date.now() } : item
       )
     );
     try {
-      const ack = await sendRef.current(prompt.text, prompt.attachments, prompt.id);
+      // 查询失败不能推断不存在；只有确认 journal 中没有才允许显式重试。
+      if (await check(prompt)) return null;
+      if (prompt.recovered) throw new Error('记录中暂未找到这条消息；刷新后未保存原文，无法重试。请确认后另发。');
+      const ack = checkedAck(await withAckTimeout(sendRef.current(prompt.text, prompt.attachments, prompt.id)));
       setPending((previous) =>
         previous.map((item) => (item.id === prompt.id ? { ...item, state: ack.state, seq: ack.seq } : item))
       );
       return ack;
     } catch (failure) {
-      setPending((previous) => previous.filter((item) => item.id !== prompt.id));
+      setPending((previous) => previous.map((item) => item.id === prompt.id ? { ...item, state: 'unknown' } : item));
       throw failure;
     }
-  }, []);
+  }, [check, setPending]);
 
   const discard = useCallback((id: string) => {
     setPending((previous) => previous.filter((item) => item.id !== id));
-  }, []);
+  }, [setPending]);
 
   // 同 id 的 prompt 已经在 journal 里了：这一帧就别画气泡。只靠上面的 effect 对账，
   // 会多出一帧「气泡和真实消息同时在」，看着像闪了一下。
-  return { pending: reconcilePending(pending, blocks), deliver, retry, discard };
+  return { pending: reconcilePending(pending, blocks), deliver, check, retry, discard };
+}
+
+/** HTTP 4xx is a rejection; transport, malformed success and server errors are uncertain. */
+export function definitelyRejected(error: unknown): boolean {
+  return error instanceof RequestFailed && error.status >= 400 && error.status < 500 && error.status !== 408;
+}
+
+function checkedAck(value: PromptAckDto): PromptAckDto {
+  if (!value || value.ok !== true || !Number.isInteger(value.seq) ||
+      (value.state !== 'queued' && value.state !== 'sending') ||
+      !(typeof value.deliveryId === 'string' || value.deliveryId === null) ||
+      !Number.isInteger(value.turn) || value.turn < 0) throw new Error('无效的发送回执');
+  return value;
+}
+
+async function withAckTimeout(request: Promise<PromptAckDto>): Promise<PromptAckDto> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([request, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('发送回执超时')), ACK_TIMEOUT_MS);
+    })]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 export interface PendingPromptsProps {
   readonly pending: readonly PendingPrompt[];
   readonly onRetry: (prompt: PendingPrompt) => void;
+  readonly onCheck: (prompt: PendingPrompt) => Promise<boolean>;
   readonly onDiscard: (id: string) => void;
   /** 气泡本体由调用方画：专注对话用完整 ChatBlock，卡片用一行省略的气泡。 */
   readonly renderPrompt: (prompt: PendingPrompt, index: number, seq: number) => ReactNode;
@@ -155,6 +197,7 @@ export interface PendingPromptsProps {
 export function PendingPrompts({
   pending,
   onRetry,
+  onCheck,
   onDiscard,
   renderPrompt,
   testIdPrefix = '',
@@ -185,6 +228,7 @@ export function PendingPrompts({
           <PendingStateLine
             prompt={prompt}
             onRetry={onRetry}
+            onCheck={onCheck}
             onDiscard={onDiscard}
             testIdPrefix={testIdPrefix}
             quiet={(quiet && index === pending.length - 1) || (hasDelivery?.(prompt) ?? false)}
@@ -207,6 +251,7 @@ export function PendingPrompts({
 function PendingStateLine({
   prompt,
   onRetry,
+  onCheck,
   onDiscard,
   testIdPrefix,
   quiet,
@@ -214,11 +259,27 @@ function PendingStateLine({
 }: {
   readonly prompt: PendingPrompt;
   readonly onRetry: (prompt: PendingPrompt) => void;
+  readonly onCheck: (prompt: PendingPrompt) => Promise<boolean>;
   readonly onDiscard: (id: string) => void;
   readonly testIdPrefix: string;
   readonly quiet: boolean;
   readonly label?: string | undefined;
 }) {
+  const [checking, setChecking] = useState(false);
+  const [checkMessage, setCheckMessage] = useState('');
+  async function checkResult() {
+    setChecking(true);
+    setCheckMessage('');
+    try {
+      if (await onCheck(prompt)) {
+        setCheckMessage('已在会话记录中找到这条消息。');
+      } else setCheckMessage('记录中暂未看到这条消息，送达结果仍未确认。');
+    } catch {
+      setCheckMessage('查询失败，送达结果仍未确认。');
+    } finally {
+      setChecking(false);
+    }
+  }
   if (prompt.state === 'unknown') {
     return (
       <div
@@ -226,20 +287,31 @@ function PendingStateLine({
         data-testid={`${testIdPrefix}pending-unknown`}
         data-state="unknown"
       >
-        <span className="w-full text-right text-rust">未收到回执，送达未确认。重试会沿用同一消息 ID，避免重复；仅移除本地提示不会取消消息。</span>
+        <span className="w-full text-right text-rust">{prompt.checkedFound ? '已在会话记录中找到这条消息，正在等待对话同步。' : prompt.recovered ? '刷新前的消息送达未确认；内容未保存，请先查询记录。' : '未收到回执，送达未确认。重试前先查询记录，再沿用同一消息 ID；仅移除本地提示不会取消消息。'}</span>
+        {checkMessage && !prompt.checkedFound ? <span role="status" className="w-full text-right">{checkMessage}</span> : null}
         <button
+          type="button"
+          data-testid={`${testIdPrefix}pending-check`}
+          disabled={checking}
+          onClick={() => void checkResult()}
+          className="inline-flex min-h-8 items-center rounded-sm border border-hair px-2.5 text-meta text-secondary hover:border-strong hover:text-primary active:bg-card [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px]"
+        >
+          {checking ? '正在核对…' : '核对发送结果'}
+        </button>
+        {!prompt.recovered && !prompt.checkedFound ? <button
           type="button"
           data-testid={`${testIdPrefix}pending-retry`}
           onClick={() => onRetry(prompt)}
-          className="inline-flex min-h-8 items-center rounded-sm border border-hair px-2.5 text-meta text-secondary hover:border-strong hover:text-primary active:bg-card"
+          disabled={checking}
+          className="inline-flex min-h-8 items-center rounded-sm border border-hair px-2.5 text-meta text-secondary hover:border-strong hover:text-primary active:bg-card [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px]"
         >
           重试
-        </button>
+        </button> : null}
         <button
           type="button"
           data-testid={`${testIdPrefix}pending-discard`}
           onClick={() => onDiscard(prompt.id)}
-          className="inline-flex min-h-8 items-center rounded-sm px-2.5 text-meta text-tertiary hover:text-primary active:bg-card"
+          className="inline-flex min-h-8 items-center rounded-sm px-2.5 text-meta text-tertiary hover:text-primary active:bg-card [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px]"
         >
           移除本地提示
         </button>

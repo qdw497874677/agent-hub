@@ -33,7 +33,7 @@ const groupBody = z.object({
     .partial()
     .default({})
 });
-const postBody = z.object({ body: z.string().min(1).max(MAX_POST_CHARS) });
+const postBody = z.object({ body: z.string().min(1).max(MAX_POST_CHARS), clientMessageId: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).optional() });
 
 export interface GroupRouteDeps {
   readonly groups: GroupChat;
@@ -115,9 +115,20 @@ export function installGroupRoutes(app: Hono<any>, options: GroupRouteDeps, subj
     const actor = me(c);
     if (!actor) return fail(c, needUser);
     const parsed = postBody.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return fail(c, { code: 'invalid', message: `要给 body（1–${MAX_POST_CHARS} 字符）` });
-    const posted = await groups.post(actor, c.req.param('id'), parsed.data.body);
+    if (!parsed.success) {
+      const invalidId = parsed.error.issues.some((issue) => issue.path[0] === 'clientMessageId');
+      return fail(c, { code: 'invalid', message: invalidId ? 'clientMessageId 格式不对（1–128 位字母、数字、_ 或 -）' : `要给 body（1–${MAX_POST_CHARS} 字符）` });
+    }
+    const posted = await groups.post(actor, c.req.param('id'), parsed.data.body, parsed.data.clientMessageId);
     return posted.ok ? c.json(posted.value, 201) : fail(c, posted.error);
+  });
+
+  app.get('/api/groups/:id/post-receipts/:clientMessageId', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const actor = me(c);
+    if (!actor) return fail(c, needUser);
+    const receipt = await groups.postReceipt(actor, c.req.param('id'), c.req.param('clientMessageId'));
+    return receipt.ok ? c.json(receipt.value) : fail(c, receipt.error);
   });
 
   app.put('/api/groups/:id/posts/:postId/reactions', async (c) => {

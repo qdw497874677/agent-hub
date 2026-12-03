@@ -115,3 +115,113 @@ test('批准卡：显示、手机尺寸、点允许发出回答；不存在的�
   // 工具行设成隐藏后，仍保留能解析的提问卡；解析不了的原始参数不能冒充问题。
   await expect(page.getByText('RAW_QUESTION_SHOULD_NOT_RENDER')).toHaveCount(0);
 });
+
+test('审批回执不确定时只核对原记录，不重复发送（桌面与手机）', async ({ page, baseURL }) => {
+  await loginByApi(page);
+  const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'hub_csrf')?.value ?? '';
+  const headers = { origin: baseURL!, 'x-hub-csrf': csrf };
+  const workerId = await ensureFakeWorker(page, baseURL!);
+  const dir = mkdtempSync(join(tmpdir(), 'e2e-approval-fence-'));
+  const project = await (await page.request.post('/api/projects', { data: { name: `审批核对 ${Date.now()}`, rootPath: dir, workerId }, headers })).json() as { id: string };
+  const task = await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '审批核对' }, headers })).json() as { id: string };
+  const { id } = await (await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId: FAKE_AGENT_ID, model: '' }, headers })).json() as { id: string };
+  await page.request.post(`/api/sessions/${id}/prompt`, { data: { text: '你好', attachments: [] }, headers });
+  await expect.poll(async () => ((await (await page.request.get(`/api/sessions/${id}/events`)).json()) as Array<{ event?: { kind?: string } }>).some((entry) => entry.event?.kind === 'ended'), { timeout: 30_000 }).toBe(true);
+  let requestId = '';
+  let resolved = false;
+  let readError = false;
+  let readDenied = false;
+  let mode: 'network' | '500' | 'malformed' | '401' | '403' | '400' = 'network';
+  let posts = 0;
+  let reads = 0;
+  let accountSuffix = '';
+  await page.route('**/api/auth/state', async (route) => {
+    const response = await route.fetch();
+    const state = await response.json() as { user: { id: string } | null };
+    return route.fulfill({ response, json: { ...state, user: state.user ? { ...state.user, id: `${state.user.id}${accountSuffix}` } : null } });
+  });
+  await page.route(`**/api/sessions/${id}/events**`, async (route) => {
+    reads++;
+    if (readDenied) return route.fulfill({ status: 403, json: { error: { code: 'forbidden', message: '权限不足' } } });
+    if (readError) return route.fulfill({ status: 500, json: { error: { message: 'unavailable' } } });
+    const response = await route.fetch();
+    const entries = await response.json() as Array<{ seq: number; at: number }>;
+    const last = entries[entries.length - 1]!;
+    const events = [{ kind: 'approval', phase: 'request', id: requestId, title: `危险操作 ${requestId}`, expiresAt: Date.now() + 120_000 }, ...(resolved ? [{ kind: 'approval', phase: 'resolved', id: requestId, decision: 'deny', by: 'runtime' }] : [])];
+    return route.fulfill({ response, json: [...entries, ...events.map((event, index) => ({ ...last, seq: last.seq + index + 1, event }))] });
+  });
+  await page.route(`**/api/sessions/${id}/approvals/**`, async (route) => {
+    posts++;
+    if (mode === 'network') return route.abort('connectionreset');
+    if (mode === 'malformed') return route.fulfill({ status: 202, json: { requested: false } });
+    return route.fulfill({ status: Number(mode), json: { error: mode === '400' ? { code: 'invalid', message: 'decision 是 allow 或 deny' } : { code: 'test', message: '测试错误' } } });
+  });
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const next of ['network', '500', 'malformed', '401', '403', '400'] as const) {
+      mode = next; requestId = `run_${width}_${next}:req`; resolved = false; readError = false; readDenied = false; posts = 0;
+      await page.goto(`/#/p/${project.id}/focus/${id}`);
+      // Hash-only navigation to the same URL does not fetch a new journal. Start
+      // each case from a fresh authoritative response for this specific ID.
+      await page.reload();
+      const cards = page.getByRole('log', { name: '会话记录' }).getByTestId('msg-approval');
+      const title = `危险操作 ${requestId}`;
+      await expect(cards.filter({ hasText: title })).toHaveCount(1);
+      const index = (await cards.allTextContents()).findIndex((text) => text.includes(title));
+      expect(index).toBeGreaterThanOrEqual(0);
+      // Keep a stable position after 403 deliberately hides the title.
+      const card = cards.nth(index);
+      await expect(card.getByTestId('approval-allow')).toBeVisible();
+      await card.getByTestId('approval-allow').click();
+      if (next === '401') {
+        await expect(page.getByRole('button', { name: '登录', exact: true })).toBeVisible();
+        await page.reload(); // The mocked 401 did not revoke the real test cookie.
+      }
+      if (next === '400') {
+        await expect(card.getByRole('alert')).toContainText('未提交');
+        await expect(card.getByTestId('approval-allow')).toBeVisible();
+      } else {
+        await expect(card).toHaveAttribute('data-state', next === '401' || next === '403' ? 'auth' : 'unknown');
+        await expect(card.getByTestId('approval-allow')).toHaveCount(0);
+        await expect(card.getByTestId('approval-deny')).toHaveCount(0);
+        if (next === '401' || next === '403') {
+          await expect(card).toContainText('没有权限');
+          await expect(card).not.toContainText('危险操作');
+          expect(posts).toBe(1);
+          continue;
+        }
+        readError = true;
+        await card.getByTestId('approval-check').click();
+        await expect(card.getByRole('alert')).toContainText('读取会话记录失败');
+        readError = false;
+        const before = reads;
+        await card.getByTestId('approval-check').click();
+        await expect(card.getByRole('alert')).toContainText('还没有这条审批的最终结果');
+        expect(reads).toBeGreaterThan(before);
+        await page.reload();
+        await expect(card).toHaveAttribute('data-state', 'unknown');
+        if (next === '500') {
+          accountSuffix = '-other-account';
+          await page.reload();
+          await expect(card.getByTestId('approval-allow')).toBeVisible();
+          accountSuffix = '';
+          await page.reload();
+          await expect(card).toHaveAttribute('data-state', 'unknown');
+          await expect(card.getByTestId('approval-allow')).toHaveCount(0);
+          readDenied = true;
+          await card.getByTestId('approval-check').click();
+          await expect(card).toHaveAttribute('data-state', 'auth');
+          await expect(card).not.toContainText('危险操作');
+          expect(posts).toBe(1);
+          continue;
+        }
+        resolved = true;
+        await card.getByTestId('approval-check').click();
+        await expect(card.getByTestId('approval-verdict')).toContainText('运行时已不再等待');
+        await expect(card.getByTestId('approval-allow')).toHaveCount(0);
+      }
+      expect(posts).toBe(1);
+    }
+  }
+  rmSync(dir, { recursive: true, force: true });
+});

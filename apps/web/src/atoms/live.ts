@@ -11,6 +11,8 @@ export type HistoryState = 'loading' | 'loaded' | 'error';
 export interface LiveStream {
   readonly live: LiveMap;
   readonly state: StreamState;
+  readonly interrupted: boolean;
+  readonly reconnect: () => void;
   readonly history: Readonly<Record<string, HistoryState>>;
   readonly sync: Readonly<Record<string, 'syncing' | 'stale'>>;
   readonly retrySync: (sessionId: string) => void;
@@ -24,6 +26,7 @@ const MAX_BACKOFF_MS = 15_000;
 export function useLiveStream(onResync?: () => void): LiveStream {
   const [live, setLive] = useState<LiveMap>({});
   const [state, setState] = useState<StreamState>('connecting');
+  const [interrupted, setInterrupted] = useState(false);
   const [history, setHistory] = useState<Readonly<Record<string, HistoryState>>>({});
   const [sync, setSync] = useState<Readonly<Record<string, 'syncing' | 'stale'>>>({});
   const coordinator = useRef<LiveSync | null>(null);
@@ -34,12 +37,24 @@ export function useLiveStream(onResync?: () => void): LiveStream {
   });
   const resyncRef = useRef(onResync);
   resyncRef.current = onResync;
+  const reconnectRef = useRef<() => void>(() => {});
+  const stateRef = useRef<StreamState>('connecting');
+
+  useEffect(() => {
+    if (state === 'open') { setInterrupted(false); return; }
+    const timer = setTimeout(() => setInterrupted(true), 2000);
+    return () => clearTimeout(timer);
+  }, [state]);
 
   const seed = useCallback((sessions: readonly SessionDto[], previews: Readonly<Record<string, readonly JournalEntryDto[]>>) => {
     coordinator.current?.seed(sessions, previews);
   }, []);
   const loadHistory = useCallback((session: SessionDto) => coordinator.current!.loadHistory(session), []);
-  const retrySync = useCallback((sessionId: string) => coordinator.current?.retrySync(sessionId), []);
+  const reconnect = useCallback(() => reconnectRef.current(), []);
+  const retrySync = useCallback((sessionId: string) => {
+    if (stateRef.current !== 'open') reconnectRef.current();
+    else coordinator.current?.retrySync(sessionId);
+  }, []);
 
   useEffect(() => {
     let source: EventSource | null = null;
@@ -48,6 +63,7 @@ export function useLiveStream(onResync?: () => void): LiveStream {
     let disposed = false;
     let everOpened = false;
     const syncer = coordinator.current!;
+    const changeState = (next: StreamState): void => { stateRef.current = next; setState(next); };
 
     const connect = (): void => {
       if (disposed) return;
@@ -56,7 +72,7 @@ export function useLiveStream(onResync?: () => void): LiveStream {
       current.addEventListener('open', () => {
         if (disposed || source !== current) return;
         attempt = 0;
-        setState('open');
+        changeState('open');
         syncer.open();
         if (everOpened) resyncRef.current?.();
         everOpened = true;
@@ -67,7 +83,7 @@ export function useLiveStream(onResync?: () => void): LiveStream {
       });
       current.addEventListener('error', () => {
         if (disposed || source !== current) return;
-        setState('reconnecting');
+        changeState('reconnecting');
         syncer.disconnect();
         if (current.readyState !== EventSource.CLOSED) return;
         current.close();
@@ -77,6 +93,15 @@ export function useLiveStream(onResync?: () => void): LiveStream {
       });
     };
 
+    reconnectRef.current = () => {
+      if (disposed || stateRef.current === 'open') return;
+      clearTimeout(timer);
+      source?.close();
+      syncer.disconnect();
+      changeState('reconnecting');
+      attempt = 0;
+      connect();
+    };
     connect();
     const onVisible = (): void => {
       if (document.visibilityState !== 'visible' || source?.readyState !== EventSource.CLOSED) return;
@@ -87,6 +112,7 @@ export function useLiveStream(onResync?: () => void): LiveStream {
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       disposed = true;
+      reconnectRef.current = () => {};
       clearTimeout(timer);
       source?.close();
       syncer.disconnect();
@@ -94,5 +120,5 @@ export function useLiveStream(onResync?: () => void): LiveStream {
     };
   }, []);
 
-  return { live, state, seed, loadHistory, history, sync, retrySync };
+  return { live, state, interrupted, reconnect, seed, loadHistory, history, sync, retrySync };
 }

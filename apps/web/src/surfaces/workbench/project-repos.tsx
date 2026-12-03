@@ -44,14 +44,18 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
   const storedPrimary = primaryRepoIdFrom(project);
   const [rows, setRows] = useState<readonly ProjectRepoRow[]>(() => repoRowsFrom(project));
   const [primaryRepoId, setPrimaryRepoId] = useState<string | null>(storedPrimary);
-  // 画布轮询 / 别人改了仓库清单时把草稿拉回已保存的样子，但自己不丢正在编辑的内容
-  useEffect(() => {
-    setRows(repoRowsFrom(project));
-    setPrimaryRepoId(storedPrimary);
-  }, [stored, storedPrimary]);
-
+  const [baseline, setBaseline] = useState(() => ({ rows: repoRowsFrom(project), primary: storedPrimary }));
+  const baselineRef = useRef(baseline);
+  const projectIdRef = useRef(project.id);
+  baselineRef.current = baseline;
+  const draftRef = useRef({ rows, primary: primaryRepoId });
+  draftRef.current = { rows, primary: primaryRepoId };
+  const remoteRef = useRef({ stored, primary: storedPrimary });
+  remoteRef.current = { stored, primary: storedPrimary };
+  const remoteChanged = stored !== JSON.stringify(baseline.rows) || storedPrimary !== baseline.primary;
+  const dirty = editable && (reposDirty(rows, baseline.rows) || primaryRepoId !== baseline.primary);
+  const conflict = editable && dirty && remoteChanged;
   const problem = editable ? repoRowsProblem(rows) : null;
-  const dirty = editable && (reposDirty(rows, repoRowsFrom(project)) || primaryRepoId !== storedPrimary);
   // 上一次「检查仓库」的结论；unavailable 时另一条提示说明这次没查成
   const [check, setCheck] = useState<ReposCheck | null>(null);
   const [checking, setChecking] = useState(false);
@@ -76,13 +80,17 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
   const save = useMutation({
     mutationFn: (input: { repos: readonly ProjectRepoValue[]; primaryRepoId: string | null }) =>
       api.saveProjectRepos(project.id, input.repos, input.primaryRepoId),
-    onSuccess: async () => {
+    onSuccess: async (savedProject) => {
       // 结论已经被用掉了：别让过期的检查结果继续挂在界面上
       setCheck(null);
       setSkipped(null);
       probesRef.current.clear();
       // 令牌已经存进去了：草稿里那份明文马上丢掉，别留在输入框里
-      setRows((current) => current.map((row) => ({ ...row, credential: '', clearToken: false })));
+      const next = { rows: repoRowsFrom(savedProject), primary: primaryRepoIdFrom(savedProject) };
+      baselineRef.current = next;
+      setBaseline(next);
+      setRows(next.rows);
+      setPrimaryRepoId(next.primary);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['projects'] }),
         queryClient.invalidateQueries({ queryKey: ['home'] }),
@@ -90,6 +98,18 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
       ]);
     }
   });
+  // Only refresh a clean draft, and never race the post-save invalidation.
+  useEffect(() => {
+    if (save.isPending) return;
+    const current = draftRef.current;
+    const base = baselineRef.current;
+    if (projectIdRef.current === project.id && (reposDirty(current.rows, base.rows) || current.primary !== base.primary)) return;
+    projectIdRef.current = project.id;
+    const next = { rows: repoRowsFrom(project), primary: storedPrimary };
+    setBaseline(next);
+    setRows(next.rows);
+    setPrimaryRepoId(next.primary);
+  }, [stored, storedPrimary, project.id, dirty, save.isPending]);
 
   /** 检查结论只对当时的值有效：一改草稿（或开始下一轮）就清掉。 */
   const resetCheck = () => {
@@ -98,6 +118,7 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
   };
   // 点「仍然保存」= 跳过检查，直接走原来的保存
   const forceSave = () => {
+    if (conflict || save.isPending) return;
     resetCheck();
     probes.clear();
     save.mutate({ repos: repoRowsValue(rows), primaryRepoId });
@@ -107,12 +128,14 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
    * 检查接口自己失败（网络 / 500）不挡保存：让 PATCH 去给结论，总比卡住人强。
    */
   const checkThenSave = async () => {
-    if (checking || save.isPending) return;
+    if (checking || save.isPending || conflict) return;
     if (save.isError || save.isSuccess) save.reset();
     resetCheck();
     const snapshot = repoRowsValue(rows);
     const serialized = JSON.stringify(snapshot);
     const workerId = probeWorkerId;
+    const remoteSnapshot = JSON.stringify(remoteRef.current);
+    const primarySnapshot = primaryRepoId;
     setChecking(true);
     let result: ReposCheck | null = null;
     try {
@@ -124,6 +147,7 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
     setChecking(false);
     // 等结果的这段时间里又改了草稿：这次检查说的不是眼前的值，留着下次再存
     if (JSON.stringify(repoRowsValue(rowsRef.current)) !== serialized) return;
+    if (draftRef.current.primary !== primarySnapshot || JSON.stringify(remoteRef.current) !== remoteSnapshot) return;
     // 换过机器：结论和眼前的选择对不上，别保存，也别把结论挂出来
     if (probeWorkerIdRef.current !== workerId) return;
     if (result !== null) {
@@ -135,7 +159,7 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
       return;
     }
     if (result !== null) setSkipped(result.unavailable);
-    save.mutate({ repos: snapshot, primaryRepoId });
+    save.mutate({ repos: snapshot, primaryRepoId: primarySnapshot });
   };
 
   /** 单行检查：只把这一行发给后端试读，不碰保存 / 创建 / clone。 */
@@ -185,7 +209,19 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
       </p>
 
       {editable ? (
-        <>
+        <fieldset disabled={save.isPending} className="min-w-0">
+          {conflict ? (
+            <div role="alert" data-testid="repos-conflict" className="mb-3 rounded-sm border border-hair bg-card p-3 text-meta text-secondary">
+              <p>已保存的仓库清单发生变化。你的编辑仍在这里；请先复制需要保留的内容，再丢弃草稿并重新加载。</p>
+              <button type="button" className={`${SECONDARY_BUTTON} mt-2`} data-testid="repos-reload" onClick={() => {
+                const next = { rows: repoRowsFrom(project), primary: storedPrimary };
+                baselineRef.current = next;
+                setBaseline(next); setRows(next.rows); setPrimaryRepoId(next.primary);
+                resetCheck(); probes.clear();
+              }}>丢弃草稿并重新加载</button>
+            </div>
+          ) : null}
+          <p className="mb-2 text-meta text-tertiary">保存会替换整份仓库清单；服务端不会检查并发修改，未刷新到的更改也可能被覆盖。保存前请确认没有其他人同时修改。</p>
           {rows.length > 0 ? (
             <>
               <RepoProbeMachine
@@ -383,7 +419,7 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
             <div className="flex flex-wrap items-center gap-2">
               <SaveStatus dirty={dirty} saved={save.isSuccess} />
               {checkSummary !== null ? (
-                <button type="button" className={SECONDARY_BUTTON} data-testid="repo-check-force" onClick={forceSave}>
+                <button type="button" className={SECONDARY_BUTTON} data-testid="repo-check-force" disabled={conflict} onClick={forceSave}>
                   仍然保存
                 </button>
               ) : null}
@@ -391,7 +427,7 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
                 type="button"
                 className={SECONDARY_BUTTON}
                 data-testid="repos-save"
-                disabled={!dirty || problem !== null || save.isPending || checking}
+                disabled={!dirty || conflict || problem !== null || save.isPending || checking}
                 onClick={() => void checkThenSave()}
               >
                 {checking ? '检查中…' : save.isPending ? '保存中…' : '保存仓库'}
@@ -406,7 +442,7 @@ export function ProjectRepos({ project }: { project: ProjectDto }) {
           {error !== null ? (
             <p className="mt-1 text-meta text-rust" data-testid="repos-error">{error}</p>
           ) : null}
-        </>
+        </fieldset>
       ) : (
         <ReadonlyRepos rows={repoRowsFrom(project)} />
       )}

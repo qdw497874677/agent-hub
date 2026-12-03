@@ -43,6 +43,7 @@ import { useAddRepository } from './use-add-repository.ts';
 import { WorkspaceSheet } from './workspace-sheet.tsx';
 import { gitApi } from '../../shell/api.ts';
 import { FileLinksContext, type FileLinks } from '../../atoms/file-links.tsx';
+import { useOpenWorkspaceResource } from '../../atoms/workspace-resource-context.ts';
 import { SESSION_TABS, readStoredTab, sessionTabLabel, storeTab, type SessionTab } from '../../atoms/session-tabs.ts';
 import { DevelopmentServicesButton, useDevelopmentServices } from './development-services.tsx';
 import { RewindDialog } from '../../atoms/rewind-dialog.tsx';
@@ -337,14 +338,23 @@ export function FocusView({
   }, [session.id]);
   // 工具参数里的路径可点：只认这条会话工作目录里的（老会话没有工作目录就只认相对路径）
   const workspaceRoot = canvas.workspaces.find((w) => w.id === session.workspaceId)?.path ?? null;
+  const openWorkspaceResource = useOpenWorkspaceResource();
   const fileLinks = useMemo<FileLinks>(() => ({
     root: workspaceRoot,
     open: (target) => {
+      // Chat tool paths have no member identity in a multi-repository session.
+      if (openWorkspaceResource && groupId === null && session.workspaceId && workspaceRoot) {
+        openWorkspaceResource({ kind: 'file', sessionId: session.id, workspaceId: session.workspaceId, member: null, ...target });
+        return;
+      }
       setReveal((prev) => ({ ...target, nonce: (prev?.nonce ?? 0) + 1 }));
       setTab('files');
     },
+    ...(openWorkspaceResource && groupId === null && session.workspaceId && workspaceRoot ? {
+      openDocument: (target: import('../../atoms/tool-format.ts').FileTarget) => openWorkspaceResource({ kind: 'file', sessionId: session.id, workspaceId: session.workspaceId!, member: null, ...target })
+    } : {}),
     openChanges: () => showChanges(null)
-  }), [workspaceRoot, showChanges]);
+  }), [workspaceRoot, showChanges, openWorkspaceResource, groupId, session.id, session.workspaceId]);
   useEffect(() => {
     const opened = tab;
     setVisited((current) => current.has(opened) ? current : new Set([...current, opened]));
@@ -806,20 +816,20 @@ export function FocusView({
    * 先把用户的气泡放上去，再等服务端把 prompt 写进 journal。慢的是 ensureHosted，不该让输入框空着等。
    * 回执只说明「已接收」；真正让气泡消失的是 journal 里出现同一个 clientMessageId。
    */
-  async function sendMessage(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean> {
+  async function sendMessage(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean | 'unknown'> {
     setBusy(true);
     setError(null);
     try {
       const pending = delivery.deliver(text, attachments);
       // 立即恢复跟随，乐观气泡提交后由观察器贴底；之后的读者手势仍可打断。
       scrollToEnd(false);
-      await pending;
+      const ack = await pending;
       // 新回合已经交出去：让待办/角标尽快按新事件重算，别还挂着刚才那条「等回答」。
       void queries.invalidateQueries({ queryKey: ['attention'] });
       void queries.invalidateQueries({ queryKey: ['deliveries', session.id] });
       void queries.invalidateQueries({ queryKey: ['session-startup', session.id] });
       onChanged();
-      return true;
+      return ack ? true : 'unknown';
     } catch (failure) {
       setError((failure as Error).message);
       return false;
@@ -919,7 +929,6 @@ export function FocusView({
           attention={status === 'done' && answerItem ? { possible: answerItem.possible } : null}
           compact={tightHeader}
         />
-        {streamState === 'reconnecting' ? <span role="status" className="shrink-0 text-meta text-tertiary">重新连接中…</span> : null}
         {documentTabs ?? (narrow && !independentWorkdir ? <SessionSwitcher canvas={canvas} session={session} compact status={status} lastSeq={live?.lastSeq ?? session.lastSeq} onOpen={onOpenSession} /> : null)}
         {!veryNarrow ? <div role="toolbar" aria-label="会话工具" data-testid="session-tabs" className="flex min-w-7 shrink items-center gap-0.5 overflow-x-auto">
           {tabs.map((t) => <button key={t} type="button" id={`session-tab-${t}`} data-testid={`session-tab-${t}`} aria-pressed={tab === t} aria-label={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} onClick={() => { setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} className={`min-h-[44px] rounded-sm text-meta ${narrow ? 'min-w-7 px-1' : 'px-2'} ${tab === t ? 'border-b-2 border-sage text-primary' : 'text-tertiary hover:text-primary'}`}>{narrow ? <span aria-hidden>{t === 'files' ? '▤' : t === 'changes' ? '◫' : 'ⓘ'}</span> : sessionTabLabel(t, t === 'changes' ? changeCount : undefined)}</button>)}
@@ -1260,20 +1269,20 @@ export function FocusView({
                 <span className="h-px flex-1 border-t border-dashed border-sage" />
               </div>
             ) : null}
-            {/* 有记录时保留状态行；空会话加载完成后不留空栏。 */}
-            {hasMessages || historyState !== 'loaded' || syncState ? <div className="min-h-11">
+            {/* 保留状态行的位置，断线与补齐不会挪动阅读内容。 */}
+            <div className="min-h-11">
               {historyState !== 'loaded' ? (
                 <div data-testid="session-history-state" role={historyState === 'error' ? 'alert' : 'status'} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-tertiary">
                   <span>{historyState === 'error' ? '会话记录读取失败' : '正在读取会话记录…'}</span>
                   {historyState === 'error' ? <button type="button" onClick={onRetryHistory} className="min-h-11 text-sage underline underline-offset-2">重试</button> : null}
                 </div>
-              ) : syncState ? (
+              ) : syncState && (streamState === undefined || streamState === 'open') ? (
                 <div data-testid="session-sync-state" data-state={syncState} role={syncState === 'stale' ? 'alert' : 'status'} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-tertiary">
                   <span>{syncState === 'syncing' ? '正在补齐会话记录…' : '会话记录未同步'}</span>
                   {syncState === 'stale' && onRetrySync ? <button type="button" onClick={onRetrySync} className="min-h-11 text-sage underline underline-offset-2">重试</button> : null}
                 </div>
               ) : null}
-            </div> : null}
+            </div>
             <div
               data-testid="session-startup-status"
               data-state={startupState}
@@ -1331,6 +1340,7 @@ export function FocusView({
                   {lastBadge ? <TurnBadge turn={lastBadge} onOpen={openTurn} /> : null}
                   {/* 还没写进对话的消息：就是列表末尾的普通气泡，和 journal 用的是同一套外壳 */}
                   <PendingPrompts
+                    onCheck={async (pending) => { const found = await delivery.check(pending); if (found) onChanged(); return found; }}
                     pending={delivery.pending}
                     onRetry={(pending) => void retryPending(pending)}
                     onDiscard={delivery.discard}

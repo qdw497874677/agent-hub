@@ -76,13 +76,23 @@ export function createSqliteGroupStore(db: DatabaseSync): GroupStore {
   // 老库补列（#219 C3）：SQLite 不能直接 ADD COLUMN 带 UNIQUE，先补列再建部分唯一索引。
   const postColumns = db.prepare('PRAGMA table_info(agent_group_posts)').all() as Row[];
   if (!postColumns.some((c) => c.name === 'external_id')) db.exec('ALTER TABLE agent_group_posts ADD COLUMN external_id TEXT');
+  if (!postColumns.some((c) => c.name === 'client_actor_id')) db.exec('ALTER TABLE agent_group_posts ADD COLUMN client_actor_id TEXT');
+  if (!postColumns.some((c) => c.name === 'client_message_id')) db.exec('ALTER TABLE agent_group_posts ADD COLUMN client_message_id TEXT');
+  if (!postColumns.some((c) => c.name === 'client_body')) db.exec('ALTER TABLE agent_group_posts ADD COLUMN client_body TEXT');
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS agent_group_posts_external ON agent_group_posts(group_id, external_id) WHERE external_id IS NOT NULL');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS agent_group_posts_client ON agent_group_posts(group_id, client_actor_id, client_message_id) WHERE client_message_id IS NOT NULL');
   const putGroup = db.prepare('INSERT INTO agent_groups (id, project_id, doc, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET doc = excluded.doc');
   const getGroup = db.prepare('SELECT doc FROM agent_groups WHERE id = ?');
   const groupsOf = db.prepare('SELECT doc FROM agent_groups WHERE project_id = ? ORDER BY created_at, rowid');
   const maxSeq = db.prepare('SELECT COALESCE(MAX(seq), 0) AS seq FROM agent_group_posts WHERE group_id = ?');
   const putPost = db.prepare('INSERT INTO agent_group_posts (id, group_id, seq, doc, external_id) VALUES (?, ?, ?, ?, ?)');
   const postByExternal = db.prepare('SELECT doc FROM agent_group_posts WHERE group_id = ? AND external_id = ? LIMIT 1');
+  const clientPost = db.prepare('SELECT doc, client_body FROM agent_group_posts WHERE group_id = ? AND client_actor_id = ? AND client_message_id = ?');
+  // One SQLite statement allocates the sequence and reserves the key with the post.
+  const admitClientPost = db.prepare(`INSERT INTO agent_group_posts (id, group_id, seq, doc, external_id, client_actor_id, client_message_id, client_body)
+    SELECT ?, ?, COALESCE(MAX(seq), 0) + 1, json_set(?, '$.seq', COALESCE(MAX(seq), 0) + 1), ?, ?, ?, ?
+    FROM agent_group_posts WHERE group_id = ?
+    ON CONFLICT(group_id, client_actor_id, client_message_id) WHERE client_message_id IS NOT NULL DO NOTHING RETURNING doc`);
   const latestPosts = db.prepare('SELECT doc FROM (SELECT doc, seq FROM agent_group_posts WHERE group_id = ? ORDER BY seq DESC LIMIT ?) ORDER BY seq');
   const postsAfter = db.prepare('SELECT doc FROM agent_group_posts WHERE group_id = ? AND seq > ? ORDER BY seq LIMIT ?');
   const putThread = db.prepare('INSERT INTO agent_group_threads (id, group_id, status, doc, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET status = excluded.status, doc = excluded.doc');
@@ -133,6 +143,13 @@ export function createSqliteGroupStore(db: DatabaseSync): GroupStore {
       putPost.run(post.id, post.groupId, seq, JSON.stringify(post), post.externalId ?? null);
       return post;
     },
+    async admitClientPost(p, actorId, clientMessageId, requestBody) {
+      const inserted = admitClientPost.get(p.id, p.groupId, JSON.stringify(p), p.externalId ?? null, actorId, clientMessageId, requestBody, p.groupId) as Row | undefined;
+      if (inserted) return { post: doc<GroupPost>(inserted)!, created: true, requestBody };
+      const existing = clientPost.get(p.groupId, actorId, clientMessageId) as Row;
+      return { post: doc<GroupPost>(existing)!, created: false, requestBody: existing.client_body as string };
+    },
+    clientPost: async (groupId, actorId, clientMessageId) => doc<GroupPost>(clientPost.get(groupId, actorId, clientMessageId) as Row | undefined),
     postByExternalId: async (groupId, externalId) => doc<GroupPost>(postByExternal.get(groupId, externalId) as Row | undefined),
     posts: async (groupId, afterSeq, limit) => docs<GroupPost>(afterSeq === null ? latestPosts.all(groupId, limit) : postsAfter.all(groupId, afterSeq, limit)),
     async saveThread(t) {

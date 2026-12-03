@@ -183,7 +183,16 @@ export const groupApi = {
   view: (id: string) => call<GroupViewDto>(`/api/groups/${encodeURIComponent(id)}`),
   update: (id: string, input: GroupInputDto) => call<GroupDto>(`/api/groups/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(input) }),
   posts: (id: string) => call<{ posts: GroupPostDto[] }>(`/api/groups/${encodeURIComponent(id)}/posts?limit=200`),
-  post: (id: string, body: string) => post<unknown>(`/api/groups/${encodeURIComponent(id)}/posts`, { body }),
+  post: async (id: string, body: string, clientMessageId?: string) => {
+    const result = await call<unknown>(`/api/groups/${encodeURIComponent(id)}/posts`, { method: 'POST', body: JSON.stringify({ body, ...(clientMessageId ? { clientMessageId } : {}) }) }, 201);
+    if (!result || typeof result !== 'object' || !('id' in result) || typeof result.id !== 'string' || !result.id || !('body' in result) || result.body !== body || !('seq' in result) || typeof result.seq !== 'number' || !Number.isSafeInteger(result.seq) || result.seq <= 0 || !('author' in result) || !result.author || typeof result.author !== 'object' || !('kind' in result.author) || result.author.kind !== 'user' || !('id' in result.author) || typeof result.author.id !== 'string' || !result.author.id) throw new Error('Invalid group post acknowledgement');
+    return result;
+  },
+  postReceipt: async (id: string, clientMessageId: string) => {
+    const result = await call<unknown>(`/api/groups/${encodeURIComponent(id)}/post-receipts/${encodeURIComponent(clientMessageId)}`, undefined, 200);
+    if (!result || typeof result !== 'object' || !('postId' in result) || !(result.postId === null || (typeof result.postId === 'string' && result.postId.length > 0))) throw new Error('Invalid group post receipt');
+    return { postId: result.postId };
+  },
   stop: (id: string) => post<unknown>(`/api/groups/${encodeURIComponent(id)}/stop`, {}),
   /** 表情反应：PUT 加、DELETE 撤；两种情况都回这条帖子最新的聚合值（以服务端为准）。 */
   react: (id: string, postId: string, emoji: string) =>

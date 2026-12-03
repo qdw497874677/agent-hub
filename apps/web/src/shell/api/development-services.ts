@@ -9,5 +9,5 @@ export const developmentServicesApi = {
   worker: (id: string) => call<DevelopmentWorkerDetail>(`/api/development-services/workers/${encodeURIComponent(id)}`),
   open: (id: string) => post<{ url: string | null; state: 'ready' | 'pending' }>('/api/development-services/open', { id }),
   manual: (workerId: string, workspaceId: string, port: number, startPath: string) => post<{ url: string | null; state: 'ready' | 'pending' }>('/api/development-services/manual', { workerId, workspaceId, port, startPath }),
-  service: (id: string) => call<{ service: { id: string; name: string; port: number; workspaceId: string; workerId: string; openable: boolean } }>(`/api/development-services/services/${encodeURIComponent(id)}`)
+  service: (id: string) => call<{ service: { id: string; name: string; port: number; workspaceId: string; workerId: string; openable: boolean; browserAvailable?: true } }>(`/api/development-services/services/${encodeURIComponent(id)}`)
 };

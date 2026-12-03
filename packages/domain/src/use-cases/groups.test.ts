@@ -32,6 +32,7 @@ import type { ChannelOutboxMessage } from '../channel-outbox.ts';
 function memoryGroups(): GroupStore & { deliveriesAll: () => GroupDelivery[] } {
   const groups = new Map<string, Group>();
   const posts: GroupPost[] = [];
+  const clientPosts = new Map<string, { post: GroupPost; requestBody: string }>();
   const threads = new Map<string, GroupThread>();
   const deliveries = new Map<string, GroupDelivery>();
   const sessions: { groupId: string; role: string; sessionId: SessionId }[] = [];
@@ -69,6 +70,16 @@ function memoryGroups(): GroupStore & { deliveriesAll: () => GroupDelivery[] } {
       posts.push(post);
       return post;
     },
+    admitClientPost: async (p, actorId, clientMessageId, requestBody) => {
+      const key = JSON.stringify([p.groupId, actorId, clientMessageId]);
+      const existing = clientPosts.get(key);
+      if (existing) return { ...existing, created: false };
+      const post = { ...p, seq: posts.filter((x) => x.groupId === p.groupId).length + 1 };
+      posts.push(post);
+      clientPosts.set(key, { post, requestBody });
+      return { post, requestBody, created: true };
+    },
+    clientPost: async (groupId, actorId, clientMessageId) => clientPosts.get(JSON.stringify([groupId, actorId, clientMessageId]))?.post ?? null,
     postByExternalId: async (groupId, externalId) => posts.find((p) => p.groupId === groupId && p.externalId === externalId) ?? null,
     posts: async (g, after, limit) => {
       const mine = posts.filter((p) => p.groupId === g);
@@ -218,6 +229,80 @@ async function world(extra: Partial<Parameters<typeof createGroupChat>[0]> = {})
       await deps.sessions.save({ ...s, status: 'running' });
     }, roleList, deps, busyElsewhere, chat, groups, alice, principal, project: project.value, delivered, interrupted, sessionOf, finish, posts, lastDelivery, tick: (ms: number) => void (clock += ms) };
 }
+
+test('client post admission deduplicates concurrent intents, cascades and receipts with fresh authorization', async () => {
+  const w = await world();
+  const firstGroup = await w.chat.create(w.alice, w.project.id, { name: 'g', members: ['host', 'coder'], hostRole: 'host' });
+  const otherGroup = await w.chat.create(w.alice, w.project.id, { name: 'g2', members: ['host', 'coder'], hostRole: 'host' });
+  assert.ok(firstGroup.ok && otherGroup.ok);
+  const groupId = firstGroup.value.id;
+  for (const [key, text] of [['mention-1', '@coder hello'], ['host-1', 'hello host']] as const) {
+    const before = w.groups.deliveriesAll().length;
+    const [one, two] = await Promise.all([w.chat.post(w.alice, groupId, text, key), w.chat.post(w.alice, groupId, text, key)]);
+    assert.ok(one.ok && two.ok);
+    assert.equal(one.value.id, two.value.id);
+    assert.equal(w.groups.deliveriesAll().length, before + 1);
+    assert.deepEqual(await w.chat.postReceipt(w.alice, groupId, key), { ok: true, value: { postId: one.value.id } });
+    const conflict = await w.chat.post(w.alice, groupId, `${text} `, key);
+    assert.ok(!conflict.ok && conflict.error.code === 'conflict');
+    assert.equal(w.groups.deliveriesAll().length, before + 1);
+  }
+  const differentActor = await w.chat.post(w.principal('olga')!, groupId, '@coder hello', 'mention-1');
+  const differentGroup = await w.chat.post(w.alice, otherGroup.value.id, '@coder hello', 'mention-1');
+  assert.ok(differentActor.ok && differentGroup.ok);
+  assert.notEqual(differentActor.value.id, differentGroup.value.id);
+  const originalReceipt = await w.chat.postReceipt(w.alice, groupId, 'mention-1');
+  assert.ok(originalReceipt.ok);
+  assert.notEqual(differentActor.value.id, originalReceipt.value.postId);
+  const newIntent = await w.chat.post(w.alice, groupId, '@coder hello', 'mention-2');
+  assert.ok(newIntent.ok);
+  assert.notEqual(newIntent.value.id, originalReceipt.value.postId);
+  assert.deepEqual(await w.chat.postReceipt(w.principal('olga')!, otherGroup.value.id, 'mention-1'), { ok: true, value: { postId: null } });
+  for (const actor of [w.principal('vicky')!, w.principal('mallory')!]) {
+    assert.ok(!(await w.chat.postReceipt(actor, groupId, 'mention-1')).ok);
+    assert.ok(!(await w.chat.post(actor, groupId, '@coder hello', 'mention-1')).ok);
+  }
+  const project = (await w.deps.projects.byId(w.project.id))!;
+  await w.deps.projects.save({ ...project, createdBy: 'mallory', members: [] });
+  assert.ok(!(await w.chat.postReceipt(w.alice, groupId, 'mention-1')).ok);
+  assert.ok(!(await w.chat.post(w.alice, groupId, '@coder hello', 'mention-1')).ok);
+  assert.ok(!(await w.chat.postReceipt(w.principal('olga')!, groupId, 'x/'.repeat(100))).ok);
+});
+
+test('keyed stop cancels each open round once and replay creates no additional effects', async () => {
+  const w = await world();
+  const group = await w.chat.create(w.alice, w.project.id, { name: 'g', members: ['coder'], hostRole: null });
+  assert.ok(group.ok);
+  const groupId = group.value.id;
+  for (const key of ['request-1', 'request-2', 'request-3']) {
+    const post = await w.chat.post(w.alice, groupId, '@coder work', key);
+    assert.ok(post.ok);
+  }
+  const beforeDeliveries = w.groups.deliveriesAll();
+  assert.deepEqual(beforeDeliveries.map((d) => d.status).sort(), ['delivered', 'queued', 'queued']);
+  const beforePosts = await w.posts(groupId);
+  const stop = await w.chat.post(w.alice, groupId, '停止 @coder', 'stop-1');
+  assert.ok(stop.ok);
+  const afterPosts = await w.posts(groupId);
+  const added = afterPosts.slice(beforePosts.length);
+  assert.equal(added.length, 5); // stop post, one closeRound message per canceled round, and pause notice
+  assert.equal(added.filter((p) => p.id === stop.value.id && p.body === '停止 @coder').length, 1);
+  assert.equal(added.filter((p) => p.author.kind === 'system' && p.body === '这一轮大家都没说话，对话结束').length, 3);
+  assert.equal(added.filter((p) => p.author.kind === 'system' && p.body === '已暂停 @coder，你下次发言时恢复').length, 1);
+  const deliveries = w.groups.deliveriesAll();
+  assert.deepEqual(deliveries.map((d) => d.status), ['canceled', 'canceled', 'canceled']);
+  const interrupted = [...w.interrupted];
+  assert.ok(interrupted.length > 0);
+  const state = await w.groups.group(groupId);
+  assert.ok(state?.held.includes('coder'));
+  const replay = await w.chat.post(w.alice, groupId, '停止 @coder', 'stop-1');
+  assert.ok(replay.ok);
+  assert.equal(replay.value.id, stop.value.id);
+  assert.deepEqual(await w.posts(groupId), afterPosts);
+  assert.deepEqual(w.groups.deliveriesAll(), deliveries);
+  assert.deepEqual(w.interrupted, interrupted);
+  assert.deepEqual(await w.groups.group(groupId), state);
+});
 
 test('纯函数：@ 提及忽略代码块和引用；停止命令；[SILENT]；竞价', () => {
   const members = ['coder', 'reviewer'];
