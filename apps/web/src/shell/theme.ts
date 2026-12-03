@@ -31,7 +31,7 @@ export function applyTheme(pref: ThemePref = current): Theme {
   if (typeof document !== 'undefined') {
     document.documentElement.dataset['theme'] = theme;
     // 手机状态栏 / 地址栏跟着底色
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#f6f5f2' : '#14181a');
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'light' ? '#fcfcfc' : '#000000');
   }
   return theme;
 }

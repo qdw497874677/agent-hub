@@ -159,7 +159,7 @@ export function Dropdown({
         {icon}
       </button>
       {open ? (
-        <div role="menu" className={`absolute right-0 z-30 mt-1 ${width} rounded-lg border border-strong bg-overlay py-1 shadow-overlay ${menuClassName}`}>
+        <div role="menu" className={`absolute right-0 z-30 mt-1 ${width} rounded-lg border border-border bg-overlay py-1 shadow-overlay ${menuClassName}`}>
           {children(() => setOpen(false))}
         </div>
       ) : null}
@@ -322,7 +322,7 @@ function useDiffTokens(lines: readonly DiffLine[], path: string | null): (readon
     const lang = path ? languageOf(path) : null;
     if (!lang || code.length > 40_000) return;
     let live = true;
-    const theme = currentTheme() === 'light' ? 'github-light' : 'github-dark-dimmed';
+    const theme = currentTheme() === 'light' ? 'github-light' : 'github-dark-default';
     void import('shiki')
       .then(({ codeToTokens }) => codeToTokens(code, { lang: lang as never, theme }))
       .then((result) => live && setTokens(result.tokens.map((row) => row.map((t) => ({ content: t.content, color: t.color })))), () => undefined);
@@ -1054,7 +1054,7 @@ export function ChatBlock({
           <ProvenanceView text={block.text} author={block.author} messageSource={block.messageSource} sessionId={sessionId} />
         ) : block.text !== '' ? (
           <div
-            className={`max-w-[85%] whitespace-pre-wrap break-words rounded-[var(--radius-overlay)] rounded-br-sm bg-card-raised px-4 py-3 text-chat text-primary motion-safe:transition-opacity motion-safe:duration-150 ${
+            className={`max-w-[85%] whitespace-pre-wrap break-words rounded-[18px] bg-message px-4 py-2.5 text-chat text-primary motion-safe:transition-opacity motion-safe:duration-150 ${
               queued ? 'opacity-80' : ''
             }`}
           >

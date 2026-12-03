@@ -339,7 +339,7 @@ export function Composer({
         <ul
           role="listbox"
           aria-label={trigger?.kind === '/' ? '命令' : '项目文件'}
-          className="absolute bottom-full left-0 z-20 mb-1 max-h-60 w-full overflow-y-auto rounded-lg border border-strong bg-overlay py-1 shadow-overlay"
+          className="absolute bottom-full left-0 z-20 mb-1 max-h-60 w-full overflow-y-auto rounded-lg border border-border bg-overlay py-1 shadow-overlay"
         >
           <li role="presentation" className="px-3 pt-1 pb-1 text-[11px] text-tertiary">{trigger?.kind === '/' ? '命令' : '文件'}</li>
           {options.map((option, index) => (
@@ -364,8 +364,8 @@ export function Composer({
       ) : null}
       <div
         data-testid="composer-surface"
-        className={`rounded-overlay border bg-surface-2 py-2 focus-within:border-fg/30 motion-safe:transition-[border-color] motion-safe:duration-[var(--dur-fast)] ${large ? 'px-3 pt-3 shadow-composer' : 'px-2.5'} ${
-          dragging ? 'border-ring' : 'border-strong'
+        className={`rounded-[var(--radius-composer)] border bg-surface-2 py-2 focus-within:border-fg/20 motion-safe:transition-[border-color] motion-safe:duration-[var(--dur-fast)] ${large ? 'px-3 pt-3 shadow-composer' : 'px-2.5'} ${
+          dragging ? 'border-ring' : 'border-input'
         }`}
         onDragOver={(event) => {
           if (!event.dataTransfer.types.includes('Files')) return;
@@ -461,7 +461,7 @@ export function Composer({
           }}
         />
         {notice ? <p className="mt-1 text-meta text-rust">{notice}</p> : null}
-        <div data-testid="composer-controls" className="mt-2 flex items-center justify-between gap-2 border-t border-hair pt-1">
+        <div data-testid="composer-controls" className="mt-2 flex items-center justify-between gap-2 pt-1">
           <div className="flex min-w-0 flex-1 items-center gap-1">
             <button
               type="button"
@@ -471,7 +471,7 @@ export function Composer({
               className="grid h-[44px] w-[44px] shrink-0 place-items-center rounded-sm text-sub text-tertiary hover:bg-card-raised hover:text-primary disabled:opacity-30 md:h-7 md:w-7"
               onClick={() => filePicker.current?.click()}
             >
-              +
+              <Icon name="paperclip" size={16} />
             </button>
             {coarsePointer() ? (
               <button
@@ -482,7 +482,7 @@ export function Composer({
                 className="hidden size-[44px] shrink-0 place-items-center rounded-sm text-sub text-tertiary hover:bg-card-raised hover:text-primary disabled:opacity-30 sm:grid md:pointer-fine:size-7 [@media(any-pointer:coarse)]:!size-[44px]"
                 onClick={() => camera.current?.click()}
               >
-                ◉
+                <Icon name="camera" size={16} />
               </button>
             ) : null}
             <input

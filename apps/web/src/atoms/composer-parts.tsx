@@ -42,7 +42,7 @@ export function ActionDot({
         className={`grid ${box} shrink-0 place-items-center rounded-full border motion-safe:transition-colors motion-safe:duration-[var(--dur-fast)] ${
           running
             ? 'border-danger/70 text-danger hover:bg-danger/15'
-            : 'border-transparent bg-action text-action-fg hover:bg-action/90 disabled:bg-hair disabled:text-tertiary'
+            : 'border-transparent bg-brand text-brand-fg shadow-xs hover:bg-brand/90 disabled:bg-brand/40 disabled:text-brand-fg/70'
         }`}
         title={running ? label : `${label}（⌘↵）`}
         disabled={!running && !canSend}

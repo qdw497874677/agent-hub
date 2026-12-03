@@ -38,6 +38,14 @@ const PATHS: Record<IconName, ReactNode> = {
   activity: <path d="M3 12h4l3 8 4-16 3 8h4" />,
   shield: <path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z" />,
   plus: <path d="M12 5v14M5 12h14" />,
+  // paperclip / camera：lucide（ISC），和 t3code 输入框的附件按钮一致
+  paperclip: <path d="m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551" />,
+  camera: (
+    <>
+      <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z" />
+      <circle cx="12" cy="13" r="3" />
+    </>
+  ),
   search: (
     <>
       <circle cx="11" cy="11" r="7" />

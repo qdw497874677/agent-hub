@@ -798,7 +798,7 @@ export function SearchPalette({
       <div
         role="dialog"
         aria-label="命令面板"
-        className="flex max-h-[70vh] w-full max-w-[600px] flex-col overflow-hidden rounded-overlay border border-strong bg-overlay shadow-overlay"
+        className="flex max-h-[70vh] w-full max-w-[600px] flex-col overflow-hidden rounded-overlay border border-border bg-overlay shadow-overlay"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center gap-2 border-b border-hair px-3">

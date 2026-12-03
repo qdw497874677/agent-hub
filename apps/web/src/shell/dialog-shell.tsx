@@ -276,7 +276,7 @@ export function Sheet({
       <div
         data-testid="dialog-sheet"
         style={motion.style}
-        className={`absolute inset-x-0 bottom-0 flex w-full flex-col overflow-hidden rounded-t-[16px] border-t border-strong bg-overlay shadow-overlay ${maxHeightClassName} ${panelClassName}`}
+        className={`absolute inset-x-0 bottom-0 flex w-full flex-col overflow-hidden rounded-t-[16px] border-t border-border bg-overlay shadow-overlay ${maxHeightClassName} ${panelClassName}`}
       >
         <div
           ref={motion.panelRef}
@@ -356,7 +356,7 @@ export function Drawer({
         data-testid="dialog-drawer"
         data-settled={motion.settled ? 'true' : undefined}
         style={{ ...motion.style, paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)', paddingLeft: 'env(safe-area-inset-left)' }}
-        className="absolute inset-y-0 left-0 flex h-full w-[min(calc(100vw_-_48px),360px)] flex-col overflow-hidden border-r border-strong bg-overlay shadow-overlay"
+        className="absolute inset-y-0 left-0 flex h-full w-[min(calc(100vw_-_48px),360px)] flex-col overflow-hidden border-r border-border bg-overlay shadow-overlay"
       >
         <div
           ref={motion.panelRef}
@@ -415,7 +415,7 @@ export function InlineSheet({
           transform: offset === 0 ? undefined : `translateY(${offset}px)`,
           transition: offset === 0 ? `transform ${SHEET_OUT_MS}ms ${SHEET_EASE}` : 'none'
         }}
-        className={`flex w-full flex-col overflow-hidden rounded-t-[16px] border-t border-strong bg-overlay shadow-overlay ${
+        className={`flex w-full flex-col overflow-hidden rounded-t-[16px] border-t border-border bg-overlay shadow-overlay ${
           collapsed ? '' : maxHeightClassName
         }`}
       >
@@ -620,7 +620,7 @@ function DesktopDialog({
         aria-label={title}
         tabIndex={-1}
         data-testid={testId}
-        className={`desktop-dialog-panel w-full rounded-overlay border border-strong bg-overlay shadow-overlay outline-none ${
+        className={`desktop-dialog-panel w-full rounded-overlay border border-border bg-overlay shadow-overlay outline-none ${
           footer === undefined
             ? `p-4 ${wide ? 'relative flex max-h-[88dvh] max-w-[820px] flex-col' : 'max-h-[88dvh] max-w-[420px] overflow-y-auto overscroll-contain'}`
             : `relative flex max-h-[88dvh] flex-col overflow-hidden ${wide ? 'max-w-[820px]' : 'max-w-[420px]'}`
