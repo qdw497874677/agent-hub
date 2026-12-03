@@ -68,15 +68,15 @@ export function PickerPanel({ current, currentModel, next, alternatives, catalog
           {query ? <button type="button" onClick={clear} aria-label="清空搜索" title="清空搜索"
             className={`grid size-[44px] shrink-0 place-items-center rounded-control text-secondary hover:bg-hover ${FOCUS}`}><Icon name="x" size={15} /></button> : null}
         </div>
-        <div className={`flex shrink-0 items-center gap-1.5 border-b border-hair px-2 py-1 text-meta ${notice?.warning ? 'bg-warning-bg' : ''}`}>
+        <div className={`flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 border-b border-hair px-2 py-1 text-meta ${notice?.warning ? 'bg-warning-bg' : ''}`}>
           <span className="min-w-0 truncate font-medium text-primary" title={scope.label}>{scope.label}
             {browsingCurrent ? <span className="font-normal text-secondary"> · 会话 Agent</span> : null}
           </span>
           <span className="sr-only" data-testid="session-model-current">当前会话：{current.label} · {observed?.label ?? (currentModel || '当前模型未确认')}{observed ? ` · ${observed.id} · ${observed.source}` : ''}</span>
-          {notice ? <span className={`ml-auto flex min-w-0 max-w-[74%] shrink-0 items-center gap-1 ${notice.warning ? 'text-warning' : 'text-secondary'}`}
+          {notice ? <span className={`${notice.warning ? 'basis-full items-start text-warning' : 'ml-auto max-w-[74%] items-center text-secondary'} flex min-w-0 shrink-0 gap-1`}
             role="status" title={notice.detail ? `${notice.text}：${notice.detail}` : notice.text} data-testid="session-model-status">
-            {notice.warning ? <Icon name="warning" size={13} className="shrink-0" /> : null}
-            <span className="line-clamp-2 [overflow-wrap:anywhere]">{notice.text}{notice.detail ? `：${notice.detail}` : ''}</span>
+            {notice.warning ? <Icon name="warning" size={13} className="mt-px shrink-0" /> : null}
+            <span className="line-clamp-3 [overflow-wrap:anywhere]">{notice.text}{notice.detail ? `：${notice.detail}` : ''}</span>
           </span> : null}
         </div>
         {sourceNotices.map((text) => <div key={text} role="status" data-testid="session-model-source-notice"

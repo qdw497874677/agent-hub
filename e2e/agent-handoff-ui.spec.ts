@@ -113,7 +113,13 @@ for (const width of [1280, 390]) {
       await expect(search).toHaveAccessibleName('搜索 old-agent 的模型');
       const unsupported = pickerDialog.getByRole('option', { name: /old\/model/ });
       await expect(unsupported).toBeDisabled();
-      await expect(pickerDialog.getByTestId('session-model-status')).toContainText('暂不支持交接');
+      await expect(pickerDialog.getByTestId('session-model-status')).toContainText('暂不支持带上下文交接');
+      await expect(pickerDialog.getByTestId('session-model-status')).not.toContainText('Worker');
+      await page.screenshot({ path: testInfo.outputPath(`picker-unsupported-${width}.png`) });
+      const status = (await pickerDialog.getByTestId('session-model-status').boundingBox())!;
+      const panel = (await pickerDialog.boundingBox())!;
+      // 警告独占一行：不再被挤在右侧窄列里逐字换行。
+      expect(status.width).toBeGreaterThan(panel.width * 0.6);
       await search.press('ArrowDown');
       await search.press('Enter');
       await expect(pickerDialog).toBeVisible();

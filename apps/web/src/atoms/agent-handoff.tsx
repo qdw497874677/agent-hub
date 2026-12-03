@@ -43,7 +43,7 @@ function agentBlock(worker: WorkerInfoDto | undefined, agent: AgentOffer | undef
   if (worker?.state !== 'online') return '当前机器离线或不可用';
   if (worker.capabilities && !worker.capabilities.includes('sessions')) return '当前机器未获准运行会话';
   if (!agent) return '此 Agent 已不在当前机器的清单中';
-  if (!agent.nativeHandoff) return '此 Agent 暂不支持交接，或需要更新 Worker';
+  if (!agent.nativeHandoff) return '此 Agent 暂不支持带上下文交接';
   if (agent.readiness?.state !== 'ready' || agent.readiness.check?.ok === false) return '这台机器尚未确认此 Agent 可用';
   if (!agent.models.some((model) => model && modelScope(model).kind === 'native')) return '此 Agent 尚无可交接的本机模型；Hub 提供商模型不支持跨 Agent 交接';
   return undefined;
