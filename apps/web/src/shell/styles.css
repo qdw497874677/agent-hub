@@ -695,6 +695,18 @@ input[type='radio'] {
 }
 
 /*
+ * backdrop-filter 会让元素成为 fixed 子孙的包含块：面板里直接嵌着的模态（桌面目录选择器）
+ * 就会被困在面板里、被外层遮罩挡住点击。里面有模态时面板退回不透明底色、不模糊。
+ */
+.glass-dialog:has([aria-modal="true"]),
+.glass-overlay:has([aria-modal="true"]),
+.glass-surface:has([aria-modal="true"]) {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--color-overlay);
+}
+
+/*
  * t3code 的动效：浮层弹出时从 98% 淡入放大（120ms），新出现的工作步骤轻轻上浮，复制成功的勾画出来。
  * 都只在 prefers-reduced-motion: no-preference 下才有；减少动态效果时直接出现。
  */
