@@ -1,4 +1,5 @@
 import { DeliveryContext, useDeliveries } from '../../atoms/delivery-note.tsx';
+import { ApprovalJump } from '../../atoms/approval-jump.tsx';
 import { ProvenanceRow } from '../../atoms/provenance-row.tsx';
 import { COORDINATOR_TITLE, UNASSIGNED_TITLE } from '../../atoms/session-groups.ts';
 import { useCoordinators } from '../../shell/coordinators.ts';
@@ -1470,6 +1471,7 @@ export function FocusView({
               <span className="min-w-0">{envNotice.text}</span>
             </p>
           ) : null}
+          <ApprovalJump host={viewRef} />
           {directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
             large
             allowOfflineSend
