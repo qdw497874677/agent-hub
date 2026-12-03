@@ -277,6 +277,56 @@ export function FocusView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [tab]);
   /**
+   * 参照 t3code 的会话快捷键（只认这条会话视图里的，画布上开着几条时只有焦点所在的那条响应）：
+   * - ⌘/Ctrl+D：开 / 关「改动」（t3 的 diff.toggle）。在输入框里也能用，除了别的 input。
+   * - ⌘/Ctrl+Shift+M：打开 Agent 与模型选择器（t3 的 modelPicker.toggle）。
+   */
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent): void {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.defaultPrevented) return;
+      const key = event.key.toLowerCase();
+      const diff = key === 'd' && !event.shiftKey;
+      const model = key === 'm' && event.shiftKey;
+      if (!diff && !model) return;
+      const host = viewRef.current;
+      if (host === null || host.closest('[inert]') || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const composer = target?.closest('[data-testid="composer-editor"]') !== null && target !== null;
+      if (isTypingTarget(event.target) && !composer) return;
+      const owner = event.target instanceof Node ? event.target : document.activeElement;
+      const inside = owner !== null && host.contains(owner);
+      const idle = document.activeElement === null || document.activeElement === document.body;
+      const alone = idle && document.querySelectorAll('[data-focus-view]').length === 1;
+      if (!inside && !alone) return;
+      if (diff) {
+        event.preventDefault();
+        setExpandedChanges(false);
+        setTab((current) => current === 'changes' ? 'chat' : 'changes');
+        return;
+      }
+      const trigger = host.querySelector<HTMLButtonElement>('[data-testid="session-model-trigger"]:not(:disabled)');
+      if (!trigger || tab !== 'chat' && !splitChanges) return;
+      event.preventDefault();
+      trigger.focus({ preventScroll: true });
+      trigger.click();
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [tab, splitChanges]);
+  /**
+   * 进入会话时把光标放进输入框（t3 的 useFocusComposerOnThreadOpen）：只在精确指针的宽屏上做，
+   * 触屏不主动弹键盘；焦点已经在别处（比如刚点了侧栏里的重命名框）就不抢。
+   */
+  useEffect(() => {
+    if (tab !== 'chat' || window.matchMedia('(any-pointer: coarse)').matches || window.innerWidth < 768) return;
+    const frame = requestAnimationFrame(() => {
+      const idle = document.activeElement === null || document.activeElement === document.body;
+      if (!idle || document.querySelector('[role="dialog"]')) return;
+      viewRef.current?.querySelector<HTMLElement>('[data-testid="composer-editor"]')?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [session.id, tab]);
+  /**
    * diff 里选了段代码要引用到对话：草稿在宿主这层拼（输入框不受控，只能拼好再推回去），
    * nonce 让 Composer 知道「这是新引用，去同步一次」。切回对话页，人接着写问题。
    */

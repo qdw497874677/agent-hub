@@ -11,6 +11,7 @@ import { useOfflineNotice } from '../shell/workers.tsx';
 import { ActionDot, OfflineNotice } from './composer-parts.tsx';
 import { Icon } from './icons.tsx';
 import { composerKeyAction, currentPlatform, sendKeyHint } from './composer-keys.ts';
+import { useDisplaySettings } from './display-preferences.tsx';
 import { useWorkbenchDraft } from './workbench-drafts.tsx';
 import { useModelSwitch } from './model-switch.ts';
 
@@ -84,6 +85,7 @@ export function Composer({
 }: Props) {
   // 模型清单要补上 hub 提供商的模型（`session.optionSpec` 里只有 agent 原生模型）。
   const sessionOptions = useSessionOptions(session.optionSpec, projectId, session.workerId, session.agentId);
+  const [{ sendKey }] = useDisplaySettings();
   // 输入框是富文本编辑器（composer-editor.tsx），不受控：草稿字符串由 store 记账，编辑器只负责显示和输入。
   const area = useRef<ComposerEditorHandle>(null);
   const filePicker = useRef<HTMLInputElement>(null);
@@ -290,7 +292,7 @@ export function Composer({
 
   /** 编辑器里按下的键：发送 / 发送并新建 / 命令面板导航。返回 true 表示吃掉了这一下。 */
   function onEditorKey(event: KeyboardEvent): boolean {
-    const action = composerKeyAction(event);
+    const action = composerKeyAction(event, sendKey, coarsePointer());
     // 发送并新建排在命令面板前面：这是明确要发消息的手势，不该被弹出列表吃掉
     if (action === 'send-and-new') {
       void sendAndNew();
@@ -413,7 +415,7 @@ export function Composer({
               : 'Meta+Enter Control+Enter Meta+Shift+Enter Control+Shift+Enter'
           }
           className={`w-full max-h-[200px] overflow-y-auto bg-transparent text-primary outline-none ${large ? 'text-chat min-h-[52px]' : 'text-body min-h-[44px]'}`}
-          placeholder={coarsePointer() ? '接着说…（@ 引用文件，/ 命令）' : `接着说…（@ 引用文件，/ 命令，${sendKeyHint(currentPlatform())}）`}
+          placeholder={coarsePointer() ? '接着说…（@ 引用文件，/ 命令）' : `接着说…（@ 引用文件，/ 命令，${sendKeyHint(currentPlatform(), sendKey)}）`}
           onText={(text) => {
             setFilled(text.trim() !== '');
             store.setText(session.id, text);

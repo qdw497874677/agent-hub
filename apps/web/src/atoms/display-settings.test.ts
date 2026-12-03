@@ -37,3 +37,9 @@ test('折叠模式下命令 / 改动可以单独默认展开', () => {
   assert.equal(toolOpenByDefault(s, 'other'), false);
   assert.equal(toolOpenByDefault({ ...s, tools: 'expanded' }, 'other'), true);
 });
+
+test('发送键默认 ⌘/Ctrl+Enter，坏值退回默认', () => {
+  assert.equal(DEFAULT_DISPLAY.sendKey, 'mod-enter');
+  assert.equal(parseDisplay('{"sendKey":"enter"}').sendKey, 'enter');
+  assert.equal(parseDisplay('{"sendKey":"space"}').sendKey, 'mod-enter');
+});
