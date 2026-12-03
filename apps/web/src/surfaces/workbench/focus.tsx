@@ -319,12 +319,19 @@ export function FocusView({
    */
   useEffect(() => {
     if (tab !== 'chat' || window.matchMedia('(any-pointer: coarse)').matches || window.innerWidth < 768) return;
-    const frame = requestAnimationFrame(() => {
+    // 输入框可能还在等会话 / 记录加载：最多等 3 秒，期间用户自己点了别处就放弃。
+    let tries = 0;
+    const timer = window.setInterval(() => {
+      tries += 1;
       const idle = document.activeElement === null || document.activeElement === document.body;
-      if (!idle || document.querySelector('[role="dialog"]')) return;
-      viewRef.current?.querySelector<HTMLElement>('[data-testid="composer-editor"]')?.focus({ preventScroll: true });
-    });
-    return () => cancelAnimationFrame(frame);
+      if (!idle || tries > 30) { window.clearInterval(timer); return; }
+      if (document.querySelector('[role="dialog"]')) return;
+      const editor = viewRef.current?.querySelector<HTMLElement>('[data-testid="composer-editor"][contenteditable="true"]');
+      if (!editor) return;
+      editor.focus({ preventScroll: true });
+      window.clearInterval(timer);
+    }, 100);
+    return () => window.clearInterval(timer);
   }, [session.id, tab]);
   /**
    * diff 里选了段代码要引用到对话：草稿在宿主这层拼（输入框不受控，只能拼好再推回去），
