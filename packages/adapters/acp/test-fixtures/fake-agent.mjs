@@ -237,6 +237,14 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         say(msg.params.sessionId, '**第一行**\n\n`第二行`');
         return send({ id: msg.id, result: { stopReason: 'end_turn' } });
       }
+      if (all.includes('please-test-workspace-file-links')) {
+        say(msg.params.sessionId, '[起点](src/readme.md#L2) · [终点](src/readme.md#L70) · [受保护的配置](.env.test)');
+        return send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+      if (all.includes('please-test-workspace-web-links')) {
+        say(msg.params.sessionId, '[普通网页](https://example.com/path?token=WORKSPACE_WEB_SECRET#fragment)');
+        return send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
       // 对话活动折叠 E2E：以真实 ACP → Hub → SSE 分别暂停思考和正文后的工具。
       if (GATE_DIR && all.includes('please-turn-activity')) {
         const sessionId = msg.params.sessionId;

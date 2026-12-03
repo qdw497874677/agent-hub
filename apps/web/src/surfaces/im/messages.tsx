@@ -16,7 +16,9 @@ import { DraftBubble } from '../../atoms/group-draft.tsx';
 import { TypingLine } from '../../atoms/group-typing.tsx';
 import { insertMention, mentionItems, mentionRange, stepMention, type MentionItem, type MentionMember } from '../../atoms/mention-suggest.ts';
 import { useCompact } from '../../shell/device.ts';
+import { newClientMessageId } from '../../atoms/pending-prompt.ts';
 import { BotAvatar, PROJECT_SELECT, botLabel, hubTabs } from './bots.tsx';
+import { definitiveGroupPostRejection, groupDraft, groupDraftRevision, groupLoadError, groupPayloads, isGroupAccessError, loadGroupIntents, saveGroupDraft, saveGroupIntents, saveGroupPayloads, withGroupPostTimeout } from './group-post-recovery.ts';
 
 /**
  * 消息页（#/messages[/<项目>[/<群>]]，ADR 0018 · 群组，界面方案 C）：
@@ -243,15 +245,64 @@ function ChainsPanel({ groupId, projectId }: { groupId: string; projectId: strin
 function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focusHost?: boolean) => void }) {
   const client = useQueryClient();
   const compact = useCompact();
-  const posts = useQuery({ queryKey: [...KEY, 'posts', group.id], queryFn: () => groupApi.posts(group.id), refetchInterval: 2500 });
-  const [text, setText] = useState('');
+  const account = useAccount();
+  const accountId = account?.id ?? '';
+  const posts = useQuery({ queryKey: [...KEY, accountId, 'posts', group.id], queryFn: () => groupApi.posts(group.id), refetchInterval: 2500, retry: false, networkMode: 'always' });
+  const [text, setTextState] = useState(() => groupDraft(accountId, group.id));
+  const revision = useRef(groupDraftRevision(accountId, group.id));
+  const setText = (next: string) => { saveGroupDraft(accountId, group.id, next); revision.current = groupDraftRevision(accountId, group.id); setTextState(next); };
+  const [intents, setIntents] = useState(() => loadGroupIntents(sessionStorage, accountId, group.id));
+  const [payloads, setPayloadsState] = useState(() => groupPayloads(accountId, group.id));
+  const setPayloads = (change: (old: Record<string, { body: string; revision: number }>) => Record<string, { body: string; revision: number }>) => {
+    const next = change(groupPayloads(accountId, group.id));
+    saveGroupPayloads(accountId, group.id, next);
+    setPayloadsState(next);
+  };
+  const [checks, setChecks] = useState<Record<string, string>>({});
+  const [checking, setChecking] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const unknownIds = useRef(new Set(intents));
+  const updateIntents = (change: (ids: string[]) => string[]) => {
+    const next = change(loadGroupIntents(sessionStorage, accountId, group.id));
+    saveGroupIntents(sessionStorage, accountId, group.id, next);
+    setIntents(next);
+  };
+  const resolved = (id: string, payload?: { body: string; revision: number }) => {
+    updateIntents((ids) => ids.filter((item) => item !== id));
+    setPayloads((old) => { const next = { ...old }; delete next[id]; return next; });
+    unknownIds.current.delete(id);
+    if (payload && groupDraftRevision(accountId, group.id) === payload.revision) { setText(''); setCaret(0); }
+    void client.invalidateQueries({ queryKey: KEY });
+  };
   const send = useMutation({
-    mutationFn: (body: string) => groupApi.post(group.id, body),
-    onSuccess: () => { setText(''); setCaret(0); void client.invalidateQueries({ queryKey: KEY }); }
+    networkMode: 'always',
+    mutationFn: (intent: { id: string; body: string; revision: number }) => withGroupPostTimeout(groupApi.post(group.id, intent.body, intent.id)),
+    onSuccess: (_result, intent) => resolved(intent.id, intent),
+    onError: (error, intent) => {
+      if (definitiveGroupPostRejection(error) && !unknownIds.current.has(intent.id)) {
+        updateIntents((ids) => ids.filter((id) => id !== intent.id));
+        setPayloads((old) => { const next = { ...old }; delete next[intent.id]; return next; });
+        setSendError(`发送被拒绝：${errorText(error)}。草稿已保留。`);
+      } else {
+        unknownIds.current.add(intent.id);
+        setChecks((old) => ({ ...old, [intent.id]: '发送结果未知，消息可能已经送达。请先查询。' }));
+      }
+    }
   });
+  const checkReceipt = async (id: string) => {
+    setChecking(id);
+    try {
+      const receipt = await withGroupPostTimeout(groupApi.postReceipt(group.id, id));
+      if (receipt.postId) resolved(id, payloads[id]);
+      else setChecks((old) => ({ ...old, [id]: '暂未查到，原请求可能仍在处理中；这不代表发送失败。请稍后再查询。' }));
+    } catch (error) {
+      setChecks((old) => ({ ...old, [id]: groupLoadError(error, '发送状态') }));
+    } finally { setChecking(null); }
+  };
   const stop = useMutation({ mutationFn: () => groupApi.stop(group.id), onSuccess: () => void client.invalidateQueries({ queryKey: KEY }) });
   const roles = useQuery({ queryKey: [...KEY, 'roles', group.projectId], queryFn: () => groupApi.roles(group.projectId) });
-  const view = useQuery({ queryKey: [...KEY, 'view', group.id], queryFn: () => groupApi.view(group.id), refetchInterval: 4000 });
+  const view = useQuery({ queryKey: [...KEY, 'view', group.id, accountId], queryFn: () => groupApi.view(group.id), refetchInterval: 4000, networkMode: 'always', retry: false });
+  const accessDenied = isGroupAccessError(posts.error) || isGroupAccessError(view.error);
   const canManage = view.data?.canManage === true;
   // 只能 @ 群成员：@ 到群外的 bot 只给提示，有 group.manage 的人多一个「加入群组」；加完不重放，由人再发
   const add = useMutation({ mutationFn: (v: { postId: string; role: string }) => groupApi.addMember(group.id, v.role), onSuccess: () => void client.invalidateQueries({ queryKey: KEY }) });
@@ -260,15 +311,14 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
     [...new Set([...body.matchAll(/(^|[^\w@.])@([a-z0-9][a-z0-9_-]{0,39})/gi)].map((m) => m[2]!))].filter((n) => roleNames.includes(n) && !group.members.includes(n));
   const bottom = useRef<HTMLDivElement>(null);
   const count = posts.data?.posts.length ?? 0;
-  useMarkGroupRead(group.id, posts.data ? (posts.data.posts.at(-1)?.seq ?? 0) : null);
+  useMarkGroupRead(group.id, !posts.isError && !accessDenied && posts.data ? (posts.data.posts.at(-1)?.seq ?? 0) : null);
   // 反应里「我」的名字：和帖子作者名同源（displayName || email，见 groups.ts:584）
-  const account = useAccount();
   const meName = account ? account.displayName || account.email : null;
   // 消息页没有 Workspace 那份 live map（路由切过来时它已卸载），所以这里单独挂同一条全局 SSE；
   // 只用来看草稿，草稿不落库，也不额外轮询
-  const { live } = useLiveStream();
-  const list = posts.data?.posts ?? [];
-  const typing = view.data?.typing ?? [];
+  const { live, interrupted, reconnect } = useLiveStream();
+  const list = accessDenied ? [] : posts.data?.posts ?? [];
+  const typing = accessDenied ? [] : view.data?.typing ?? [];
   // 契约里 running thread 没有 sessionId，没法逐个成员对轮次；群同一时刻只有一条活跃 thread
   const round = view.data?.running[0]?.round ?? 0;
   const drafts = liveDrafts({ typing, blocksOf: (id) => live[id]?.blocks ?? [], round, posts: list });
@@ -276,7 +326,7 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
   useEffect(() => { bottom.current?.scrollIntoView({ block: 'end' }); }, [count, drafts.length]);
 
   // 表情反应：请求、乐观更新、回滚都在 useReactions 里，这里只接线
-  const { reactTo, error: reactError } = useReactions({ groupId: group.id, me: meName, key: KEY });
+  const { reactTo, error: reactError } = useReactions({ groupId: group.id, me: meName, key: [...KEY, accountId] });
 
   // 手机聊天头的「⋯」：点外面就收起
   const [menu, setMenu] = useState(false);
@@ -327,7 +377,17 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
       setCaret(next.caret);
     });
   };
-  const submit = () => { const body = text.trim(); if (body) send.mutate(body); };
+  const draftIsPending = intents.some((id) => payloads[id]?.revision === revision.current && payloads[id]?.body === text.trim());
+  const submit = () => {
+    const body = text.trim();
+    if (!body || accessDenied || send.isPending || draftIsPending) return;
+    const intent = { id: newClientMessageId(), body, revision: revision.current };
+    setSendError(null);
+    // Persist before dispatch so even a refresh during the request retains its identity.
+    updateIntents((ids) => [...ids, intent.id]);
+    setPayloads((old) => ({ ...old, [intent.id]: { body, revision: intent.revision } }));
+    send.mutate(intent);
+  };
   const hostBot = group.hostRole ? roles.data?.roles.find((r) => r.name === group.hostRole) : undefined;
 
   return (
@@ -336,7 +396,7 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
         <a className="flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-md text-meta text-tertiary hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:hidden" aria-label="返回群列表" href={formatRoute({ page: 'messages', projectId: group.projectId, groupId: null })}>←</a>
         <h2 className="min-w-0 truncate text-body text-primary" data-testid="chat-title">{group.name}</h2>
         {group.needsUser ? <span data-testid="needs-you" className="shrink-0 rounded-sm border border-rust px-1.5 text-meta text-rust">需要你</span> : null}
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        {!accessDenied ? <div className="ml-auto flex shrink-0 items-center gap-1">
           {compact ? (
             <>
               <button className={SMALL} data-testid="open-members" onClick={() => onDrawer('members')}>成员</button>
@@ -359,9 +419,10 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
               <button className={DANGER} data-testid="group-stop" disabled={stop.isPending} onClick={() => setConfirmStop(true)}>停止</button>
             </>
           )}
-        </div>
+        </div> : null}
       </div>
-      {confirmStop ? (
+      {interrupted && !accessDenied ? <div role="status" data-testid="group-stream-interrupted" className="flex flex-wrap items-center gap-2 border-b border-hair px-3 text-meta text-secondary">实时更新已中断，消息列表仍会尝试刷新。<button type="button" className={`${SMALL} min-h-[44px]`} onClick={reconnect}>重新连接实时更新</button></div> : null}
+      {confirmStop && !accessDenied ? (
         <div data-testid="group-stop-dialog" role="alertdialog" aria-label="确认停止" className="flex flex-col gap-2 border-b border-hair bg-card/70 px-3 py-2">
           <p className="text-meta text-secondary">
             <span className="text-primary">停止这一轮？</span>会取消待办并打断正在跑的会话，成员暂停到你再次发言。
@@ -373,6 +434,9 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
         </div>
       ) : null}
       <ol data-testid="group-posts" className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
+        {posts.isError || accessDenied ? <li role="alert" data-testid="group-posts-error" className="flex flex-wrap items-center gap-2 text-meta text-rust">{groupLoadError(accessDenied ? (isGroupAccessError(posts.error) ? posts.error : view.error) : posts.error, '群消息')}{!accessDenied && posts.data ? '，显示的是较早的数据。' : ''}<button type="button" className={`${SMALL} min-h-[44px]`} onClick={() => { void posts.refetch(); if (isGroupAccessError(view.error)) void view.refetch(); }}>重试</button></li> : null}
+        {!posts.isError && !accessDenied && posts.isPending ? <li className="text-meta text-tertiary">{posts.fetchStatus === 'paused' ? '等待连接，尚未加载消息' : '加载中…'}</li> : null}
+        {!posts.isError && !accessDenied && posts.isSuccess && !list.length ? <li className="text-meta text-tertiary">还没有消息</li> : null}
         {list.map((p, i, all) => {
           const label = authorLabel(p);
           const prev = all[i - 1];
@@ -429,7 +493,7 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
         ))}
         <div ref={bottom} />
       </ol>
-      <div className="flex items-center gap-2 border-t border-hair px-2 pt-1.5">
+      {!accessDenied ? <div className="flex items-center gap-2 border-t border-hair px-2 pt-1.5">
         <button
           type="button"
           data-testid="group-host-chip"
@@ -454,13 +518,21 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
           )}
         </button>
         {hostBot ? <span className="min-w-0 truncate text-meta text-tertiary">{hostBot.model.trim() || '用默认模型'}</span> : null}
-      </div>
+      </div> : null}
+      {intents.map((id) => (
+        <div key={id} data-testid="group-post-recovery" role="status" className="flex flex-wrap items-center gap-2 border-t border-hair px-3 py-2 text-meta text-secondary">
+          <span className="min-w-0 flex-1 basis-full">{checks[id] ?? '发送结果尚未确认，消息可能已经送达。请先查询。'}{payloads[id]?.revision === revision.current ? ' 修改输入框可发送新消息。' : ''}</span>
+          <button type="button" data-testid="group-post-check" className={`${SMALL} min-h-[44px]`} disabled={checking !== null || accessDenied} onClick={() => void checkReceipt(id)}>{checking === id ? '查询中…' : '查询发送状态'}</button>
+          {payloads[id] ? <button type="button" data-testid="group-post-retry" className={`${SMALL} min-h-[44px]`} disabled={accessDenied || send.isPending || checking !== null} onClick={() => send.mutate({ id, ...payloads[id]! })}>重试这条消息</button> : null}
+        </div>
+      ))}
+      {sendError ? <p role="alert" className="px-3 py-2 text-meta text-rust">{sendError}</p> : null}
       <form
         className="flex items-end gap-2 p-2"
         onSubmit={(e) => { e.preventDefault(); submit(); }}
       >
         <div className="relative min-w-0 flex-1">
-          {open ? (
+          {open && !accessDenied ? (
             <ul data-testid="mention-menu" className="absolute bottom-full left-0 z-30 mb-1 max-h-56 w-full overflow-y-auto rounded-lg border border-border bg-overlay p-1 shadow-overlay">
               {candidates.map((item, i) => (
                 <li key={`${item.kind}:${item.token}`}>
@@ -491,6 +563,7 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
             aria-label="发消息"
             data-testid="group-input"
             className={`${INPUT} min-h-10`}
+            disabled={accessDenied}
             placeholder="发到群里，@ 可以点名"
             value={text}
             onChange={(e) => { setText(e.target.value); setCaret(e.target.selectionStart ?? e.target.value.length); setDismissed(null); }}
@@ -510,7 +583,7 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
             }}
           />
         </div>
-        <button type="submit" data-testid="group-send" aria-label="发送" className={`${SMALL} min-h-[44px] min-w-[44px] shrink-0 !border-transparent !bg-brand !text-brand-fg hover:!bg-brand/90`} disabled={send.isPending || !text.trim()}>
+        <button type="submit" data-testid="group-send" aria-label="发送" className={`${SMALL} min-h-[44px] min-w-[44px] shrink-0 !border-transparent !bg-brand !text-brand-fg hover:!bg-brand/90`} disabled={accessDenied || send.isPending || !text.trim() || draftIsPending}>
           {compact ? (
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
               <path d="M12 19V5M5 12l7-7 7 7" />
@@ -518,17 +591,19 @@ function Chat({ group, onDrawer }: { group: GroupDto; onDrawer: (d: Drawer, focu
           ) : '发送'}
         </button>
       </form>
-      {send.error ? <p className="px-3 pb-2 text-meta text-rust">{errorText(send.error)}</p> : null}
     </div>
   );
 }
 
 export function MessagesPage({ projectId, groupId }: { projectId: string | null; groupId: string | null }) {
   const account = useAccount();
-  const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects, enabled: !!account });
+  const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects, enabled: !!account, retry: false, networkMode: 'always' });
   const pid = projectId ?? projects.data?.[0]?.id ?? null;
-  const groups = useQuery({ queryKey: [...KEY, 'list', pid], queryFn: () => groupApi.list(pid!), enabled: !!pid, refetchInterval: 5000 });
+  const groups = useQuery({ queryKey: [...KEY, 'list', pid, account?.id], queryFn: () => groupApi.list(pid!), enabled: !!pid && !!account, refetchInterval: 5000, retry: false, networkMode: 'always' });
   const roles = useQuery({ queryKey: [...KEY, 'roles', pid], queryFn: () => groupApi.roles(pid!), enabled: !!pid });
+  // Subscribe to the same queries as Chat so forbidden data never remains in the side panel.
+  const selectedPosts = useQuery({ queryKey: [...KEY, account?.id, 'posts', groupId], queryFn: () => groupApi.posts(groupId!), enabled: !!groupId && !!account, refetchInterval: 2500, retry: false, networkMode: 'always' });
+  const selectedView = useQuery({ queryKey: [...KEY, 'view', groupId, account?.id], queryFn: () => groupApi.view(groupId!), enabled: !!groupId && !!account, refetchInterval: 4000, retry: false, networkMode: 'always' });
   const [drawer, setDrawer] = useState<Drawer>(null);
   const [drawerHost, setDrawerHost] = useState(false);
   const openDrawer = (d: Drawer, focusHost = false) => { setDrawerHost(focusHost); setDrawer(d); };
@@ -537,8 +612,9 @@ export function MessagesPage({ projectId, groupId }: { projectId: string | null;
   const unreadOf = (id: string): number => unread.data?.groups.find((u) => u.groupId === id)?.count ?? 0;
   const [creating, setCreating] = useState(false);
   if (!account) return null;
-  const list = groups.data?.groups ?? [];
+  const list = isGroupAccessError(groups.error) ? [] : groups.data?.groups ?? [];
   const current = list.find((g) => g.id === groupId) ?? null;
+  const selectedDenied = isGroupAccessError(selectedPosts.error) || isGroupAccessError(selectedView.error);
   const go = (g: string | null) => { window.location.hash = formatRoute({ page: 'messages', projectId: pid, groupId: g }); };
   const roleList = roles.data?.roles ?? [];
   return (
@@ -557,7 +633,9 @@ export function MessagesPage({ projectId, groupId }: { projectId: string | null;
       <div className="flex min-h-0 flex-1">
         <aside className={`${current ? 'hidden md:flex' : 'flex'} w-full min-w-0 flex-col border-r border-hair bg-panel md:w-64 md:shrink-0`}>
           <ul data-testid="group-list" className="min-h-0 flex-1 overflow-y-auto">
-            {list.map((g) => (
+            {!pid && projects.isError ? <li role="alert" className="flex flex-wrap items-center gap-2 px-3 py-3 text-meta text-rust">{groupLoadError(projects.error, '项目')}<button type="button" className={`${SMALL} min-h-[44px]`} onClick={() => void projects.refetch()}>重试</button></li> : null}
+            {groups.isError ? <li role="alert" data-testid="group-list-error" className="flex flex-wrap items-center gap-2 px-3 py-3 text-meta text-rust">{groupLoadError(groups.error, '群列表')}{!isGroupAccessError(groups.error) && groups.data ? '，显示的是较早的数据。' : ''}<button type="button" className={`${SMALL} min-h-[44px]`} onClick={() => void groups.refetch()}>重试</button></li> : null}
+            {list.filter((g) => !(selectedDenied && g.id === groupId)).map((g) => (
               <li key={g.id}>
                 <a
                   data-testid="group-item"
@@ -584,8 +662,8 @@ export function MessagesPage({ projectId, groupId }: { projectId: string | null;
                 </a>
               </li>
             ))}
-            {!list.length ? (
-              groups.isLoading || !pid || roles.isLoading || roleList.length ? <Empty text={groups.isLoading ? '加载中…' : pid ? '还没有群' : '先建一个项目'} /> : (
+            {!list.length && !groups.isError && !(!pid && projects.isError) ? (
+              projects.isPending || (pid && groups.isPending) ? <Empty text={(projects.fetchStatus === 'paused' || groups.fetchStatus === 'paused') ? '等待连接，尚未加载群列表' : '加载中…'} /> : !pid || roles.isPending || roles.isError || roleList.length ? <Empty text={pid ? '还没有群' : '先建一个项目'} /> : (
                 <li data-testid="messages-empty" className="flex flex-col items-start gap-2 px-3 py-6 text-meta text-tertiary">
                   <span className="text-body text-secondary">还没有 bot，也还没有群</span>
                   <span>先建一个 bot（常驻成员），再把它拉进群里聊。</span>
@@ -608,20 +686,21 @@ export function MessagesPage({ projectId, groupId }: { projectId: string | null;
         {current && pid ? (
           <>
             <section className="flex min-w-0 flex-1 flex-col">
-              <Chat group={current} onDrawer={openDrawer} />
+              {groups.isError && !isGroupAccessError(groups.error) ? <div role="alert" data-testid="group-list-error-mobile" className="flex flex-wrap items-center gap-2 border-b border-hair px-3 py-2 text-meta text-rust md:hidden">{groupLoadError(groups.error, '群列表')}{groups.data ? '，显示的是较早的数据。' : ''}<button type="button" className={`${SMALL} min-h-[44px]`} onClick={() => void groups.refetch()}>重试</button></div> : null}
+              <Chat key={`${account.id}:${current.id}`} group={current} onDrawer={openDrawer} />
             </section>
-            <aside className="hidden w-72 flex-col overflow-y-auto border-l border-hair bg-panel lg:flex">
+            {!selectedDenied ? <aside className="hidden w-72 flex-col overflow-y-auto border-l border-hair bg-panel lg:flex">
               <h3 className="px-3 pt-2 text-meta text-tertiary">成员</h3>
               <MembersPanel groupId={current.id} projectId={pid} />
               <h3 className="px-3 pt-2 text-meta text-tertiary">调用链</h3>
               <ChainsPanel groupId={current.id} projectId={pid} />
-            </aside>
+            </aside> : null}
           </>
         ) : (
           <div className="hidden flex-1 items-center justify-center md:flex"><Empty text="选一个群" /></div>
         )}
       </div>
-      {drawer && current && pid ? (
+      {drawer && current && pid && !selectedDenied ? (
         <div className="fixed inset-0 z-40 flex items-end bg-black/30 md:items-center md:justify-center" onClick={closeDrawer}>
           <div data-testid="group-drawer" className="max-h-[75vh] w-full overflow-y-auto rounded-t-lg border border-border bg-overlay shadow-overlay md:w-[480px] md:rounded-lg" onClick={(e) => e.stopPropagation()}>
             <div className="flex items-center border-b border-hair px-3 py-2">

@@ -54,6 +54,8 @@ test('terminalSocketUrl：同源推 ws/wss', () => {
 
 test('parseTerminalFrame：认得的帧照收，坏帧安静丢掉', () => {
   assert.deepEqual(parseTerminalFrame('{"t":"ready","terminalId":"ses-1:1"}'), { t: 'ready', terminalId: 'ses-1:1' });
+  assert.equal(parseTerminalFrame('{"t":"ready"}'), null);
+  assert.equal(parseTerminalFrame('{"t":"ready","terminalId":""}'), null);
   assert.deepEqual(parseTerminalFrame('{"t":"data","d":"aGk="}'), { t: 'data', d: 'aGk=' });
   assert.deepEqual(parseTerminalFrame('{"t":"exit","code":130}'), { t: 'exit', code: 130 });
   assert.deepEqual(parseTerminalFrame('{"t":"error","message":"这台机器不支持终端"}'), {
@@ -78,7 +80,7 @@ test('状态机：连接 → 已连接 → 断线重连 → 次数用尽', () =>
   state = terminalReducer(state, { type: 'retrying', attempt: 1 });
   assert.equal(state.phase, 'reconnecting');
   assert.equal(state.attempt, 1);
-  state = terminalReducer(state, { type: 'data' });
+  state = terminalReducer(state, { type: 'ready' });
   assert.equal(state.phase, 'open');
   assert.equal(state.attempt, 0);
   state = terminalReducer(state, { type: 'closed' });
@@ -90,12 +92,12 @@ test('状态机：退出和 error 是终态，迟到的输出不会把它拽回�
   const exited = terminalReducer(open, { type: 'exit', code: 137 });
   assert.equal(exited.phase, 'exited');
   assert.equal(exited.exitCode, 137);
-  assert.equal(terminalReducer(exited, { type: 'data' }), exited);
+  assert.equal(terminalReducer(exited, { type: 'ready' }), exited);
 
   const failed = terminalReducer(open, { type: 'error', message: '这台机器不支持终端' });
   assert.equal(failed.phase, 'failed');
   assert.equal(failed.message, '这台机器不支持终端');
-  assert.equal(terminalReducer(failed, { type: 'data' }), failed);
+  assert.equal(terminalReducer(failed, { type: 'ready' }), failed);
 
   // 手动重连回到连接中，清掉上一局的退出码和原因
   const again = terminalReducer(exited, { type: 'connecting' });

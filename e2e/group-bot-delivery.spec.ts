@@ -100,6 +100,15 @@ for (const mode of ['direct', 'host'] as const) {
       expect(response.status()).toBe(201);
       const root = await response.json() as GroupPostDto;
       expect(root).toMatchObject({ author: { kind: 'user' }, body });
+      // A client that did not see this response can check or retry the same intent. Neither
+      // duplicate (even if concurrent) may create another thread, ACP prompt, or Bot reply.
+      const { clientMessageId } = response.request().postDataJSON() as { clientMessageId: string };
+      expect(typeof clientMessageId).toBe('string');
+      expect(clientMessageId.length).toBeGreaterThan(0);
+      expect(await get(`${api}/post-receipts/${encodeURIComponent(clientMessageId)}`)).toMatchObject({ postId: root.id });
+      for (const replay of await Promise.all([1, 2].map(() => json<GroupPostDto>(post(`${api}/posts`, { body, clientMessageId }))))) {
+        expect(replay.id).toBe(root.id);
+      }
       const chains = async () => (await get<{ chains: Chain[] }>(`${api}/chains`)).chains;
       await expect.poll(async () => (await chains()).filter((c) => c.thread.rootPostId === root.id && c.thread.status !== 'running').length,
         { message: '群调用链收尾', timeout: 30_000 }).toBe(1);
@@ -108,6 +117,7 @@ for (const mode of ['direct', 'host'] as const) {
       const [chain] = allChains;
       const { sessions } = await get<GroupViewDto>(api);
       const { posts } = await get<{ posts: GroupPostDto[] }>(`${api}/posts`);
+      expect(posts.filter((p) => p.author.kind === 'user').map((p) => p.id)).toEqual([root.id]);
       const replies = posts.filter((p) => p.author.kind === 'agent');
       console.log(`group ${mode}: POST=${response.status()} thread=${chain.thread.id}/${chain.thread.status} roles=${sessions.map((s) => s.role)} deliveries=${chain.deliveries.length} acp=${markCount('group')} replies=${replies.length}`);
       await page.screenshot({ path: info.outputPath('group.png') });

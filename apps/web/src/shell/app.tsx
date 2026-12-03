@@ -277,7 +277,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
   }, [canvas, projects]);
 
   // 内存里的会话流：先用画布投影的历史播种，之后只吃比它新的帧；断线重连后补帧并刷新画布。
-  const { live, seed, loadHistory, history, sync, retrySync, state: stream } = useLiveStream(refresh);
+  const { live, seed, loadHistory, history, sync, retrySync, state: stream, interrupted, reconnect } = useLiveStream(refresh);
 
   const seedRef = useRef(seed);
   seedRef.current = seed;
@@ -740,13 +740,16 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
           {sidebar(() => setSidebarOpen(false))}
         </Drawer>
       ) : null}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {interrupted ? <div data-testid="stream-status" role="status" className="absolute left-1/2 top-12 z-30 flex w-max max-w-[calc(100%-1rem)] -translate-x-1/2 items-center gap-3 rounded-control border border-hair bg-panel px-3 text-meta text-secondary shadow-lg">
+          <span>实时连接未就绪，记录可能不是最新</span>
+          <button type="button" onClick={reconnect} className="min-h-[44px] shrink-0 text-sage underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-ring">立即重连</button>
+        </div> : null}
         {!hasDocumentHeader ? <>
-        <ProjectBar project={project} view={view} stream={stream} onView={setView} projectNav={reopenTree} />
+        <ProjectBar project={project} view={view} onView={setView} projectNav={reopenTree} />
         <div className="lg:hidden">
           <ProjectHeader
             project={project}
-            stream={stream}
             view={view}
             onView={setView}
             onMenu={() => setSidebarOpen(true)}
@@ -846,7 +849,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
               live={live}
               history={history}
               onRetryHistory={(session) => void loadHistory(session)}
-              sync={sync}
+              sync={stream === 'open' ? sync : {}}
               onRetrySync={retrySync}
               onDerive={setDeriveFor}
               onOpen={openSession}

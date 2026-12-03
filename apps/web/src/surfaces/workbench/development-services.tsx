@@ -8,6 +8,7 @@ import { PreviewPanel } from '../../atoms/preview-panel.tsx';
 import { PreviewWorkflowAction } from '../../atoms/preview-workflow.tsx';
 import { Sheet } from '../../shell/dialog-shell.tsx';
 import { useNarrow } from '../../shell/device.ts';
+import { useOpenWorkspaceResource } from '../../atoms/workspace-resource-context.ts';
 
 interface ReferenceHandler { workspaceId: string | null; sessionId: string; defaultPort: number | null; append: (id: string, path?: string, note?: string) => void; feedback: (text: string) => void }
 interface ContextValue { open: boolean; setOpen: (open: boolean) => void; register: (handler: ReferenceHandler | null) => void; workspaceId?: string | null }
@@ -28,7 +29,7 @@ export function DevelopmentServicesButton({ onOpen, inPicker = false }: { onOpen
   return <button type="button" data-testid="development-services-trigger" aria-expanded={context.open} onClick={() => { context.setOpen(!context.open); onOpen?.(); }} onPointerDown={(event) => event.stopPropagation()} className={inPicker ? 'min-h-[44px] w-full border-b border-hair px-3 text-left text-sub text-link hover:bg-hover' : 'min-h-[44px] shrink-0 rounded-sm px-2 text-meta text-sage hover:bg-hover'}>开发服务</button>;
 }
 
-function ServiceRow({ service, workerId, workspaceId, current, onOpen, onReference, opening }: { service: DevelopmentService; workerId: string; workspaceId: string | null; current: boolean; opening: boolean; onOpen: (service: DevelopmentService) => void; onReference?: ReferenceHandler['append'] }) {
+function ServiceRow({ service, workerId, workspaceId, current, onOpen, onView, onReference, opening }: { service: DevelopmentService; workerId: string; workspaceId: string | null; current: boolean; opening: boolean; onOpen: (service: DevelopmentService) => void; onView?: () => void; onReference?: ReferenceHandler['append'] }) {
   const [expanded, setExpanded] = useState(false);
   const [checking, setChecking] = useState(false);
   const [result, setResult] = useState('');
@@ -51,7 +52,7 @@ function ServiceRow({ service, workerId, workspaceId, current, onOpen, onReferen
   }
   return <div className="mb-2 rounded border border-hair bg-card px-3 py-2" data-testid="development-service-row" data-service-id={service.id ?? ''}>
     <div className="flex min-w-0 items-start gap-2"><div className="min-w-0 flex-1"><p className="truncate text-sub font-semibold text-primary" title={labels.title}>{labels.title}</p><p className="text-meta text-tertiary">{labels.subtitle ? `${labels.subtitle} · ` : ''}已发现监听 · 页面响应未检查</p></div></div>
-    <div className="flex flex-wrap items-center gap-2">{workspaceId !== null && service.id && service.openable ? <button type="button" data-testid="development-service-open" data-service-id={service.id} disabled={opening} className="min-h-[44px] text-meta text-link disabled:opacity-50" onClick={() => onOpen(service)}>打开 ↗</button> : <span className="py-2 text-meta text-tertiary">当前连接暂不可打开</span>}{service.id ? <button type="button" data-testid="development-service-details" aria-expanded={expanded} className="min-h-[44px] text-meta text-link" onClick={() => setExpanded(!expanded)}>检查详情 {expanded ? '⌃' : '⌄'}</button> : null}</div>
+    <div className="flex flex-wrap items-center gap-2">{workspaceId !== null && service.id && service.openable ? <button type="button" data-testid="development-service-open" data-service-id={service.id} disabled={opening} className="min-h-[44px] text-meta text-link disabled:opacity-50" onClick={() => onOpen(service)}>打开 ↗</button> : <span className="py-2 text-meta text-tertiary">当前连接暂不可打开</span>}{onView ? <button type="button" data-testid="development-service-view-tab" className="min-h-[44px] text-meta text-link" onClick={onView}>在标签中查看</button> : null}{service.id ? <button type="button" data-testid="development-service-details" aria-expanded={expanded} className="min-h-[44px] text-meta text-link" onClick={() => setExpanded(!expanded)}>检查详情 {expanded ? '⌃' : '⌄'}</button> : null}</div>
     {expanded && service.id ? <div className="space-y-2 border-t border-hair pt-2"><label className="block text-meta text-secondary">页面路径（仅用于反馈）<input data-testid="development-service-feedback-path" value={path} onChange={(event) => setPath(event.target.value)} className="mt-1 min-h-[44px] w-full rounded border border-hair bg-panel px-2 text-body text-primary" /></label><button type="button" data-testid="development-service-check" className="min-h-[44px] text-meta text-link disabled:opacity-50" disabled={checking} onClick={() => void check()}>{checking ? '正在确认服务…' : '检查服务身份'}</button><p role="status" data-testid="development-service-check-result" className="text-meta text-secondary">{result || '可确认服务身份；不会检查页面响应。'}</p>{current && onReference ? <><label className="block text-meta text-secondary">复现说明<textarea data-testid="development-service-feedback-note" value={note} onChange={(event) => setNote(event.target.value)} className="mt-1 min-h-[64px] w-full rounded border border-hair bg-panel px-2 py-1 text-body text-primary" placeholder="发生了什么？" /></label>{previewFeedbackPath(path) === null ? <p role="alert" className="text-meta text-rust">请输入以单个 / 开头的页面路径，不要填写网址。</p> : null}<button type="button" data-testid="development-service-bring-to-chat" disabled={previewFeedbackPath(path) === null} className="min-h-[44px] text-meta text-link disabled:opacity-50" onClick={() => { const safe = previewFeedbackPath(path); if (safe === null) { setResult('请输入以单个 / 开头的页面路径。'); return; } onReference(service.id!, safe, note); }}>带回会话</button></> : null}</div> : null}
   </div>;
 }
@@ -66,6 +67,7 @@ function DevelopmentServicesPanel({ accountId, workspaceId, workspacePath, worke
   const [manualOpen, setManualOpen] = useState(false);
   const [legacyOpen, setLegacyOpen] = useState(false);
   const launch = useDevelopmentLaunch();
+  const openResource = useOpenWorkspaceResource();
   const workers = useQuery({ queryKey: ['development-services', accountId, 'workers'], queryFn: developmentServicesApi.workers, retry: false, staleTime: 0, refetchInterval: 15000 });
   const list = orderDevelopmentWorkers(workers.isError ? [] : workers.data?.workers ?? [], workerId);
   const details = useQueries({ queries: list.map((worker) => ({ queryKey: ['development-services', accountId, 'worker', worker.id], queryFn: () => developmentServicesApi.worker(worker.id), enabled: expanded.has(worker.id) && worker.state === 'online', retry: false, staleTime: 0, refetchInterval: expanded.has(worker.id) && worker.state === 'online' ? 15000 : false })) });
@@ -73,11 +75,12 @@ function DevelopmentServicesPanel({ accountId, workspaceId, workspacePath, worke
   const currentWorker = list[currentIndex];
   const currentDetail = details[currentIndex];
   const manualAvailable = !!workerId && currentWorker?.state === 'online' && !currentDetail?.isError && currentDetail?.data?.state === 'ready' && currentDetail.data.manualAvailable === true;
-  async function openService(service: DevelopmentService) {
+  async function openService(service: DevelopmentService, expectedWorkerId: string, expectedWorkspaceId: string) {
     if (!service.id || opening) return;
     setOpening(service.id); setNotice('');
     const request = launch(); const popup = request.popup;
-    try { const result = await developmentServicesApi.open(service.id); if (!request.active()) return; const url = result.state === 'ready' ? safePreviewUrl(result.url) : null; if (url && popup) popup.location.replace(url); else { popup?.close(); setNotice(result.state === 'pending' ? '服务正在准备，请稍后重新确认。' : url ? '浏览器阻止了打开新窗口。' : '服务地址暂不可用。'); } }
+    if (!popup) { setNotice('浏览器阻止了打开新窗口。'); setOpening(null); request.finish(); return; }
+    try { const { service: fresh } = await developmentServicesApi.service(service.id); if (!request.active()) return; if (fresh.id !== service.id || fresh.workerId !== expectedWorkerId || fresh.workspaceId !== expectedWorkspaceId || !fresh.openable) { popup.close(); setNotice('服务身份或打开权限已变化。'); return; } const result = await developmentServicesApi.open(service.id); if (!request.active()) return; const url = result.state === 'ready' ? safePreviewUrl(result.url) : null; if (url) popup.location.replace(url); else { popup.close(); setNotice(result.state === 'pending' ? '服务正在准备，请稍后重新确认。' : '服务地址暂不可用。'); } }
     catch { if (request.active()) { popup?.close(); setNotice('打开结果未确认，请重新查看服务状态后再操作。'); } }
     finally { if (request.active()) setOpening(null); request.finish(); }
   }
@@ -90,7 +93,7 @@ function DevelopmentServicesPanel({ accountId, workspaceId, workspacePath, worke
     catch { if (request.active()) { popup?.close(); setNotice('打开结果未确认，请查看服务状态后手动确认。'); } }
     finally { if (request.active()) setOpening(null); request.finish(); }
   }
-  const renderGroup = (group: DevelopmentGroup, id: string) => <div key={group.workspaceId ?? 'unassigned'} data-testid="development-services-group" data-workspace-id={group.workspaceId ?? ''} className="mb-3"><div className="mb-1 flex min-w-0 items-center gap-2 text-meta text-secondary"><span className="truncate" title={group.name}>{group.workspaceId === null ? '未归属工作目录' : group.name}</span>{id === workerId && group.workspaceId && group.workspaceId === workspaceId ? <span className="shrink-0 text-sage">当前工作目录</span> : null}</div>{group.services.length === 0 ? <p className="text-meta text-tertiary">没有发现开发服务。</p> : group.services.map((service, index) => <ServiceRow key={service.id ?? `${service.port}:${index}`} service={service} workerId={id} workspaceId={group.workspaceId} current={id === workerId && group.workspaceId === workspaceId} opening={!!opening} onOpen={openService} onReference={handler ? (serviceId, feedbackPath, note) => { handler.append(serviceId, feedbackPath, note); onClose(); } : undefined} />)}</div>;
+  const renderGroup = (group: DevelopmentGroup, id: string) => <div key={group.workspaceId ?? 'unassigned'} data-testid="development-services-group" data-workspace-id={group.workspaceId ?? ''} className="mb-3"><div className="mb-1 flex min-w-0 items-center gap-2 text-meta text-secondary"><span className="truncate" title={group.name}>{group.workspaceId === null ? '未归属工作目录' : group.name}</span>{id === workerId && group.workspaceId && group.workspaceId === workspaceId ? <span className="shrink-0 text-sage">当前工作目录</span> : null}</div>{group.services.length === 0 ? <p className="text-meta text-tertiary">没有发现开发服务。</p> : group.services.map((service, index) => <ServiceRow key={service.id ?? `${service.port}:${index}`} service={service} workerId={id} workspaceId={group.workspaceId} current={id === workerId && group.workspaceId === workspaceId} opening={!!opening} onOpen={(item) => { if (group.workspaceId) void openService(item, id, group.workspaceId); }} onView={openResource && service.id && group.workspaceId ? () => { openResource({ kind: 'web', source: { kind: 'service', workerId: id, workspaceId: group.workspaceId!, serviceId: service.id!, name: developmentServiceLabels(service).title, workspaceName: group.name, workerName: list.find((worker) => worker.id === id)?.name ?? id } }); onClose(); } : undefined} onReference={handler ? (serviceId, feedbackPath, note) => { handler.append(serviceId, feedbackPath, note); onClose(); } : undefined} />)}</div>;
   const currentGroups = currentDetail?.data?.groups ?? [];
   const own = currentGroups.find((group) => group.workspaceId === workspaceId && workspaceId);
   const otherOwn = currentGroups.filter((group) => group !== own);

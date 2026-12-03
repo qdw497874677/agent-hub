@@ -49,6 +49,34 @@ test('群聊存储往返：群 / 消息 seq / 对话 / 投递队列 / 常驻会�
   }
 });
 
+test('client post reservation is atomic, scoped, and survives reopening', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-grp-client-'));
+  try {
+    const path = join(dir, 'hub.db');
+    const a = openSqliteStore(path);
+    const b = openSqliteStore(path);
+    const post = (id: string, groupId = 'g1') => ({ id, groupId, threadId: null, round: 0, author: { kind: 'user' as const, id: 'alice', name: 'alice' }, body: 'hi', mentions: [], needsUser: false, createdAt: 1 });
+    const [one, two] = await Promise.all([
+      a.groups.admitClientPost(post('p1'), 'alice', 'key', 'hi'),
+      b.groups.admitClientPost(post('p2'), 'alice', 'key', 'different')
+    ]);
+    assert.equal(Number(one.created) + Number(two.created), 1);
+    assert.equal(one.post.id, two.post.id);
+    assert.equal(one.requestBody, two.requestBody);
+    const author = await a.groups.admitClientPost(post('p3'), 'bob', 'key', 'hi');
+    const group = await b.groups.admitClientPost(post('p4', 'g2'), 'alice', 'key', 'hi');
+    assert.ok(author.created && group.created);
+    a.close?.(); b.close?.();
+    const reopened = openSqliteStore(path);
+    assert.equal((await reopened.groups.clientPost('g1', 'alice', 'key'))?.id, one.post.id);
+    assert.equal((await reopened.groups.admitClientPost(post('p5'), 'alice', 'key', 'different')).requestBody, one.requestBody);
+    assert.equal(await reopened.groups.clientPost('g2', 'bob', 'key'), null);
+    reopened.close?.();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('群已读位置：未读不算自己发的；标已读只进不退；重开库还在', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hub-grp-read-'));
   try {

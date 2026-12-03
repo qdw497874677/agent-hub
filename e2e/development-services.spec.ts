@@ -209,3 +209,114 @@ test('未启用新监听端口时仍可发现服务但不能打开', async ({ pa
     await expect(current.getByTestId('development-service-open')).toHaveCount(0);
   } finally { await world.cleanup(); }
 });
+
+// Resource tabs use the real isolated Hub, Worker, ACP and listener fixture above.
+for (const width of [1440, 390]) {
+  test.describe(`网页标签 ${width}px`, () => {
+    test.use({ viewport: { width, height: 844 }, hasTouch: width < 640, isMobile: width < 640 });
+
+    test('普通链接与开发服务共用来源卡，只有主动外开才发起打开', async ({ page }, info) => {
+      const world = await fixture(page, info, true);
+      try {
+        const listener = await world.listener(world.pathA, '网页标签真实开发服务');
+        const detail = () => world.api<Detail>(`/api/development-services/workers/${world.a}`);
+        await expect.poll(async () => (await detail()).groups.find((g) => g.workspaceId === world.current.id)?.services.map((s) => s.port) ?? []).toEqual([listener.port]);
+        const service = (await detail()).groups.find((g) => g.workspaceId === world.current.id)!.services[0]!;
+        expect(service.id).toBeTruthy();
+        expect(service.openable).toBe(true);
+        const requests: { method: string; path: string }[] = [];
+        page.on('request', (request) => {
+          const url = new URL(request.url());
+          if (url.pathname.startsWith('/api/development-services/') || url.hostname === 'example.com') requests.push({ method: request.method(), path: url.hostname === 'example.com' ? 'external' : url.pathname });
+        });
+        const opens = () => requests.filter((r) => r.method === 'POST' && r.path === '/api/development-services/open').length;
+        const identity = `/api/development-services/services/${encodeURIComponent(service.id!)}`;
+        await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
+        const composer = page.getByRole('textbox', { name: '发送消息' });
+        await composer.fill('please-test-workspace-web-links');
+        await page.getByRole('button', { name: '发送', exact: true }).click();
+        const link = page.getByRole('link', { name: '普通网页', exact: true });
+        await expect(link).toBeVisible();
+        await link.click();
+        const resource = page.getByTestId('workspace-resource-view');
+        const card = resource.getByTestId('workspace-web-document');
+        await expect(card).toBeVisible();
+        await expect(card).toContainText('example.com');
+        await expect(card).toContainText('不会加载网页正文');
+        await expect(card.getByTestId('workspace-web-link-open')).toHaveAttribute('href', 'https://example.com/path?token=WORKSPACE_WEB_SECRET#fragment');
+        expect(requests.filter((r) => r.path === 'external')).toHaveLength(0);
+        expect(opens()).toBe(0);
+        expect(await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }))).not.toContain('WORKSPACE_WEB_SECRET');
+        await page.screenshot({ path: info.outputPath(`workspace-web-${width}.png`) });
+        await page.getByTestId('workspace-resource-back').click();
+        const panel = await openDevelopmentServices(page);
+        const group = panel.getByTestId('development-services-current').locator(`[data-testid="development-services-group"][data-workspace-id="${world.current.id}"]`);
+        await expect(group).toContainText(`端口 ${listener.port}`);
+        const initialChecks = requests.filter((r) => r.method === 'GET' && r.path === identity).length;
+        await group.getByTestId('development-service-view-tab').click();
+        await expect(card).toBeVisible();
+        await expect(card).toContainText('开发服务');
+        await expect(card).toContainText('页面响应未检查');
+        await expect(card).toContainText('不加载服务页面正文');
+        await expect.poll(() => requests.filter((r) => r.method === 'GET' && r.path === identity).length).toBe(initialChecks + 1);
+        expect(opens()).toBe(0);
+        await page.screenshot({ path: info.outputPath(`workspace-service-${width}.png`) });
+        const popupPromise = page.waitForEvent('popup');
+        await card.getByTestId('workspace-web-service-open').click();
+        const popup = await popupPromise;
+        await expect(popup.getByText('网页标签真实开发服务')).toBeVisible();
+        expect(opens()).toBe(1);
+        expect(requests.filter((r) => r.method === 'GET' && r.path === identity)).toHaveLength(initialChecks + 2);
+        const openedUrl = popup.url();
+        await popup.close();
+        const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
+        expect(storage).not.toContain('WORKSPACE_WEB_SECRET');
+        expect(storage).not.toContain(openedUrl);
+        await page.getByTestId('workspace-resource-back').click();
+        expect((await fetch(`http://127.0.0.1:${listener.port}`)).status).toBe(200);
+        expect(opens()).toBe(1);
+
+        // Reopen the existing card, then replace the listener at the same port.
+        const again = await openDevelopmentServices(page);
+        await again.getByTestId('development-services-current').getByTestId('development-service-view-tab').click();
+        await expect(card.getByTestId('workspace-web-service-open')).toBeEnabled();
+        await listener.stop();
+        const replacement = await world.listener(world.pathA, '不得打开替代服务', listener.port);
+        const stalePopupPromise = page.waitForEvent('popup');
+        await card.getByTestId('workspace-web-service-open').click();
+        const stalePopup = await stalePopupPromise;
+        await expect(card).toContainText(/身份或打开权限已变化|打开结果未确认/);
+        await expect.poll(() => stalePopup.isClosed()).toBe(true);
+        expect(opens()).toBe(1);
+        await page.getByTestId('workspace-resource-back').click();
+        expect((await fetch(`http://127.0.0.1:${replacement.port}`)).status).toBe(200);
+      } finally { await world.cleanup(); }
+    });
+
+    test('有身份但不可外开的服务可查看，不能自动或手动打开', async ({ page }, info) => {
+      const world = await fixture(page, info, false);
+      try {
+        const listener = await world.listener(world.pathA, '不可外开的真实服务');
+        const detail = () => world.api<Detail>(`/api/development-services/workers/${world.a}`);
+        await expect.poll(async () => (await detail()).groups.find((g) => g.workspaceId === world.current.id)?.services.map((s) => s.port) ?? []).toEqual([listener.port]);
+        const service = (await detail()).groups.find((g) => g.workspaceId === world.current.id)!.services[0]!;
+        expect(service.id).toBeTruthy();
+        expect(service.openable).toBe(false);
+        const requests: { method: string; path: string }[] = [];
+        page.on('request', (request) => { const path = new URL(request.url()).pathname; if (path.startsWith('/api/development-services/')) requests.push({ method: request.method(), path }); });
+        await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
+        const panel = await openDevelopmentServices(page);
+        const current = panel.getByTestId('development-services-current');
+        await expect(current.getByTestId('development-service-open')).toHaveCount(0);
+        await current.getByTestId('development-service-view-tab').click();
+        const card = page.getByTestId('workspace-resource-view').getByTestId('workspace-web-document');
+        await expect(card).toContainText('服务不可用或暂不支持外开');
+        await expect(card.getByTestId('workspace-web-service-open')).toBeDisabled();
+        expect(requests.filter((r) => r.method === 'GET' && r.path === `/api/development-services/services/${encodeURIComponent(service.id!)}`)).toHaveLength(1);
+        expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0);
+        await page.getByTestId('workspace-resource-back').click();
+        expect((await fetch(`http://127.0.0.1:${listener.port}`)).status).toBe(200);
+      } finally { await world.cleanup(); }
+    });
+  });
+}

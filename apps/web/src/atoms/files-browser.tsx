@@ -10,6 +10,7 @@ import { ReviewEditor, ReviewPanel, useReview } from './review-panel.tsx';
 import type { ReviewDraftDto, ReviewNoteDto } from '../shell/api/files.ts';
 import { useAccount } from '../shell/auth.tsx';
 import { readChangesPosition, storeChangesPosition } from './session-tabs.ts';
+import { useOpenWorkspaceResource } from './workspace-resource-context.ts';
 import { Dropdown, MenuItem } from './chat-blocks.tsx';
 import type { PullRequestDto } from '../shell/api/git.ts';
 
@@ -24,7 +25,7 @@ import type { PullRequestDto } from '../shell/api/git.ts';
  * - 不缓存（决定 8）：机器不在线就如实显示「机器离线」。
  */
 type Base = string; // 'session' | 'head' | 'branch' | 'turn' | 'turn:<n>'
-type Opened = { path: string; confirmed: boolean; diff: boolean; line?: number | null; member?: string | null; review?: ReviewNoteDto; nonce?: number };
+type Opened = { path: string; confirmed: boolean; diff: boolean; sensitive?: boolean; consentId?: number; line?: number | null; member?: string | null; review?: ReviewNoteDto; nonce?: number };
 /** 刚看过的文件：从全屏回到列表时高亮它、把焦点还给它（TAB 的顺序不被打乱）。 */
 type LastRead = { path: string; member: string | null };
 /** 从对话里的工具路径跳过来：打开这个文件，知道行号就滚到那一行。nonce 变了就再跳一次。 */
@@ -32,7 +33,9 @@ export type Reveal = { path: string; line: number | null; nonce: number };
 /** A new object represents a user navigation, even when clicking the same link again. */
 export type ChangesJump = { base: string };
 
-const fresh = FILES_QUERY;
+const fresh = { ...FILES_QUERY, networkMode: 'always' } as const;
+let nextConsentId = 0;
+const sensitivePath = (path: string) => /^(?:\.env(?:\..*)?|id_rsa.*|id_ed25519.*|.*\.(?:pem|key|p12))$/i.test(path.split('/').pop() ?? '');
 
 function problem(error: unknown): string {
   if (error instanceof RequestFailed) return filesErrorText(error.status, error.detail.message);
@@ -89,6 +92,7 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
   const viewportWide = useWide();
   const wide = viewportWide && !compact;
   const accountId = useAccount()?.id ?? null;
+  const openResource = useOpenWorkspaceResource();
   const review = useReview(sessionId, accountId, tab === 'changes');
   const [restored] = useState(() => tab === 'changes' ? readChangesPosition(sessionId) : null);
   const [base, setBase] = useState<Base>(restored?.base ?? 'session');
@@ -96,6 +100,10 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
   const [opened, setOpened] = useState<Opened | null>(() => restored?.file ? { ...restored.file, confirmed: false, diff: true } : null);
   const [lastRead, setLastRead] = useState<LastRead | null>(restored?.file ?? null);
   const [showSensitive, setShowSensitive] = useState(false);
+  const [watchState, setWatchState] = useState<'connecting' | 'ready' | 'stale'>('connecting');
+  const [watchAttempt, setWatchAttempt] = useState(0);
+  const [authorityFailed, setAuthorityFailed] = useState(false);
+  const [visible, setVisible] = useState(() => typeof document === 'undefined' || !document.hidden);
   const [query, setQuery] = useState('');
   const [sourceTab, setSourceTab] = useState<'changes' | 'pr'>('changes');
   const sourceMenuRef = useRef<HTMLButtonElement>(null);
@@ -134,12 +142,13 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
 
   useEffect(() => {
     if (!reveal) return;
-    const sensitive = /(^|\/)(\.env|id_rsa|id_ed25519)|\.(pem|key|p12)$/.test(reveal.path);
-    if (sensitive && !window.confirm(`「${reveal.path}」可能含密钥或凭据。确定要打开吗？（会记入审计）`)) return;
+    const sensitive = sensitivePath(reveal.path);
+    const confirmed = sensitive && watchState === 'ready' && window.confirm(`「${reveal.path}」可能含密钥或凭据。确定要打开吗？（会记入审计）`);
+    if (sensitive && watchState === 'ready' && !confirmed) return;
     setQuery('');
     setExpanded((current) => new Set([...current, ...crumbs(reveal.path).slice(0, -1).map((c) => c.path)]));
     setLastRead({ path: reveal.path, member });
-    setOpened({ path: reveal.path, confirmed: sensitive, diff: false, line: reveal.line });
+    setOpened({ path: reveal.path, confirmed, sensitive, consentId: confirmed ? ++nextConsentId : undefined, diff: false, line: reveal.line });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal?.nonce]);
 
@@ -155,7 +164,7 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
     }))
   });
   const turns = useQuery({ ...fresh, enabled: tab === 'changes', queryKey: keys.turns(), queryFn: () => filesApi.turns(sessionId, member) });
-  const context = useQuery({ queryKey: keys.context(), queryFn: () => filesApi.context(sessionId, member), staleTime: 15_000 });
+  const context = useQuery({ queryKey: [...keys.context(), accountId, sessionId, member], queryFn: () => filesApi.context(sessionId, member), staleTime: 15_000, networkMode: 'always' });
   const others = context.data?.otherProjectSessions ?? 0;
   const found = useQuery({ ...fresh, enabled: query.trim() !== '', queryKey: keys.find(query.trim()), queryFn: () => filesApi.find(sessionId, query.trim(), member) });
 
@@ -174,8 +183,21 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
   const paths = useMemo(() => watchPaths(expanded, opened?.path ?? null), [expanded, opened?.path]);
   const pathsKey = paths.join('\n');
   const subscribed = useRef(false);
+  const recoveryNeeded = useRef(false);
   useEffect(() => {
-    if (typeof EventSource === 'undefined') return;
+    const onVisibility = () => setVisible(!document.hidden);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
+  useEffect(() => {
+    const revoke = () => setOpened((current) => current?.confirmed ? { ...current, confirmed: false, sensitive: true, consentId: undefined } : current);
+    setWatchState('connecting');
+    if (!visible || typeof EventSource === 'undefined') {
+      recoveryNeeded.current = true;
+      revoke();
+      setWatchState('stale');
+      return;
+    }
     // 事件源仍按会话订阅（服务端只知道会话的 cwd），但失效前缀必须跟查询 key 的归属一致：
     // 目录维度的缓存按工作目录存，只失效 sessionId 前缀会让实时更新悄悄失效。
     const keys = filesKeys(workspaceId, sessionId);
@@ -186,25 +208,49 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
         void client.invalidateQueries({ queryKey: prefix }, options);
       }
     };
-    let first = true;
     let source: EventSource | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let disposed = false;
+    let sequence = 0;
+    const invalidate = () => { sequence++; recoveryNeeded.current = true; revoke(); setWatchState('stale'); };
     const connect = () => {
       if (disposed) return;
-      source = new EventSource(filesApi.eventsUrl(sessionId, paths, member));
-      source.addEventListener('ready', () => {
-        if (!first) invalidateAll({ cancelRefetch: false });
+      const currentSource = new EventSource(filesApi.eventsUrl(sessionId, paths, member));
+      source = currentSource;
+      const current = () => !disposed && source === currentSource;
+      currentSource.addEventListener('ready', () => {
+        if (!current()) return;
+        const readySequence = ++sequence;
+        setWatchState('connecting');
+        // A live subscription is not authorization to display old sensitive data.
+        // Verify this session/member after the subscription before re-enabling reads.
+        void filesApi.context(sessionId, member).then((result) => {
+          if (!current() || sequence !== readySequence) return;
+          if (result.sessionId !== sessionId || !result.root || (result.group && (!member || result.member !== member || !result.group.members.some((item) => item.workspaceId === member && item.state === 'ready')))) {
+            setAuthorityFailed(true);
+            invalidate();
+            return;
+          }
+          setAuthorityFailed(false);
+          if (recoveryNeeded.current) {
+            invalidateAll({ cancelRefetch: false });
+            recoveryNeeded.current = false;
+          }
+          setWatchState('ready');
+        }, () => { if (current() && sequence === readySequence) { setAuthorityFailed(true); invalidate(); } });
         // 换订阅（展开/返回）时旧连接已断、新连接未就绪，中间的改动会漏：补拉一次被盯的目录。
         // 返回时列表往往已经在读旧目录，不取消的话这次补拉会被丢掉。
-        else if (subscribed.current) void client.invalidateQueries({ predicate: (q) => { const k = q.queryKey as unknown[]; return inScope(k) && k[2] === 'list' && paths.includes(String(k[3])); } }, filesRefetch('list'));
-        first = false;
+        if (subscribed.current) void client.invalidateQueries({ predicate: (q) => { const k = q.queryKey as unknown[]; return inScope(k) && k[2] === 'list' && paths.includes(String(k[3])); } }, filesRefetch('list'));
         subscribed.current = true;
       });
-      source.addEventListener('changed', (message) => {
+      currentSource.addEventListener('changed', (message) => {
+        if (!current()) return;
         const notice = JSON.parse((message as MessageEvent<string>).data) as { paths: string[]; reset?: boolean };
         if (notice.reset) {
-          invalidateAll({ cancelRefetch: false });
+          invalidate();
+          source = null;
+          currentSource.close();
+          timer = setTimeout(connect, 3000);
           return;
         }
         const touched = (q: { queryKey: readonly unknown[] }, kinds: readonly string[]) => {
@@ -217,28 +263,41 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
         void client.invalidateQueries({ predicate: (q) => touched(q, ['list']) }, filesRefetch('list'));
         void client.invalidateQueries({ predicate: (q) => touched(q, ['read', 'diff', 'changes']) }, filesRefetch('diff'));
       });
-      source.addEventListener('error', () => {
-        if (source?.readyState !== EventSource.CLOSED) return;
-        source.close();
+      currentSource.addEventListener('error', () => {
+        if (!current()) return;
+        invalidate();
+        source = null;
+        currentSource.close();
         timer = setTimeout(connect, 3000);
       });
     };
     connect();
     return () => {
       disposed = true;
+      sequence++;
       clearTimeout(timer);
       source?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, workspaceId, member, pathsKey, client]);
+  }, [sessionId, workspaceId, member, pathsKey, client, visible, watchAttempt]);
 
   const open = (entry: { path: string; sensitive?: boolean; member?: string | null }, diff = false) => {
-    if (entry.sensitive && !window.confirm(`「${entry.path}」可能含密钥或凭据。确定要打开吗？（会记入审计）`)) return;
+    const sensitive = !diff && (entry.sensitive || sensitivePath(entry.path));
+    const confirmed = Boolean(sensitive && watchState === 'ready' && window.confirm(`「${entry.path}」可能含密钥或凭据。确定要打开吗？（会记入审计）`));
+    if (sensitive && watchState === 'ready' && !confirmed) return;
     setLastRead({ path: entry.path, member: entry.member ?? null });
-    setOpened({ path: entry.path, confirmed: Boolean(entry.sensitive), diff, member: entry.member ?? null });
+    setOpened({ path: entry.path, confirmed, sensitive, consentId: confirmed ? ++nextConsentId : undefined, diff, member: entry.member ?? null });
   };
   const activeMember = opened?.review ? opened.member ?? null : opened?.member ?? member;
   const activeKeys = filesKeys(activeMember ?? workspaceId, sessionId);
+  const origin = context.isSuccess ? context.data : undefined;
+  const canOpenTab = !authorityFailed && watchState === 'ready' && origin?.root && origin.sessionId === sessionId && activeMember === member && (
+    origin.group ? member !== null && origin.member === member && member === workspaceId && origin.group.members.some((item) => item.workspaceId === member && item.state === 'ready')
+      : member === null
+  );
+  const openFileTab = canOpenTab && workspaceId && openResource && opened && !opened.diff
+    ? () => openResource({ kind: 'file', sessionId, workspaceId, member, path: opened.path, line: opened.line ?? null })
+    : undefined;
   const toggle = (path: string) =>
     setExpanded((current) => {
       const next = new Set(current);
@@ -378,6 +437,10 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
       ) : null}
       <div className={`${tab === 'changes' && sourceControl && sourceTab === 'pr' ? 'hidden' : 'flex'} min-h-0 flex-1 flex-col`}>
       {switcher ? <div className="shrink-0 border-b border-hair px-3 py-1.5">{switcher}</div> : null}
+      {watchState !== 'ready' ? <div role="status" data-testid="files-watch-stale" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-hair bg-panel px-3 py-1 text-sub text-warning">
+        <span className="min-w-0 flex-1">文件变动暂未同步</span>
+        <button type="button" data-testid="files-watch-reconnect" onClick={() => setWatchAttempt((n) => n + 1)} className="min-h-[44px] rounded-md px-2 text-link hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">重新连接</button>
+      </div> : null}
       {others > 0 ? (
         <p data-testid="files-other-projects" className="shrink-0 border-b border-hair px-3 py-1 text-meta text-rust">
           ⚠ 其他项目有 {others} 个会话也在这个工作目录里干活，这里的改动可能不全是本会话的
@@ -410,7 +473,7 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
                     return (
                       <button key={p} aria-current={m.on ? 'true' : undefined} data-last-read={m.last ? 'true' : undefined}
                         className={`flex min-h-8 w-full items-center rounded-md px-3 text-left font-mono text-sub transition-colors [scroll-margin-block:8px] hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] ${m.on ? 'bg-selected text-primary' : 'text-secondary'}`}
-                        onClick={() => open({ path: p, sensitive: /(^|\/)(\.env|id_rsa|id_ed25519)|\.(pem|key|p12)$/.test(p) })}>
+                        onClick={() => open({ path: p, sensitive: sensitivePath(p) })}>
                         <span className="min-w-0 truncate">{p}</span>
                       </button>
                     );
@@ -537,7 +600,10 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
         <main ref={mainRef} className={`min-w-0 flex-1 overflow-auto ${wide || reading ? '' : 'hidden'}`}>
           {opened ? (
             opened.diff ? <DiffView sessionId={sessionId} member={activeMember} needsMember={members.length > 1 && activeMember === null} keys={activeKeys} path={opened.path} base={base} scope={scope} wide={wide} root={root} onQuote={onQuote} onBack={back} reviewNote={opened.review} revealNonce={opened.nonce} onReviewSaved={() => { void review.refresh(); }} /> :
-            <FileView sessionId={sessionId} member={activeMember} keys={activeKeys} opened={opened} wide={wide} root={root} onBack={back} onCrumb={(p) => { setExpanded((s) => new Set([...s, ...crumbs(p).map((c) => c.path)])); setOpened(null); }} />
+            <FileView sessionId={sessionId} member={activeMember} keys={activeKeys} opened={opened} wide={wide} root={root} onBack={back} onOpenTab={openFileTab} authorityFailed={authorityFailed} verified={watchState === 'ready' && visible && activeMember === member} onConfirm={() => {
+              if (watchState !== 'ready' || !visible || activeMember !== member || !window.confirm(`「${opened.path}」可能含密钥或凭据。确定要打开吗？（会记入审计）`)) return;
+              setOpened((current) => current === opened ? { ...current, confirmed: true, consentId: ++nextConsentId } : current);
+            }} onCrumb={(p) => { setExpanded((s) => new Set([...s, ...crumbs(p).map((c) => c.path)])); setOpened(null); }} />
           ) : (
             <div className="flex flex-col gap-1 p-6" data-testid="reader-empty">
               <p className="text-sub text-secondary">{tab === 'changes' ? '选一个改动看' : '选一个文件看'}</p>
@@ -604,7 +670,7 @@ function RootPath({ root, wide }: { root: string | undefined; wide: boolean }) {
  * 桌面每一段仍可点回目录；手机放不下面包屑，直接给整条路径，并在下面一行说明根在哪。
  * 看 diff 时再补一行「范围」：正文自己说清在比哪两个东西，不靠列表标题的记忆。
  */
-function PathBar({ path, root, wide, download, size, range, onCrumb, onBack }: {
+function PathBar({ path, root, wide, download, size, range, onCrumb, onBack, onOpenTab }: {
   path: string;
   root: string | undefined;
   wide: boolean;
@@ -613,6 +679,7 @@ function PathBar({ path, root, wide, download, size, range, onCrumb, onBack }: {
   range?: CompareScope | null;
   onCrumb?: (p: string) => void;
   onBack?: () => void;
+  onOpenTab?: () => void;
 }) {
   const trail = crumbs(path).slice(1);
   return (
@@ -640,6 +707,7 @@ function PathBar({ path, root, wide, download, size, range, onCrumb, onBack }: {
         )}
         <span className="ml-auto flex shrink-0 items-center gap-3 text-meta text-tertiary">
           {size !== undefined ? <span className="font-mono">{humanSize(size)}</span> : null}
+          {onOpenTab ? <button type="button" onClick={onOpenTab} className="min-h-8 rounded-md px-2 text-link hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]" data-testid="file-open-tab">在标签中打开</button> : null}
           {download ? <a href={download} download className="inline-flex min-h-8 items-center rounded-md px-2 text-link hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]" data-testid="file-download">下载</a> : null}
         </span>
       </div>
@@ -657,18 +725,21 @@ function PathBar({ path, root, wide, download, size, range, onCrumb, onBack }: {
   );
 }
 
-function FileView({ sessionId, member, keys, opened, wide, root, onBack, onCrumb }: { sessionId: string; member: string | null; keys: FilesKeys; opened: Opened; wide: boolean; root: string | undefined; onBack: () => void; onCrumb: (p: string) => void }) {
-  const file = useQuery({ ...fresh, queryKey: keys.read(opened.path, opened.confirmed), queryFn: () => filesApi.read(sessionId, opened.path, opened.confirmed, member) });
-  const data = shown(file);
+function FileView({ sessionId, member, keys, opened, wide, root, onBack, onCrumb, onOpenTab, verified, authorityFailed, onConfirm }: { sessionId: string; member: string | null; keys: FilesKeys; opened: Opened; wide: boolean; root: string | undefined; onBack: () => void; onCrumb: (p: string) => void; onOpenTab?: () => void; verified: boolean; authorityFailed: boolean; onConfirm: () => void }) {
+  const sensitive = opened.sensitive || sensitivePath(opened.path);
+  const eligible = !authorityFailed && (!sensitive || (verified && opened.confirmed && opened.consentId !== undefined));
+  const file = useQuery({ ...fresh, staleTime: sensitive ? Infinity : fresh.staleTime, enabled: eligible, queryKey: sensitive ? [...keys.read(opened.path, true), sessionId, member, opened.consentId] : keys.read(opened.path, false), queryFn: () => filesApi.read(sessionId, opened.path, sensitive && opened.confirmed, member) });
+  const data = eligible ? shown(file) : undefined;
   const text = useMemo(() => (data && !data.binary ? decodeText(data.data) : null), [data]);
-  const [html, setHtml] = useState<string | null>(null);
+  const [highlighted, setHighlighted] = useState<{ text: string; path: string; html: string } | null>(null);
+  const html = highlighted?.text === text && highlighted.path === opened.path ? highlighted.html : null;
   useEffect(() => {
-    setHtml(null);
+    setHighlighted(null);
     const lang = languageOf(opened.path);
     if (text === null || !lang || text.length > 300_000) return;
     let live = true;
     // Shiki 按需加载语言 / 主题：首次打开某种语言才下载它的语法
-    void import('shiki').then(({ codeToHtml }) => codeToHtml(text, { lang, theme: currentTheme() === 'light' ? 'github-light' : 'github-dark-default' })).then((h) => live && setHtml(h), () => undefined);
+    void import('shiki').then(({ codeToHtml }) => codeToHtml(text, { lang, theme: currentTheme() === 'light' ? 'github-light' : 'github-dark-default' })).then((h) => live && setHighlighted({ text, path: opened.path, html: h }), () => undefined);
     return () => { live = false; };
   }, [text, opened.path]);
   const content = useRef<HTMLDivElement>(null);
@@ -684,9 +755,10 @@ function FileView({ sessionId, member, keys, opened, wide, root, onBack, onCrumb
   }, [line, text, html]);
   return (
     <div className="flex min-h-full flex-col">
-      <PathBar path={opened.path} root={root} wide={wide} size={data?.size} download={filesApi.downloadUrl(sessionId, opened.path, opened.confirmed, member)} onCrumb={onCrumb} onBack={onBack} />
-      {file.isPending ? <p className="p-4 text-meta text-tertiary">读取中…</p> : null}
-      {file.error ? <p className="p-4 text-sub text-rust" data-testid="files-error">{problem(file.error)}</p> : null}
+      <PathBar path={opened.path} root={root} wide={wide} size={data?.size} download={eligible ? filesApi.downloadUrl(sessionId, opened.path, opened.confirmed, member) : undefined} onCrumb={onCrumb} onBack={onBack} onOpenTab={data ? onOpenTab : undefined} />
+      {!eligible ? <div className="p-4 text-sub text-secondary"><p>{authorityFailed ? '无法验证文件访问权限，内容已隐藏。' : verified ? '此敏感文件需要重新确认才能查看。' : '连接尚未验证，敏感文件已隐藏。'}</p>{!authorityFailed && verified && sensitive ? <button type="button" onClick={onConfirm} className="mt-2 min-h-[44px] rounded-md border border-hair px-3 text-link focus-visible:outline-2 focus-visible:outline-ring">打开敏感文件</button> : null}</div> : null}
+      {eligible && file.isPending ? <p className="p-4 text-meta text-tertiary">读取中…</p> : null}
+      {eligible && file.error ? <p className="p-4 text-sub text-rust" data-testid="files-error">{problem(file.error)}</p> : null}
       {data?.binary ? <p className="p-4 text-sub text-tertiary">二进制文件，不预览——可以下载</p> : null}
       {data?.truncated ? <Notice tone="warning" className="px-3 pt-2">文件超过 1 MB，只显示前 1 MB</Notice> : null}
       {text !== null ? (
