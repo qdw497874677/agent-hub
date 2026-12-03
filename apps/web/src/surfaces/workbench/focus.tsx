@@ -34,7 +34,7 @@ import { sessionCommands } from '../../atoms/commands.ts';
 import { useIsFetching, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FILES_QUERY, shown } from '../../atoms/files-core.ts';
 import { filesInvalidationKeys, filesKeys, gitKeys, sessionKeys, taskKeys } from '../../shell/query-keys.ts';
-import { filesApi } from '../../shell/api.ts';
+import { deliveryApi, filesApi } from '../../shell/api.ts';
 import { FilesBrowser, type ChangesJump, type Reveal } from '../../atoms/files-browser.tsx';
 import { appendRef } from '../../atoms/diff-selection.ts';
 import { GitDialog, PullRequestChips } from './git-dialog.tsx';
@@ -318,6 +318,16 @@ export function FocusView({
     const quoted = message.split('\n').map((line) => `> ${line}`).join('\n');
     const base = draftRef.current;
     const text = base + (base === '' ? '' : base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n') + quoted + '\n';
+    draftRef.current = text;
+    onDraftChange(text);
+    setTab('chat');
+    quoteSeq.current += 1;
+    setQuote({ text, nonce: quoteSeq.current, focus: !window.matchMedia('(any-pointer: coarse)').matches });
+  };
+  // 撤回的排队消息放回输入框：草稿里已有字就接在后面，不覆盖。
+  const restoreToChat = (message: string) => {
+    const base = draftRef.current;
+    const text = base.trim() === '' ? message : base + (base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n') + message;
     draftRef.current = text;
     onDraftChange(text);
     setTab('chat');
@@ -682,6 +692,33 @@ export function FocusView({
     [timelineBlocks, settings.tools, settings.thinking, turnRunning]
   );
   const promptSeqs = timelineBlocks.filter((b) => b.kind === 'prompt').map((b) => b.seq);
+  /**
+   * Alt+↑（t3code 的「编辑排队消息」）：在输入框里按，撤回最后一条还没发出去的排队消息并放回输入框。
+   * 没有可撤回的就不拦，按键照常。
+   */
+  const withdrawLatest = useRef<(() => boolean) | null>(null);
+  withdrawLatest.current = () => {
+    const held = [...deliveriesBySeq.values()].filter((d) => d.state === 'queued' && d.attempt === 0).sort((a, b) => b.seq - a.seq)[0];
+    if (!held) return false;
+    const block = timelineBlocks.find((b) => b.kind === 'prompt' && b.seq === held.seq);
+    const text = block && 'text' in block && typeof block.text === 'string' ? block.text : '';
+    void deliveryApi.cancel(session.id, held.id).then(() => {
+      if (text.trim() !== '') restoreToChat(text);
+    }, () => {}).finally(() => {
+      void queries.invalidateQueries({ queryKey: ['deliveries', session.id] });
+    });
+    return true;
+  };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'ArrowUp' || !event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.defaultPrevented || event.isComposing) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (!target?.closest('[data-testid="composer-editor"]') || !viewRef.current?.contains(target)) return;
+      if (withdrawLatest.current?.()) event.preventDefault();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
   /** 问话 seq 之前那一轮（上一句问话开头的那轮）。 */
   const badgeBefore = (seq: number) => {
     const i = promptSeqs.indexOf(seq);
@@ -1301,7 +1338,7 @@ export function FocusView({
               <p className="text-meta text-tertiary">这条会话还没有说话。在下面写一句，交给 {agentLabel}。</p>
             ) : null : (
               <FileLinksContext.Provider value={fileLinks}>
-                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds }}>
+                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds, onWithdrawn: restoreToChat }}>
                   {timelineItems.map((item) => {
                     const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false, onRewind: (() => void) | null = null) => (
                       <ChatBlock

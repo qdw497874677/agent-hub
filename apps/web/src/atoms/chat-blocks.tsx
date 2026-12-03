@@ -1075,7 +1075,7 @@ export function ChatBlock({
         {/* 气泡单独一行；下面只有这一行：左边是投递状态（已排队 · 撤回），右边是时间 + 操作（桌面悬停显示，手机常驻）。
             这一行的高度固定（细指针 28px、触屏 44px），气泡本身不受影响，所以发送中 / 已排队 / 已送达之间都不跳位。 */}
         <div data-testid="msg-meta" className={`relative flex w-full min-w-0 flex-wrap items-center justify-end gap-x-2 ${quotable || onRewind ? 'min-h-7 [@media(any-pointer:coarse)]:min-h-11' : ''}`}>
-          <DeliveryNote seq={block.seq} />
+          <DeliveryNote seq={block.seq} text={provenance.kind === 'ordinary' ? block.text : undefined} />
           {actions}
         </div>
       </div>
