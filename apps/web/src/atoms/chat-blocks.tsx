@@ -957,7 +957,8 @@ export function ChatBlock({
   recovered = false,
   stale = false,
   searchOpen = false,
-  onQuoteMessage
+  onQuoteMessage,
+  onRewind = null
 }: {
   block: Block;
   sessionId: string;
@@ -977,6 +978,8 @@ export function ChatBlock({
   /** 搜索时开放工具输出，退出后恢复用户的展开状态。 */
   searchOpen?: boolean;
   onQuoteMessage?: (text: string) => void;
+  /** 用户消息的「从这里重来」：并进气泡下面那一处消息操作，不再单独一个「⋯」。 */
+  onRewind?: (() => void) | null;
 }) {
   if (block.kind === 'subagent') {
     const label = block.agent ?? '子代理';
@@ -1029,9 +1032,10 @@ export function ChatBlock({
     const images = block.attachments.filter((item) => item.kind === 'image');
     const others = block.attachments.filter((item) => item.kind !== 'image');
     const provenance = projectMessage(block);
-    const actions = onQuoteMessage && !queued && provenance.kind === 'ordinary' && block.text.trim() ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} /> : null;
+    // 气泡单独一行；状态和操作在气泡下面同一行（t3code）。排队 / 发送 / 已送达三种状态行高不变，气泡不会跳。
+    const actions = onQuoteMessage && provenance.kind === 'ordinary' && block.text.trim() ? <MessageActions inline key={sessionId} text={block.text} onQuote={onQuoteMessage} onRewind={onRewind} /> : null;
     return (
-      <div className={`group/message relative flex min-w-0 flex-col items-end gap-1.5 ${actions ? messageActionReserve : ''}`} data-testid="msg-user">
+      <div className="group/message relative flex min-w-0 flex-col items-end gap-1.5" data-testid="msg-user">
         {block.handoff ? <HandoffBar handoff={block.handoff} /> : null}
         {showAuthor && provenance.kind === 'ordinary' ? <AuthorTag author={block.author} /> : null}
         {images.length > 0 ? (
@@ -1064,8 +1068,10 @@ export function ChatBlock({
             <UserPromptWithServices text={block.text} sessionId={sessionId} />
           </div>
         ) : null}
-        {actions}
-        <DeliveryNote seq={block.seq} />
+        <div className={`flex w-full min-w-0 flex-wrap items-center justify-end gap-x-2 ${actions ? 'min-h-7 [@media(any-pointer:coarse)]:!min-h-[44px]' : ''}`} data-testid="msg-meta">
+          <DeliveryNote seq={block.seq} />
+          {actions}
+        </div>
       </div>
     );
   }

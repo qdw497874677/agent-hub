@@ -60,7 +60,7 @@ export function DeliveryNote({ seq }: { seq: number }) {
   const [error, setError] = useState<string | null>(null);
   const now = useNow(d?.state === 'queued' && d.nextAt !== null);
   if (!ctx || !d || !HELD_DELIVERY_STATES.has(d.state)) {
-    return d?.state === 'cancelled' ? <p className="text-meta text-tertiary" data-testid="delivery-note">已撤回 · 没有发给 agent</p> : null;
+    return d?.state === 'cancelled' ? <p className="min-w-0 flex-1 text-right text-meta text-tertiary" data-testid="delivery-note">已撤回 · 没有发给 agent</p> : null;
   }
   // 窄屏：纯等待的两种（投递在途、排队等前面那条）由 turn-hint 统一说，这里不重复。
   if ((ctx.quiet === true || ctx.quietSeq === seq) && (d.state === 'sending' || (d.state === 'queued' && !deliveryNeedsAction(d, ctx.bySeq.values(), ctx.withdrawQueued)))) {
@@ -103,7 +103,7 @@ export function DeliveryNote({ seq }: { seq: number }) {
     body = <span className="text-rust" title={d.lastError ?? undefined}>未送达 · 第 {d.attempt + 1} 次重试 {secs} 秒后{actions}</span>;
   }
   return (
-    <p className="max-w-[85%] text-right text-meta" data-testid="delivery-note" data-state={d.state}>
+    <p className="min-w-0 flex-1 text-right text-meta" data-testid="delivery-note" data-state={d.state}>
       {body}
       {error ? <span className="block text-rust">{error}</span> : null}
     </p>
