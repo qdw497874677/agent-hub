@@ -218,7 +218,11 @@ export function FocusView({
     setFindOpen(false);
   }, [session.id]);
   const queries = useQueryClient();
-  const [tab, setTab] = useState<SessionTab>(() => initialTarget === 'messages' ? 'details' : initialTarget === 'timeline' ? 'chat' : readStoredTab(documentHost ? `${documentHost}:${session.id}` : session.id) ?? 'chat');
+  // 窄屏上工具页签会盖住整页对话：重进会话（含刷新、切回）总是先看到对话（2026-12-03 决定，参照 t3code）；
+  // 宽屏工具在旁边并排，仍记住上次的页签。工作目录页的标签另算，不受影响。
+  const [tab, setTab] = useState<SessionTab>(() => initialTarget === 'messages' ? 'details' : initialTarget === 'timeline' ? 'chat'
+    : (!documentHost || documentHost === 'focus') && window.innerWidth < 768 ? 'chat'
+    : readStoredTab(documentHost ? `${documentHost}:${session.id}` : session.id) ?? 'chat');
   const [expandedChanges, setExpandedChanges] = useState(false);
   const tabStorageKey = documentHost ? `${documentHost}:${session.id}` : session.id;
   const [viewWidth, setViewWidth] = useState(0);

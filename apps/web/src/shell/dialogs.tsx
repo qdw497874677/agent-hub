@@ -1,3 +1,4 @@
+import { lastUsedWorkspace } from './last-workspace.ts';
 import { useEffect, useRef, useState } from 'react';
 import { DialogShell, INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON } from './dialog-shell.tsx';
 import { projectKeys } from './query-keys.ts';
@@ -171,8 +172,10 @@ export function DeriveDialog({
   const workers = useWorkers();
   // 底部复核行要念出「已有的哪个目录」：和 chooser 共用同一份查询（同一个 key，不多打一次请求）。
   const workspaceViews = useWorkspaceViews(canvas.project.id);
-  // 运行面板（workspaces.md §9.3）：先选机器，再选工作目录；不预选，没选之前「开始」是灰的
-  const [machine, setMachine] = useState<string | null>(initialWorkspace?.workerId ?? null);
+  // 运行面板（workspaces.md §9.3）：先选机器，再选工作目录。
+  // 2026-12-03 起预选「上次用的工作目录」（同项目最近活动的会话所在目录）；没有就照旧不预选，「开始」是灰的。
+  const [preset] = useState(() => initialWorkspace ?? lastUsedWorkspace(canvas, taskId));
+  const [machine, setMachine] = useState<string | null>(preset?.workerId ?? null);
   // 资产（asset-hub.md）：选中机器后看这一趟会带哪些技能 / 指令 / MCP；默认全选，取消即排除。
   // 换机器 / 换项目就重新全选——不同机器下发的是不同的资产集。
   const [assetSelection, setAssetSelection] = useState<AssetSelection | null>(null);
@@ -217,7 +220,7 @@ export function DeriveDialog({
     agentId,
     hubList
   );
-  const [choice, setChoice] = useState<WorkspaceChoice | null>(initialWorkspace ? { type: 'existing', workspaceId: initialWorkspace.id } : null);
+  const [choice, setChoice] = useState<WorkspaceChoice | null>(preset ? { type: 'existing', workspaceId: preset.id } : null);
   // 下载是独立的明确选择，默认不下载；工作目录的选择不会隐式开启它。
   const [downloadRepo, setDownloadRepo] = useState(false);
   const [worktreeOpen, setWorktreeOpen] = useState(initialWorktree);
