@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import type { AttachmentInputDto, CapabilityDto, SessionDto } from '../shell/api.ts';
 import { api } from '../shell/api.ts';
 import { checkAdd, filterCommands, formatBytes, mentionDraft, toInput, triggerAt, type SlashCommand } from './attachments.ts';
@@ -13,6 +13,8 @@ import { Icon } from './icons.tsx';
 import { composerKeyAction, currentPlatform, sendKeyHint } from './composer-keys.ts';
 import { useWorkbenchDraft } from './workbench-drafts.tsx';
 import { useModelSwitch } from './model-switch.ts';
+import { useQueryClient } from '@tanstack/react-query';
+import { ComposerInlineContext, deferredModel, setDeferredModel, useDeferredModel, type DeferredModel } from './model-choice.ts';
 
 
 interface Props {
@@ -166,6 +168,38 @@ export function Composer({
 
   const offline = useOfflineNotice(session.workerId);
   const modelSwitch = useModelSwitch(session.id, session.agentId, projectId);
+  const queryClient = useQueryClient();
+  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
+  const deferred = useDeferredModel(session.id);
+  const inline = useMemo(() => ({ slot, running: awaiting }), [slot, awaiting]);
+
+  // 本轮还在跑时选的同来源模型：这一轮结束就切，下一条消息用新模型。
+  useEffect(() => {
+    if (awaiting || deferred?.kind !== 'option') return;
+    setDeferredModel(session.id, null);
+    void Promise.resolve(onChangeOption(deferred.optionId, deferred.model)).catch(() => undefined);
+  }, [awaiting, deferred, session.id]);
+
+  /** 跨来源的待切换：先切（重启运行时），等运行时报告新模型，再发送。没切成就不发，草稿留着。 */
+  async function applyRestart(choice: Extract<DeferredModel, { kind: 'restart' }>): Promise<boolean> {
+    setDeferredModel(session.id, { ...choice, applying: true });
+    await modelSwitch.change({ model: choice.model }, choice.original);
+    const key = ['model-switch', session.id];
+    const read = () => queryClient.getQueryData<{ state?: string; writing?: boolean }>(key);
+    for (let i = 0; i < 240; i++) {
+      const state = read();
+      if (state?.state === 'available' && !state.writing) break;
+      if (state && state.state !== 'restarting' && !state.writing) break;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    if (deferredModel(session.id)?.model === choice.model) setDeferredModel(session.id, null);
+    // 只有运行时真的报告了新模型才算切好；否则不发，原因看输入框上方的切换状态。
+    const fresh = queryClient.getQueryData<SessionDto>(['session', session.id]);
+    const observed = fresh?.optionSpec.find((option) => option.category === 'model')?.current;
+    const ok = read()?.state === 'available' && fresh?.model === choice.model && observed === choice.model;
+    if (!ok) setNotice('模型没有切换成功，消息未发送');
+    return ok;
+  }
   const canSend = (filled || items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked && (allowOfflineSend || offline === null);
 
   /**
@@ -258,6 +292,11 @@ export function Composer({
   /** 发出去的那一下：清空输入框与附件；没发出去就原样还回去。 */
   async function dispatch(action: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>): Promise<boolean> {
     if (busy || modelSwitch.blocked || (!allowOfflineSend && offline !== null)) return false;
+    const pendingModel = deferredModel(session.id);
+    if (pendingModel?.kind === 'restart') {
+      if (pendingModel.applying || !(filled || items.length > 0)) return false;
+      if (!(await applyRestart(pendingModel))) return false;
+    }
     const claim = store.claim(session.id);
     if (!claim) return false;
     area.current?.setText('');
@@ -331,11 +370,16 @@ export function Composer({
       : '添加图片或文件（也可以粘贴、拖进来）';
 
   return (
+    <ComposerInlineContext.Provider value={inline}>
     <div className="relative" data-model-picker-focus-scope>
       {error ? <p className="mb-1 text-meta text-rust">{error}</p> : null}
       {entry.recovery.length > 0 ? <p className="mb-1 text-meta text-rust">发送失败的草稿已保留。请先清空当前草稿，<button type="button" className="underline" onClick={() => store.recover(session.id)}>恢复旧草稿</button>（{entry.recovery.length}）</p> : null}
       <OfflineNotice text={offline} />
       <OptionFeedbackNotice sessionId={session.id} options={session.optionSpec} savedModel={session.model} agentId={session.agentId} projectId={projectId} />
+      {deferred ? <DeferredModelBar choice={deferred}
+        onUndo={() => { setDeferredModel(session.id, null); area.current?.focus(); }}
+        onNow={deferred.kind === 'restart' && !deferred.applying ? () => { void applyRestart(deferred); } : undefined} /> : null}
+      <div ref={setSlot} data-testid="composer-inline" />
       {options.length > 0 ? (
         <ul
           role="listbox"
@@ -497,5 +541,22 @@ export function Composer({
         </div>
       </div>
     </div>
+    </ComposerInlineContext.Provider>
   );
 }
+
+/** 输入框上方一行：还没生效的模型选择。撤销随时可点；跨来源的可以「现在切换」。 */
+function DeferredModelBar({ choice, onUndo, onNow }: { readonly choice: DeferredModel; readonly onUndo: () => void; readonly onNow?: () => void }) {
+  const applying = choice.kind === 'restart' && choice.applying === true;
+  const text = applying ? `正在切换到 ${choice.label}…`
+    : choice.kind === 'restart' ? `发送时切换到 ${choice.label}，会重启运行时`
+    : `本轮结束后切换到 ${choice.label}`;
+  const link = 'min-h-[44px] shrink-0 text-link hover:underline md:min-h-0 focus-visible:outline-2 focus-visible:outline-ring';
+  return <div role="status" data-testid="model-switch-deferred" data-kind={choice.kind} data-applying={applying || undefined}
+    className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded-lg border border-hair glass-surface pop-in px-3 py-1.5 text-meta text-secondary">
+    <span className="min-w-0 flex-1 truncate" title={text}>{text}</span>
+    {onNow ? <button type="button" className={link} onClick={onNow}>现在切换</button> : null}
+    {applying ? null : <button type="button" className={link} onClick={onUndo}>撤销</button>}
+  </div>;
+}
+

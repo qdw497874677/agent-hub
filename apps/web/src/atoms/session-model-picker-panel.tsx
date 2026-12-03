@@ -57,7 +57,7 @@ export function PickerPanel({ current, currentModel, next, alternatives, catalog
       value={null} inputValue={browsingId === scope.id ? query : ''}
       onInputValueChange={(value, details) => { if (details.reason === 'input-change' || details.reason === 'input-clear') setQuery(value); }}
       highlightItemOnHover={false} itemToStringLabel={(row) => row.label} itemToStringValue={(row) => row.id}
-      onValueChange={(row) => { if (!row) return; if (isCurrent(row)) close(); else if (!row.unavailable) select(row); }}>
+      onValueChange={(row) => { if (!row) return; if (isCurrent(row) && !next) close(); else if (!row.unavailable) select(row); }}>
       <div className="flex min-h-0 min-w-0 max-h-[min(298px,calc(var(--available-height)-2px))] flex-col" onKeyDownCapture={guardIme}>
         <div className="relative flex min-h-[44px] shrink-0 items-center border-b border-hair px-1">
           <Icon name="search" size={15} className="pointer-events-none absolute left-3 text-secondary" />

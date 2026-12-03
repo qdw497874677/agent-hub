@@ -86,43 +86,56 @@ for (const mobile of [false, true]) {
         await open();
         await expect(picker.locator('[data-model-id="my-codex/native-model"]')).not.toContainText('新建会话');
         await select('my-codex/native-model');
-        const confirm = page.getByTestId('model-switch-confirm');
-        await expect(confirm).toBeVisible();
+        // 专注页不弹确认框：记成「发送时切换」，内嵌在输入框上方，可撤销（参照 t3code）。
+        const bar = page.getByTestId('model-switch-deferred');
+        await expect(bar).toBeVisible();
         await expect(picker).toBeHidden();
-        await expect(confirm).toContainText('my-codex/native-model');
+        await expect(page.getByTestId('model-switch-confirm')).toHaveCount(0);
+        await expect(bar).toContainText('发送时切换到 my-codex/native-model');
+        await expect(trigger).toHaveAccessibleName(/original/);
         expect(writes).toEqual([]);
-        await page.keyboard.press('Escape');
-        await expect(confirm).toBeHidden();
-        await expect(trigger).toBeFocused();
+        await bar.getByRole('button', { name: '撤销' }).click();
+        await expect(bar).toBeHidden();
         await expectDraft(draft, '保留这份草稿');
+        expect(writes).toEqual([]);
+        // 「现在切换」：不等发送；失败时不发消息，草稿不动。
         await open(); await select('my-codex/native-model');
-        await confirm.getByRole('button', { name: '确认切换' }).click();
+        await bar.getByRole('button', { name: '现在切换' }).click();
         await expect.poll(() => writes.length).toBe(1);
         expect(writes).toEqual([{ model: 'my-codex/native-model' }]);
-        await expect(page.getByTestId('model-switch-status')).toContainText('正在重启');
         await expect(page.getByRole('button', { name: '发送', exact: true })).toBeDisabled();
         release();
         await expect(page.getByTestId('model-switch-status')).toContainText('运行时暂不可用');
+        await expect(bar).toBeHidden();
         await expect(page.getByRole('button', { name: '恢复上次确认的模型' })).toHaveCount(0);
         await page.getByRole('button', { name: '重新查看状态' }).click();
         await expect(page.getByTestId('model-switch-status')).toHaveCount(0);
         await expect(trigger).toContainText('original');
         await expect(page.getByRole('button', { name: '发送', exact: true })).toBeEnabled();
         expect(writes).toHaveLength(1);
+        await expectDraft(draft, '保留这份草稿');
         fail = false;
+        // 发送时切换：先切、等运行时报告新模型，再把这条发出去。
         await open(); await select('my-codex/native-model');
-        await confirm.getByRole('button', { name: '确认切换' }).click();
+        await expect(bar).toContainText('发送时切换');
+        const before = await page.getByTestId('msg-user').count();
+        await page.getByRole('button', { name: '发送', exact: true }).click();
         await expect.poll(() => writes.length).toBe(2);
         expect(writes[1]).toEqual({ model: 'my-codex/native-model' });
-        await expect(page.getByTestId('model-switch-status')).toHaveCount(0);
         await expect(trigger).toContainText('native-model');
-        await expectDraft(draft, '保留这份草稿');
+        await expect(bar).toBeHidden();
+        await expect.poll(() => page.getByTestId('msg-user').count()).toBeGreaterThan(before);
+        await expect(page.getByTestId('msg-user').last()).toContainText('保留这份草稿');
+        await draft.click();
+        await page.keyboard.type('第二份草稿');
         await open(); await select('hub-other/other-model');
-        await confirm.getByRole('button', { name: '确认切换' }).click();
+        await bar.getByRole('button', { name: '现在切换' }).click();
         await expect.poll(() => writes.length).toBe(3);
         expect(writes[2]).toEqual({ model: 'hub-other/other-model' });
         await expect(trigger).toContainText('other-model');
-        await expectDraft(draft, '保留这份草稿');
+        await expectDraft(draft, '第二份草稿');
+        // 画布卡片没有内嵌条，仍走确认框。
+        const confirm = page.getByTestId('model-switch-confirm');
         await page.goto(`/#/p/${project.id}/canvas`);
         const cardTrigger = page.getByTestId('session-model-trigger').first();
         await expect(cardTrigger).toContainText('other-model');
@@ -241,10 +254,18 @@ for (const mobile of [false, true]) {
         await expect(trigger).toContainText('original');
         await expectDraft(draft, '验证前保留草稿');
         await open(); await expect(row).not.toContainText('验证原会话'); if (mobile) await row.tap(); else await row.click();
-        const confirm = page.getByTestId('model-switch-confirm');
-        await expect(confirm).toBeVisible();
-        expect(writes).toHaveLength(2);
-        await confirm.getByRole('button', { name: '确认切换' }).click();
+        if (surface === 'focus') {
+          // 专注页：不弹框，内嵌「发送时切换」；这里点「现在切换」。
+          const bar = page.getByTestId('model-switch-deferred');
+          await expect(bar).toBeVisible();
+          expect(writes).toHaveLength(2);
+          await bar.getByRole('button', { name: '现在切换' }).click();
+        } else {
+          const confirm = page.getByTestId('model-switch-confirm');
+          await expect(confirm).toBeVisible();
+          expect(writes).toHaveLength(2);
+          await confirm.getByRole('button', { name: '确认切换' }).click();
+        }
         await expect.poll(() => writes.length).toBe(3);
         expect(writes[2]).toEqual({ model: target });
         await expect(trigger).toContainText('native-model');

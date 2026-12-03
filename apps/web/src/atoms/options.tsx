@@ -11,6 +11,8 @@ import { useNewSessionWithModel } from '../shell/new-session-with-model.ts';
 import { useNarrow } from '../shell/device.ts';
 import { DialogShell, PRIMARY_BUTTON, SECONDARY_BUTTON } from '../shell/dialog-shell.tsx';
 import { useModelSwitch } from './model-switch.ts';
+import { createPortal } from 'react-dom';
+import { modelPick, setDeferredModel, useComposerInline, useDeferredModel } from './model-choice.ts';
 
 interface Props {
   readonly options: readonly RuntimeOptionDto[];
@@ -65,9 +67,12 @@ const SWITCH_REASONS: Record<ModelSwitchUnavailableReason, string> = {
 export function OptionControls({ options, values, onChange, sessionId, agentLabel, session, projectId, compact = false, mobileLayout = false, disabled = false, handoffConflict }: Props) {
   const feedback = useOptionFeedback(sessionId);
   const modelSwitch = useModelSwitch(sessionId, session.agentId, projectId);
+  // 专注页的输入框：跨来源切换与换 Agent 的确认都内嵌在输入框上方，不弹框（参照 t3code）。
+  const inline = useComposerInline();
+  const deferred = useDeferredModel(sessionId);
   const [confirmation, setConfirmation] = useState<{ model: string; original: string; verify?: boolean } | null>(null);
   const modelFeedback = feedback[options.find((option) => option.category === 'model')?.id ?? 'model'];
-  const handoff = useHandoffCandidates(session, projectId, handoffConflict ?? (modelSwitch.blocked ? '模型切换状态未确认，暂不能交接' : undefined)
+  const handoff = useHandoffCandidates(session, projectId, !!inline?.slot, handoffConflict ?? (modelSwitch.blocked ? '模型切换状态未确认，暂不能交接' : undefined)
     ?? (modelFeedback?.state === 'pending' ? '正在等待模型切换回执，暂不能交接'
       : modelFeedback?.state === 'unconfirmed' && modelFeedback.observed === undefined ? '当前模型切换结果未确认，请重新查看设置后再交接' : undefined));
   const openNewSession = useNewSessionWithModel();
@@ -169,16 +174,23 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
               detail: needsVerification ? '先验证原会话，再选择模型。' : supportedSwitch ? '重启运行时并保留当前对话和草稿。' : restart ? '不同来源，不能在当前会话切换。用此模型新开会话，不带旧对话。' : item.description ?? item.meta,
               select: () => {
                 if (blockedReason) return;
-                if (needsVerification) setConfirmation({ model: item.value, original: currentModel, verify: true });
-                else if (supportedSwitch) setConfirmation({ model: item.value, original: currentModel });
-                else if (restart) openNewSession?.(session, item.value);
-                else runChange(option.id, item.value);
+                if (needsVerification) { setConfirmation({ model: item.value, original: currentModel, verify: true }); return; }
+                if (restart && !supportedSwitch) { openNewSession?.(session, item.value); return; }
+                const pick = modelPick({ same: item.value === currentModel, restart, running: inline?.running === true, inline: !!inline?.slot });
+                if (pick === 'clear') { setDeferredModel(sessionId, null); return; }
+                if (pick === 'confirm-restart') { setConfirmation({ model: item.value, original: currentModel }); return; }
+                if (pick === 'defer-restart') { setDeferredModel(sessionId, { kind: 'restart', model: item.value, original: currentModel, label: item.label }); return; }
+                if (pick === 'defer-option') { setDeferredModel(sessionId, { kind: 'option', optionId: option.id, model: item.value, label: item.label }); return; }
+                setDeferredModel(sessionId, null);
+                runChange(option.id, item.value);
               }
             };
           });
           const targetRow = status && rows.find((row) => row.id === status.target);
           const target = targetRow ? `${targetRow.label} · ${targetRow.source}` : status && String(status.target);
-          const nextText = status?.state === 'pending' ? '等待切换回执'
+          const deferredRow = deferred && rows.find((row) => row.id === deferred.model);
+          const nextText = deferred ? (deferred.kind === 'restart' ? '发送时切换' : '本轮结束后切换')
+            : status?.state === 'pending' ? '等待切换回执'
             : status?.state === 'saved' && status.target !== currentModel ? '待下次启动生效'
             : status?.state === 'unconfirmed' ? '切换未确认' : undefined;
           return (
@@ -187,7 +199,7 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
               current={{ id: session.agentId, label: agentLabel, rows, notice: !hasModel ? { text: '运行时未报告模型', warning: true }
                 : !currentModel && !nextText ? { text: '当前模型未确认', warning: true } : undefined }}
               currentModel={currentModel} alternatives={handoff.alternatives} catalogNotice={handoff.notice}
-              next={nextText && target ? { text: nextText, target } : undefined} disabled={disabled} pending={waiting} onOpen={modelSwitch.recheckEligibility}
+              next={deferred && deferredRow ? { text: nextText!, target: `${deferredRow.label} · ${deferredRow.source}` } : nextText && target ? { text: nextText, target } : undefined} disabled={disabled} pending={waiting} onOpen={modelSwitch.recheckEligibility}
               className={`${compact ? `min-w-[44px] ${mobile ? 'min-h-[44px] flex-1 basis-0' : 'shrink basis-auto option-control'} ${CHIP}` : 'rounded-sm border border-hair bg-card px-1 py-0.5'} max-w-[180px] text-meta text-secondary outline-none hover:border-strong focus:border-ring`}
             />
           );
@@ -237,7 +249,7 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
       {mobile ? controls.filter((_, index) => visible[index]?.category === 'model') : controls}
       {mobile && settingsOpen ? <div data-testid="session-options-panel" className="absolute bottom-full right-0 z-20 mb-2 flex w-64 max-w-[80vw] flex-col gap-1 rounded-lg border border-border glass-overlay pop-in p-3 shadow-overlay">{controls.filter((_, index) => visible[index]?.category !== 'model')}{visible.every((option) => option.category === 'model') ? <p className="text-meta text-tertiary">当前会话没有其他可调选项</p> : null}</div> : null}
       {mobile ? <button type="button" data-testid="session-options-trigger" aria-expanded={settingsOpen} onClick={() => setSettingsOpen((open) => !open)} className="min-h-[44px] shrink-0 px-2 text-meta text-tertiary hover:text-primary">设置</button> : null}
-    </div>{handoff.dialog}{confirmation ? <DialogShell title={confirmation.verify ? '验证原会话' : '切换模型'} testId={confirmation.verify ? 'model-switch-verify' : 'model-switch-confirm'} onClose={() => setConfirmation(null)}
+    </div>{handoff.dialog && inline?.slot ? createPortal(handoff.dialog, inline.slot) : handoff.dialog}{confirmation ? <DialogShell title={confirmation.verify ? '验证原会话' : '切换模型'} testId={confirmation.verify ? 'model-switch-verify' : 'model-switch-confirm'} onClose={() => setConfirmation(null)}
       footer={<><button type="button" className={SECONDARY_BUTTON} onClick={() => setConfirmation(null)}>取消</button>
         <button type="button" className={PRIMARY_BUTTON} disabled={disabled || !!handoffConflict || modelSwitch.blocked || modelSwitch.eligibilityChecking || (confirmation.verify ? modelSwitch.state?.state !== 'verification_required' || session.model !== confirmation.original : modelSwitch.state?.state !== 'available')} onClick={() => { const choice = confirmation; setConfirmation(null); void modelSwitch.change(choice.verify ? { verify: true, expectedModel: choice.original } : { model: choice.model }, choice.original); }}>{confirmation.verify ? '确认验证' : '确认切换'}</button></>}>
       {confirmation.verify ? <p className="text-sub text-secondary">将使用保存的模型 <span className="break-all text-primary">{confirmation.original}</span> 重新载入同一个 OpenCode 会话，保留对话和草稿。重新载入前可能会关闭现有的空闲进程和此会话的终端。不会新建会话、发送消息或自动切换到所选模型；验证成功后请再次选择模型。</p>
@@ -250,10 +262,13 @@ export function OptionFeedbackNotice({ sessionId, options, savedModel, agentId, 
   const feedback = useOptionFeedback(sessionId);
   const modelSwitch = useModelSwitch(sessionId, agentId, projectId);
   const [confirmRestore, setConfirmRestore] = useState(false);
+  // 发送前正在切的那一下，状态已经写在输入框上方的待切换条里，这里不再重复一行“暂不能发送”。
+  const pendingChoice = useDeferredModel(sessionId);
+  const applying = pendingChoice?.kind === 'restart' && pendingChoice.applying === true;
   const label = (option: RuntimeOptionDto, value: string | boolean) =>
     typeof value === 'boolean' ? (value ? '开启' : '关闭') : (flatChoices(option).find((item) => item.value === value)?.label ?? value);
   const model = options.find((option) => option.category === 'model');
-  return <div className="space-y-1">{modelSwitch.blocked ? <div role="status" data-testid="model-switch-status" className="flex flex-wrap items-center gap-x-2 text-meta text-warning">
+  return <div className="space-y-1">{modelSwitch.blocked && !applying ? <div role="status" data-testid="model-switch-status" className="flex flex-wrap items-center gap-x-2 text-meta text-warning">
     <span>{modelSwitch.checking ? '正在查看模型切换状态…' : modelSwitch.state?.state === 'restarting' ? '正在重启运行时，暂不能发送。' : `模型切换结果未确认，暂不能发送。${modelSwitch.state?.error ? ` ${modelSwitch.state.error}` : ''}`}</span>
     {!modelSwitch.checking && !modelSwitch.state?.writing ? <><button type="button" className="min-h-[44px] text-link underline md:min-h-0" onClick={modelSwitch.recheck}>重新查看状态</button>
       {modelSwitch.state?.state === 'unknown' && modelSwitch.state.durableUnknown ? <button type="button" className="min-h-[44px] text-link underline md:min-h-0" onClick={() => setConfirmRestore(true)}>恢复上次确认的模型</button> : null}</> : null}
