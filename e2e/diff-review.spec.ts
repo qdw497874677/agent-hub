@@ -6,6 +6,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
 import { backToChat, openSessionTool } from './session-tools.ts';
+import { expectDraft } from './composer-draft.ts';
 
 test.afterAll(stopFakeWorker);
 
@@ -186,7 +187,7 @@ test.describe('会话与改动并排', () => {
       const diff = changes.getByTestId('diff-view');
       await expect(split).toHaveAccessibleName('展开改动');
       await expect(chat).toBeVisible();
-      await expect(composer).toHaveValue('保留这段未发送的草稿');
+      await expectDraft(composer, '保留这段未发送的草稿');
       await expect(page.getByTestId('changes-workspace')).toBeVisible();
       await expect(changes).toHaveCount(1);
       await expect(changes.getByTestId('change-row')).toHaveCount(3);
@@ -195,7 +196,7 @@ test.describe('会话与改动并排', () => {
       await page.route(failAlpha, (route) => route.abort());
       await changes.getByTestId('change-row').filter({ hasText: 'alpha.txt' }).click();
       await expect(diff.getByTestId('files-error')).toBeVisible();
-      await expect(composer).toHaveValue('保留这段未发送的草稿');
+      await expectDraft(composer, '保留这段未发送的草稿');
       await page.unroute(failAlpha);
       await diff.getByTestId('files-back').click();
       await changes.getByTestId('change-row').filter({ hasText: 'beta.txt' }).click();
@@ -225,7 +226,7 @@ test.describe('会话与改动并排', () => {
 
       await test.step('窄屏返回对话后重新打开改动', async () => {
         await backToChat(page);
-        await expect(composer).toHaveValue('保留这段未发送的草稿', { timeout: 10_000 });
+        await expectDraft(composer, '保留这段未发送的草稿', { timeout: 10_000 });
         await openSessionTool(page, 'changes');
         await expect(note).toHaveValue('这条批注先不提交', { timeout: 10_000 });
       });
@@ -236,7 +237,7 @@ test.describe('会话与改动并排', () => {
         await expect(note).toHaveValue('这条批注先不提交', { timeout: 10_000 });
         await expect(chat).toBeVisible({ timeout: 10_000 });
         await diff.getByTestId('diff-quote').click({ timeout: 10_000 });
-        await expect(composer).toHaveValue(/保留这段未发送的草稿[\s\S]*beta\.txt/, { timeout: 10_000 });
+        await expectDraft(composer, /保留这段未发送的草稿[\s\S]*beta\.txt/, { timeout: 10_000 });
         await expect(changes).toBeHidden({ timeout: 10_000 });
         await expect(chat).toBeVisible({ timeout: 10_000 });
         await openSessionTool(page, 'changes');
@@ -319,7 +320,7 @@ for (const width of [1440, 390]) {
           await expect(page.getByTestId('session-back-to-chat')).toBeVisible();
         } else {
           await expect(chat).toBeVisible();
-          await expect(composer).toHaveValue('评审时保留这段对话草稿');
+          await expectDraft(composer, '评审时保留这段对话草稿');
         }
         await changes.getByTestId('change-row').filter({ hasText: 'gamma.txt' }).click();
         await expect(diff).toContainText('written-in-turn');

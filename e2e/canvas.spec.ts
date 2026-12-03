@@ -4,6 +4,7 @@ import { basename, join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { FAKE_AGENT_ID, ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
+import { expectDraft } from './composer-draft.ts';
 
 /**
  * 画布主流程。全部用假 ACP agent + 真 Worker：
@@ -220,7 +221,7 @@ test('从建项目到会话跑出第一段文字', async ({ page, baseURL }) => 
   const prompt = `只回这段文字，不要用工具：${`OK-${STAMP}`}`;
   await composer.fill(prompt);
   await composer.press('Control+Enter');
-  await expect(composer).toHaveValue('');
+  await expectDraft(composer, '');
 
   const log = card.getByTestId('session-card-log');
   // 假 ACP 对含 OK 的 prompt 只回 `OK`（不回原句），原句自己会作为用户消息留在卡片上。
@@ -305,7 +306,7 @@ test('搜索找项目/任务/会话，不搜聊天内容；列表保留草稿', 
     /\d+-\d{2} \d{2}:\d{2} · 派生/
   );
   await row.click();
-  await expect(page.getByRole('textbox', { name: '发送消息' })).toHaveValue(draft);
+  await expectDraft(page.getByRole('textbox', { name: '发送消息' }), draft);
 });
 
 test('节点在线状态可见，任务的收尾与放弃是两个动作', async ({ page, baseURL }) => {
@@ -447,7 +448,7 @@ test('窄屏：画布上把会话展开成窗口', async ({ page, baseURL }) => 
   const composer = canvasWindow.getByRole('textbox', { name: '发送消息' });
   await expect(composer).toBeVisible();
   await composer.fill(`窗口草稿-${STAMP}`);
-  await expect(composer).toHaveValue(`窗口草稿-${STAMP}`);
+  await expectDraft(composer, `窗口草稿-${STAMP}`);
 });
 
 test('侧栏：桌面常驻，窄屏抽屉可开合，列表视图可切换', async ({ page, baseURL }) => {

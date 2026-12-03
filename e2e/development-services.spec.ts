@@ -8,6 +8,7 @@ import { e2eWorkerPath } from './isolation.ts';
 import { FAKE_AGENT_ID } from './fake-worker.ts';
 import { TEST_EMAIL } from './login.ts';
 import { openDevelopmentServices } from './service-workbench.ts';
+import { draftText, expectDraft } from './composer-draft.ts';
 
 type Group = { workspaceId: string | null; services: { id: string | null; port: number; openable: boolean }[] };
 type Detail = { state: string; groups: Group[] };
@@ -178,10 +179,10 @@ for (const width of [1440, 1280, 390, 320]) {
         await panel.getByTestId('development-service-feedback-note').fill('表单提交后的按钮没有恢复');
         if (process.env['E2E_SCREENSHOTS']) await page.screenshot({ path: join(process.env['E2E_SCREENSHOTS'], `development-service-check-${width}.png`) });
         await bring.click();
-        await expect(composer).toHaveValue(/保留草稿[\s\S]*\[\[dev-service:ds_[^\]]+\]\][\s\S]*\/examples\/repro[\s\S]*表单提交后的按钮没有恢复/);
-        expect(await composer.inputValue()).toContain(`[[dev-service:${selected.id}]]`);
-        expect(await composer.inputValue()).not.toContain('DO_NOT_RETAIN');
-        expect(await composer.inputValue()).not.toContain('#debug');
+        await expectDraft(composer, /保留草稿[\s\S]*\[\[dev-service:ds_[^\]]+\]\][\s\S]*\/examples\/repro[\s\S]*表单提交后的按钮没有恢复/);
+        expect(await draftText(composer)).toContain(`[[dev-service:${selected.id}]]`);
+        expect(await draftText(composer)).not.toContain('DO_NOT_RETAIN');
+        expect(await draftText(composer)).not.toContain('#debug');
         expect(promptWrites).toBe(0);
         await first.stop();
         const replacement = await world.listener(world.pathA, '替换后的服务不得使用旧标识', first.port);

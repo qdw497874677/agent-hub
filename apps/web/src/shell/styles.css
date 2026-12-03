@@ -591,3 +591,141 @@ input[type='radio'] {
 [data-theme='light'] * {
   scrollbar-color: rgb(0 0 0 / 0.18) transparent;
 }
+
+/*
+ * 富文本输入框（composer-editor.tsx，Tiptap）：照 t3code 的输入框，样式就地渲染，存的还是原文。
+ * ProseMirror 的基础样式自己写（关掉了 Tiptap 的 injectCSS）。
+ */
+.composer-editor {
+  position: relative;
+  word-wrap: break-word;
+  white-space: pre-wrap;
+  white-space: break-spaces;
+  font-variant-ligatures: none;
+  font-feature-settings: 'liga' 0;
+  caret-color: var(--color-brand);
+}
+.composer-editor p {
+  margin: 0;
+}
+.composer-editor .ProseMirror-trailingBreak,
+.composer-editor .ProseMirror-separator {
+  display: inline;
+}
+.composer-editor.ProseMirror-hideselection *::selection {
+  background: transparent;
+}
+.composer-editor p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
+  color: var(--color-fg-faint);
+}
+.composer-editor strong {
+  font-weight: 600;
+}
+.composer-editor code {
+  border-radius: 4px;
+  background: var(--color-surface-3);
+  padding: 0.1em 0.3em;
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+}
+.composer-editor s {
+  color: var(--color-fg-muted);
+}
+.composer-editor pre.composer-code-block {
+  margin: 4px 0;
+  border-radius: 8px;
+  background: var(--color-surface-3);
+  padding: 8px 12px;
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  white-space: pre-wrap;
+}
+.composer-editor pre.composer-code-block code {
+  background: none;
+  padding: 0;
+  font-size: inherit;
+}
+
+/*
+ * t3code 的玻璃质感：浮层（菜单、弹层、提示）、对话框、遮罩、输入框都是半透明 + 背景模糊。
+ * 不支持 backdrop-filter 的浏览器退回实色（和改之前一样），文字对比度按实色算（theme-contrast.test.ts）。
+ */
+:root {
+  --glass-blur: 16px;
+  --glass-opacity: 82%;
+  --glass-saturation: 1.08;
+}
+[data-theme='light'] {
+  --glass-blur: 12px;
+  --glass-saturation: 1.14;
+}
+@utility glass-overlay {
+  background: color-mix(in srgb, var(--color-overlay) var(--glass-opacity), transparent);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--color-overlay);
+  }
+}
+@utility glass-dialog {
+  background: color-mix(in srgb, var(--color-overlay) 88%, transparent);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--color-overlay);
+  }
+}
+@utility glass-surface {
+  background: color-mix(in srgb, var(--color-surface-2) var(--glass-opacity), transparent);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
+    background: var(--color-surface-2);
+  }
+}
+/* 对话框后面的遮罩：t3 的 dialog-backdrop（压暗 + 4px 模糊），不再是一块纯黑。 */
+@utility glass-backdrop {
+  background: color-mix(in srgb, var(--color-bg) 64%, transparent);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+
+/*
+ * t3code 的动效：浮层弹出时从 98% 淡入放大（120ms），新出现的工作步骤轻轻上浮，复制成功的勾画出来。
+ * 都只在 prefers-reduced-motion: no-preference 下才有；减少动态效果时直接出现。
+ */
+@utility pop-in {
+  @media (prefers-reduced-motion: no-preference) {
+    transition: opacity var(--dur-fast) ease-out, scale var(--dur-fast) ease-out;
+    @starting-style {
+      opacity: 0;
+      scale: 0.98;
+    }
+  }
+}
+@keyframes step-in {
+  from {
+    opacity: 0;
+    translate: 0 4px;
+  }
+}
+@utility step-in {
+  @media (prefers-reduced-motion: no-preference) {
+    animation: step-in 180ms ease-out;
+  }
+}
+@keyframes check-draw {
+  from {
+    stroke-dashoffset: 24;
+  }
+}
+@utility check-draw {
+  @media (prefers-reduced-motion: no-preference) {
+    stroke-dasharray: 24;
+    animation: check-draw 200ms ease-out;
+  }
+}

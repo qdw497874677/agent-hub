@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
+import { expectDraft } from './composer-draft.ts';
 
 /**
  * 画布中展开会话（docs/design/canvas-expanded-sessions.md）：
@@ -112,7 +113,7 @@ test.describe('画布中展开会话', () => {
       const input = win(page, b).getByLabel('发送消息');
       await input.click();
       await page.keyboard.type('窗口输入正常');
-      await expect(input).toHaveValue('窗口输入正常');
+      await expectDraft(input, '窗口输入正常');
       await input.fill('');
     }
 

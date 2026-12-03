@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { test, expect } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
+import { expectDraft } from './composer-draft.ts';
 
 test.afterAll(() => stopFakeWorker());
 
@@ -93,7 +94,7 @@ for (const mobile of [false, true]) {
         await page.keyboard.press('Escape');
         await expect(confirm).toBeHidden();
         await expect(trigger).toBeFocused();
-        await expect(draft).toHaveValue('保留这份草稿');
+        await expectDraft(draft, '保留这份草稿');
         await open(); await select('my-codex/native-model');
         await confirm.getByRole('button', { name: '确认切换' }).click();
         await expect.poll(() => writes.length).toBe(1);
@@ -115,13 +116,13 @@ for (const mobile of [false, true]) {
         expect(writes[1]).toEqual({ model: 'my-codex/native-model' });
         await expect(page.getByTestId('model-switch-status')).toHaveCount(0);
         await expect(trigger).toContainText('native-model');
-        await expect(draft).toHaveValue('保留这份草稿');
+        await expectDraft(draft, '保留这份草稿');
         await open(); await select('hub-other/other-model');
         await confirm.getByRole('button', { name: '确认切换' }).click();
         await expect.poll(() => writes.length).toBe(3);
         expect(writes[2]).toEqual({ model: 'hub-other/other-model' });
         await expect(trigger).toContainText('other-model');
-        await expect(draft).toHaveValue('保留这份草稿');
+        await expectDraft(draft, '保留这份草稿');
         await page.goto(`/#/p/${project.id}/canvas`);
         const cardTrigger = page.getByTestId('session-model-trigger').first();
         await expect(cardTrigger).toContainText('other-model');
@@ -224,7 +225,7 @@ for (const mobile of [false, true]) {
         await expect(verify).toContainText('不会新建会话、发送消息或自动切换到所选模型');
         expect(writes).toEqual([]);
         await verify.getByRole('button', { name: '取消' }).click();
-        await expect(trigger).toBeFocused(); await expect(draft).toHaveValue('验证前保留草稿');
+        await expect(trigger).toBeFocused(); await expectDraft(draft, '验证前保留草稿');
         await open(); await select(); await verify.getByRole('button', { name: '确认验证' }).click();
         await expect(scope.getByTestId('model-switch-status')).toContainText('验证条件已变化');
         expect(writes).toEqual([{ verify: true, expectedModel: original }]);
@@ -238,7 +239,7 @@ for (const mobile of [false, true]) {
         receipt = true;
         await expect(page.getByTestId('model-switch-status')).toHaveCount(0);
         await expect(trigger).toContainText('original');
-        await expect(draft).toHaveValue('验证前保留草稿');
+        await expectDraft(draft, '验证前保留草稿');
         await open(); await expect(row).not.toContainText('验证原会话'); if (mobile) await row.tap(); else await row.click();
         const confirm = page.getByTestId('model-switch-confirm');
         await expect(confirm).toBeVisible();
@@ -247,7 +248,7 @@ for (const mobile of [false, true]) {
         await expect.poll(() => writes.length).toBe(3);
         expect(writes[2]).toEqual({ model: target });
         await expect(trigger).toContainText('native-model');
-        await expect(draft).toHaveValue('验证前保留草稿');
+        await expectDraft(draft, '验证前保留草稿');
       } finally { rmSync(dir, { recursive: true, force: true }); }
     });
   }

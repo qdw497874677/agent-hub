@@ -125,7 +125,7 @@ export function ContextMeter({ usage }: { usage: ContextUsage }) {
         data-testid="context-bar"
         data-open={open}
         aria-hidden={!open}
-        className="pointer-events-none invisible absolute right-0 bottom-full z-20 mb-1.5 w-52 rounded-[var(--radius-overlay)] border border-hair bg-overlay px-2.5 py-2 opacity-0 shadow-overlay transition-opacity duration-150 group-hover:visible group-hover:opacity-100 group-has-[:focus-visible]:visible group-has-[:focus-visible]:opacity-100 data-[open=true]:visible data-[open=true]:opacity-100 motion-reduce:transition-none"
+        className="pointer-events-none invisible absolute right-0 bottom-full z-20 mb-1.5 w-52 rounded-[var(--radius-overlay)] border border-hair glass-overlay px-2.5 py-2 opacity-0 shadow-overlay transition-opacity duration-150 group-hover:visible group-hover:opacity-100 group-has-[:focus-visible]:visible group-has-[:focus-visible]:opacity-100 data-[open=true]:visible data-[open=true]:opacity-100 motion-reduce:transition-none"
       >
         <span className="flex items-baseline justify-between gap-3 text-meta">
           <span className="text-tertiary">上下文</span>

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
+import { expectDraft } from './composer-draft.ts';
 
 const question = 'please-test-message-actions\n用户正文';
 const reply = '**第一行**\n\n`第二行`';
@@ -45,7 +46,14 @@ for (const width of [1280, 390]) {
         await expect(assistant.getByText('第二行', { exact: true })).toBeVisible();
         const before = await assistant.boundingBox();
         const assistantLastLine = (await assistant.getByText('第二行', { exact: true }).boundingBox())!;
-        expect(before!.y + before!.height - assistantLastLine.y - assistantLastLine.height, '正文末尾没有专用操作行').toBeLessThan(22);
+        // 照 t3code：正文下面是一行「时间 + 操作图标」，紧贴正文、不压在正文上。
+        const footer = assistant.getByTestId('message-footer');
+        const footerBox = (await footer.boundingBox())!;
+        expect(footerBox.y, '操作行在正文下面').toBeGreaterThanOrEqual(assistantLastLine.y + assistantLastLine.height - 1);
+        expect(footerBox.y - assistantLastLine.y - assistantLastLine.height, '操作行紧贴正文').toBeLessThan(16);
+        await expect(assistant.getByTestId('message-time')).toHaveText(/^\d{2}:\d{2}$/);
+        await expect(user.getByTestId('message-time')).toHaveText(/^\d{2}:\d{2}$/);
+        if (width < 600) await expect(user.getByTestId('message-time')).toHaveCSS('opacity', '1');
         if (width < 600) {
           const box = await userTrigger.boundingBox();
           expect(box?.width).toBeGreaterThanOrEqual(44);
@@ -87,7 +95,7 @@ for (const width of [1280, 390]) {
         const quote = assistant.getByTestId('message-quote');
         if (width < 600) { await assistantTrigger.tap(); await mobileMenu.getByTestId('message-quote').tap(); }
         else { await quote.focus(); await page.keyboard.press('Enter'); }
-        await expect(draft).toHaveValue('原来的草稿\n\n> **第一行**\n> \n> `第二行`\n');
+        await expectDraft(draft, '原来的草稿\n\n> **第一行**\n> \n> `第二行`\n');
         if (width < 600) await expect(draft).not.toBeFocused();
         await expect(log.getByTestId('msg-user')).toHaveCount(1);
         expect(promptRequests).toEqual([]);

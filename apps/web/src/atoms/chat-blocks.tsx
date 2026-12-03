@@ -4,6 +4,7 @@ import { AuthorTag } from './author.tsx';
 import { ProvenanceView } from './message-provenance-view.tsx';
 import { projectMessage } from './message-provenance.ts';
 import { MessageActions } from './message-actions.tsx';
+import { messageTime } from './message-times.ts';
 
 /**
  * agent 明确用提问工具问的那一句。只认工具名和输入里的字段，不从回复语气、
@@ -159,7 +160,7 @@ export function Dropdown({
         {icon}
       </button>
       {open ? (
-        <div role="menu" className={`absolute right-0 z-30 mt-1 ${width} rounded-lg border border-border bg-overlay py-1 shadow-overlay ${menuClassName}`}>
+        <div role="menu" className={`absolute right-0 z-30 mt-1 ${width} rounded-lg border border-border glass-overlay pop-in py-1 shadow-overlay ${menuClassName}`}>
           {children(() => setOpen(false))}
         </div>
       ) : null}
@@ -940,7 +941,6 @@ export function HandoffBar({ handoff }: { handoff: HandoffDto }) {
   );
 }
 
-const messageActionReserve = 'pr-[48px] pointer-fine:pr-[50px] [@media(any-pointer:coarse)]:!pr-[48px]';
 
 export function ChatBlock({
   block,
@@ -954,7 +954,8 @@ export function ChatBlock({
   recovered = false,
   stale = false,
   searchOpen = false,
-  onQuoteMessage
+  onQuoteMessage,
+  onRewind
 }: {
   block: Block;
   sessionId: string;
@@ -974,6 +975,8 @@ export function ChatBlock({
   /** 搜索时开放工具输出，退出后恢复用户的展开状态。 */
   searchOpen?: boolean;
   onQuoteMessage?: (text: string) => void;
+  /** 用户消息：「从这里重来」（分叉到这条之前）。 */
+  onRewind?: (() => void) | null;
 }) {
   if (block.kind === 'subagent') {
     const label = block.agent ?? '子代理';
@@ -1026,9 +1029,12 @@ export function ChatBlock({
     const images = block.attachments.filter((item) => item.kind === 'image');
     const others = block.attachments.filter((item) => item.kind !== 'image');
     const provenance = projectMessage(block);
-    // 排队中的消息还不能引用，但「⋯」的位置照样占着：状态切换时气泡和下面那一行都不动。
+    // 排队中的消息还不能引用，但这一行照样占着高度：状态切换时气泡和下面那一行都不动。
     const quotable = onQuoteMessage !== undefined && provenance.kind === 'ordinary' && block.text.trim() !== '';
-    const actions = quotable && !queued ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} /> : null;
+    const canQuote = quotable && !queued;
+    const actions = canQuote || onRewind ? (
+      <MessageActions key={sessionId} text={canQuote ? block.text : ''} onQuote={canQuote ? onQuoteMessage : undefined} onRewind={onRewind} at={messageTime(sessionId, block.seq)} align="end" className="min-w-0 max-w-full" />
+    ) : null;
     return (
       <div className="group/message flex min-w-0 flex-col items-end gap-1.5" data-testid="msg-user">
         {block.handoff ? <HandoffBar handoff={block.handoff} /> : null}
@@ -1063,11 +1069,10 @@ export function ChatBlock({
             <UserPromptWithServices text={block.text} sessionId={sessionId} />
           </div>
         ) : null}
-        {/* 气泡单独一行；下面只有这一行：左边是投递状态（已排队 · 撤回），右边是操作（桌面悬停显示，手机常驻）。
-            操作按钮绝对定位在这一行的右端，spacer 在操作出现时占位（气泡本身不受影响），所以发送中 / 已排队 / 已送达之间都不跳位。 */}
-        <div data-testid="msg-user-meta" className={`relative flex w-full min-w-0 flex-wrap items-center justify-end gap-x-2 ${quotable ? 'min-h-7 [@media(any-pointer:coarse)]:min-h-11' : ''}`}>
+        {/* 气泡单独一行；下面只有这一行：左边是投递状态（已排队 · 撤回），右边是时间 + 操作（桌面悬停显示，手机常驻）。
+            这一行的高度固定（细指针 28px、触屏 44px），气泡本身不受影响，所以发送中 / 已排队 / 已送达之间都不跳位。 */}
+        <div data-testid="msg-user-meta" className={`relative flex w-full min-w-0 flex-wrap items-center justify-end gap-x-2 ${quotable || onRewind ? 'min-h-7 [@media(any-pointer:coarse)]:min-h-11' : ''}`}>
           <DeliveryNote seq={block.seq} />
-          {actions ? <span aria-hidden className="h-7 w-[56px] shrink-0 [@media(any-pointer:coarse)]:w-11" /> : null}
           {actions}
         </div>
       </div>
@@ -1101,9 +1106,9 @@ export function ChatBlock({
   }
   if (block.kind === 'thinking') return <ThinkingBlock text={block.text} settings={settings} live={last && running && !stale} />;
   if (block.kind === 'text') {
-    const actions = onQuoteMessage && block.text.trim() ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} /> : null;
+    const actions = onQuoteMessage && block.text.trim() ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} at={messageTime(sessionId, block.seq)} live={last && running && !stale} /> : null;
     return (
-      <div data-testid="msg-assistant" className={`group/message relative min-w-0 ${actions ? messageActionReserve : ''}`}>
+      <div data-testid="msg-assistant" className="group/message relative flex min-w-0 flex-col gap-0.5">
         <LogMarkdown body={block.text} className="text-chat text-primary/90" />
         {actions}
       </div>

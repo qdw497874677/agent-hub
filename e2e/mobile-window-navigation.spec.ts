@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
+import { expectDraft } from './composer-draft.ts';
 
 test.afterAll(() => stopFakeWorker());
 
@@ -50,7 +51,7 @@ test('手机窗口选择、滑动和项目全部会话不影响草稿或运行',
     await expect(chooser.locator(`[data-session-id="${b}"]`)).toHaveAttribute('aria-current', 'true');
     await chooser.locator(`[data-session-id="${a}"]`).click();
     await expect(shown).toHaveAttribute('data-session-id', a);
-    await expect(shown.getByLabel('发送消息')).toHaveValue('保留的草稿');
+    await expectDraft(shown.getByLabel('发送消息'), '保留的草稿');
     await page.getByRole('button', { name: '窗口 1/2' }).click();
     await page.keyboard.press('Escape');
     await expect(chooser).toHaveCount(0);

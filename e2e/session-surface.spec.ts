@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, test, type Locator } from '@playwright/test';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
+import { expectDraft } from './composer-draft.ts';
 
 for (const width of [1280, 390]) {
   const touch = width < 640;
@@ -73,27 +74,27 @@ for (const width of [1280, 390]) {
         await expect(page).toHaveURL(new RegExp(`/focus/${b.id}$`));
         await expect.poll(() => requests).toBeGreaterThan(0);
         await expect(page.getByTestId('session-history-state')).toContainText('正在读取会话记录');
-        await expect(page.getByRole('textbox', { name: '发送消息' })).toHaveValue('');
+        await expectDraft(page.getByRole('textbox', { name: '发送消息' }), '');
         await expect(page.getByRole('log', { name: '会话记录' }).getByTestId('msg-user').filter({ hasText: '会话 A 的记录' })).toHaveCount(0);
         release();
         await expect(page.getByTestId('session-history-state')).toHaveCount(0);
         await item(await options(page.locator('body'), b.id, 2), a.id).click();
-        await expect(page.getByRole('textbox', { name: '发送消息' })).toHaveValue(draft);
+        await expectDraft(page.getByRole('textbox', { name: '发送消息' }), draft);
 
         // 只换同一运行中的 hash，不重新载入文档或伪造一份草稿。
         await page.evaluate((hash) => { window.location.hash = hash; }, `#/p/${project.id}/canvas`);
         await page.locator(`.react-flow__node-session[data-id="${a.id}"]`).getByRole('button', { name: '在画布中展开' }).click();
         let window = page.locator(`[data-testid="canvas-window"][data-session-id="${a.id}"]`);
-        await expect(window.getByRole('textbox', { name: '发送消息' })).toHaveValue(draft);
+        await expectDraft(window.getByRole('textbox', { name: '发送消息' }), draft);
         await expect(window.getByTestId('msg-user').filter({ hasText: '会话 A 的记录' })).toBeVisible();
         await page.screenshot({ path: testInfo.outputPath(`session-canvas-${width}.png`) });
         await item(await options(window, a.id, 1), b.id).click();
         window = page.locator(`[data-testid="canvas-window"][data-session-id="${b.id}"]`);
         await expect(window).toBeVisible();
         await expect(page).toHaveURL(/\/canvas$/);
-        await expect(window.getByRole('textbox', { name: '发送消息' })).toHaveValue('');
+        await expectDraft(window.getByRole('textbox', { name: '发送消息' }), '');
         await item(await options(window, b.id, 2), a.id).click();
-        await expect(page.locator(`[data-testid="canvas-window"][data-session-id="${a.id}"]`).getByRole('textbox', { name: '发送消息' })).toHaveValue(draft);
+        await expectDraft(page.locator(`[data-testid="canvas-window"][data-session-id="${a.id}"]`).getByRole('textbox', { name: '发送消息' }), draft);
       } finally {
         release();
         stopFakeWorker();

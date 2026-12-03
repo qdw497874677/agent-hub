@@ -5,6 +5,7 @@ import { test, expect, type Locator, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, stopFakeWorker, FAKE_AGENT_ID } from './fake-worker.ts';
 import { hideSessionOptions, showSessionOptions } from './session-composer-controls.ts';
+import { expectDraft } from './composer-draft.ts';
 
 /**
  * 输入框底栏的主控件垂直对齐；手机把模式与思考强度收入非模态设置，不与模型抢宽度。
@@ -115,7 +116,7 @@ async function exercise(page: Page, scope: Locator, label: string, touch: boolea
   const send = scope.getByRole('button', { name: '发送', exact: true });
   const text = scope.getByRole('textbox', { name: '发送消息' });
   if (sharedDraft) {
-    await expect(text).toHaveValue('跨宿主保留的草稿');
+    await expectDraft(text, '跨宿主保留的草稿');
     await expect(scope.getByRole('list', { name: '待发送的附件' })).toContainText('a.txt');
     await expect(send).toBeEnabled();
     await text.fill('');

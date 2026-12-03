@@ -5,6 +5,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi, mailedLink } from './login.ts';
 import { currentRun } from './run-id.ts';
+import { expectDraft } from './composer-draft.ts';
 
 test.afterAll(() => stopFakeWorker());
 
@@ -130,7 +131,7 @@ test('手机浏览器返回：会话草稿经设置目录和详情往返保留',
     await expect(page).toHaveURL(/#\/settings$/);
     await page.goBack();
     await expect(page).toHaveURL(sourceURL);
-    await expect(composer).toHaveValue('返回设置前的会话草稿');
+    await expectDraft(composer, '返回设置前的会话草稿');
   } finally {
     stopFakeWorker();
     rmSync(root, { recursive: true, force: true });

@@ -794,11 +794,11 @@ export function SearchPalette({
   let lastGroup = '';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 px-3 pt-16 md:pt-24" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center glass-backdrop px-3 pt-16 md:pt-24" onClick={onClose}>
       <div
         role="dialog"
         aria-label="命令面板"
-        className="flex max-h-[70vh] w-full max-w-[600px] flex-col overflow-hidden rounded-overlay border border-border bg-overlay shadow-overlay"
+        className="flex max-h-[70vh] w-full max-w-[600px] flex-col overflow-hidden rounded-overlay border border-border glass-dialog shadow-overlay"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center gap-2 border-b border-hair px-3">
