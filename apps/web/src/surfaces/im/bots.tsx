@@ -422,6 +422,12 @@ function BotForm({ projectId, bot, onDone }: { projectId: string; bot: BotRecord
   const [more, setMore] = useState(false);
   const client = useQueryClient();
   const optionsError = botOptionsProblem(options);
+  const selectRuntime = (next: string) => {
+    if (next === agentId) return;
+    setAgentId(next);
+    setModel('');
+    setOptions([]);
+  };
   const setOption = (index: number, patch: Partial<BotOptionRow>) =>
     setOptions((rows) => rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   const save = useMutation({
@@ -467,7 +473,7 @@ function BotForm({ projectId, bot, onDone }: { projectId: string; bot: BotRecord
         <div className="flex flex-wrap gap-1" role="radiogroup" aria-label="运行时">
           {RUNTIMES.map((r) => (
             <button key={r.id} type="button" role="radio" aria-checked={agentId === r.id} data-testid="bot-runtime" data-runtime={r.id}
-              onClick={() => setAgentId(r.id)}
+              onClick={() => selectRuntime(r.id)}
               className={`min-h-9 rounded-md border px-2.5 py-1 hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px] ${agentId === r.id ? 'border-strong bg-selected text-primary' : 'border-hair text-secondary'}`}>{r.label}</button>
           ))}
           {!known ? <span className="rounded-sm border border-fg/40 bg-selected px-2.5 py-1 text-primary">{agentId}</span> : null}

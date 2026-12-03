@@ -94,7 +94,9 @@ for (const width of [1280, 390]) {
       } else {
         await expect(search).toBeFocused();
       }
-      await expect(pickerDialog.getByRole('option', { name: /Lumen R2.*本机 · native.*native\/a.*当前/ })).toBeVisible();
+      const reported = pickerDialog.getByRole('option', { name: /Lumen R2.*本机 · native.*native\/a.*最近报告/ });
+      await expect(reported).toBeVisible();
+      await expect(reported).not.toHaveAttribute('data-current');
       await expect(pickerDialog.getByRole('option', { name: /Lumen R2.*Hub · hub-nova.*hub-nova\/lumen-2/ })).toBeVisible();
       await search.fill('hub · hub-nova');
       await expect(pickerDialog.getByRole('option')).toHaveCount(1);
