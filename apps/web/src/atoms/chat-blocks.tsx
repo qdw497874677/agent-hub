@@ -1026,9 +1026,11 @@ export function ChatBlock({
     const images = block.attachments.filter((item) => item.kind === 'image');
     const others = block.attachments.filter((item) => item.kind !== 'image');
     const provenance = projectMessage(block);
-    const actions = onQuoteMessage && !queued && provenance.kind === 'ordinary' && block.text.trim() ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} /> : null;
+    // 排队中的消息还不能引用，但「⋯」的位置照样占着：状态切换时气泡和下面那一行都不动。
+    const quotable = onQuoteMessage !== undefined && provenance.kind === 'ordinary' && block.text.trim() !== '';
+    const actions = quotable && !queued ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} /> : null;
     return (
-      <div className={`group/message relative flex min-w-0 flex-col items-end gap-1.5 ${actions ? messageActionReserve : ''}`} data-testid="msg-user">
+      <div className="group/message flex min-w-0 flex-col items-end gap-1.5" data-testid="msg-user">
         {block.handoff ? <HandoffBar handoff={block.handoff} /> : null}
         {showAuthor && provenance.kind === 'ordinary' ? <AuthorTag author={block.author} /> : null}
         {images.length > 0 ? (
@@ -1061,8 +1063,13 @@ export function ChatBlock({
             <UserPromptWithServices text={block.text} sessionId={sessionId} />
           </div>
         ) : null}
-        {actions}
-        <DeliveryNote seq={block.seq} />
+        {/* 气泡单独一行；下面只有这一行：左边是投递状态（已排队 · 撤回），右边是操作（桌面悬停显示，手机常驻）。
+            操作按钮绝对定位在这一行的右端，spacer 在操作出现时占位（气泡本身不受影响），所以发送中 / 已排队 / 已送达之间都不跳位。 */}
+        <div data-testid="msg-user-meta" className={`relative flex w-full min-w-0 flex-wrap items-center justify-end gap-x-2 ${quotable ? 'min-h-7 [@media(any-pointer:coarse)]:min-h-11' : ''}`}>
+          <DeliveryNote seq={block.seq} />
+          {actions ? <span aria-hidden className="h-7 w-[56px] shrink-0 [@media(any-pointer:coarse)]:w-11" /> : null}
+          {actions}
+        </div>
       </div>
     );
   }
