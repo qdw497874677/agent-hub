@@ -55,7 +55,9 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
   const state = mkdtempSync(join(tmpdir(), 'hub-e2e-mobile-'));
   const gate = join(state, 'gate');
   mkdirSync(gate, { recursive: true });
-  const agents = [{ id: 'fakeacp', label: '假 ACP', command: process.execPath, args: [FAKE, '--gate-dir', gate], listModelsArgs: [FAKE, '--models'] }];
+  // Use the OpenCode adapter with the local fake ACP process: this worker really
+  // advertises the configured provider protocol (a generic ACP worker does not).
+  const agents = [{ id: 'opencode', label: '假 ACP', command: process.execPath, args: [FAKE, '--gate-dir', gate], listModelsArgs: [FAKE, '--models'] }];
   const worker: ChildProcess = spawn(process.execPath, ['apps/worker/src/main.ts'], {
     env: {
       PATH, HOME: state, HUB_URL: hubUrl, HUB_WORKER_CREDENTIAL: credential, WORKER_ID: workerId, WORKER_ORIGIN: 'remote', WORKER_LABEL: label,
@@ -92,7 +94,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     });
     expect(patched.ok(), await patched.text()).toBe(true);
     const task = (await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '手机进度' }, headers })).json()) as { id: string };
-    const derived = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId: 'fakeacp', model: '' }, headers });
+    const derived = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId: 'opencode', model: '', workerId }, headers });
     expect(derived.ok(), await derived.text()).toBe(true);
     const session = (await derived.json()) as { id: string };
 
@@ -165,7 +167,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 800 });
       await expect(page.getByTestId('pending-unknown')).toContainText('未收到回执');
-      await expect(page.getByTestId('pending-unknown')).toContainText('重试会沿用同一消息');
+      await expect(page.getByTestId('pending-unknown')).toContainText('沿用同一消息 ID');
       await expect(page.getByTestId('pending-unknown')).toContainText('不会取消消息');
       await expect(hint).toHaveCount(0);
     }
@@ -205,11 +207,14 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
       const before = await box();
       await page.evaluate(() => window.dispatchEvent(new Event('test-stream-pause')));
       const sync = log.getByTestId('session-sync-state');
-      await expect(sync).toHaveAttribute('data-state', 'stale');
+      const stream = page.getByTestId('stream-status');
+      await expect(stream).toContainText('实时连接未就绪');
+      await expect(sync).toHaveCount(0);
       await expect(hint).toHaveCount(0);
       await expect(bubble.getByTestId('delivery-note')).toHaveCount(0);
       expect(await box()).toEqual(before);
       await page.evaluate(() => window.dispatchEvent(new Event('test-stream-resume')));
+      await expect(stream).toHaveCount(0);
       await expect(sync).toHaveCount(0);
       await expect(hint).toHaveAttribute('data-stage', 'runtime');
       expect(await box()).toEqual(before);
