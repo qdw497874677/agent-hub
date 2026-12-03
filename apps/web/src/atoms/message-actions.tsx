@@ -49,7 +49,7 @@ const iconButton = 'flex size-7 items-center justify-center rounded-md text-tert
  * 消息下方的一行（照 t3code）：时间 + 操作图标。
  *
  * 桌面（细指针）：悬停或键盘聚焦到这条消息时淡入；图标是复制、引用到输入框、从这里重来，
- * 「⋯」（msg-menu）里是同样的动作，原来从「⋯」进入的路径不变。
+ * 桌面只有图标（「从这里重来」是 msg-rewind），没有第二个菜单。
  * 触屏：没有悬停，整行常显；只放时间和一个 44px 的「⋯」，动作都在菜单里。
  * 只接收当前消息可见的正文；不从 DOM 或相邻工作过程拼文本。
  */
@@ -141,15 +141,11 @@ export function MessageActions({ text, onQuote, at, onRewind, align = 'start', l
           <Icon name="quote" size={14} />
         </button>
       </> : null}
-      {canRewind ? <>
-        <button type="button" data-testid="message-rewind" aria-label="从这里重来" title="从这里重来" onClick={() => onRewind?.()} className={iconButton}>
+      {canRewind ? (
+        <button type="button" data-testid="msg-rewind" aria-label="从这里重来" title="从这里重来" onClick={() => onRewind?.()} className={iconButton}>
           <Icon name="undo" size={14} />
         </button>
-        <button type="button" data-testid="msg-menu" aria-label="更多消息操作" aria-haspopup="menu" aria-expanded={anchor !== null} title="更多"
-          onClick={(event) => openMenu(event.currentTarget)} className={iconButton}>
-          <Icon name="more" size={14} />
-        </button>
-      </> : null}
+      ) : null}
     </div>
   );
   return (

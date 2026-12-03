@@ -1,1 +1,5 @@
 - #303: merging master into feat/t3code-extras, resolving conflicts (5 files)
+- #303 merge committed locally; next typecheck/ci/e2e
+- running t3x e2e set -> /tmp/t3x-e2e.log, CI -> /tmp/t3x-ci.log
+- t3x e2e: 8 fail (rich composer: getByLabel('发送消息') not input in user-message-meta, prompt-receipt-offline x3; rewind/native-rewind/mobile-focus to inspect)
+- #303: removed desktop ⋯ duplicate menu (icons only, msg-rewind), msg-meta testid, fixed specs; rerunning failing specs -> /tmp/t3x-e2e2.log

@@ -158,7 +158,7 @@ for (const width of [1280, 390]) {
           if (shots) await page.screenshot({ path: join(shots, `t3-extras-footer-menu-${width}.png`) });
           await menu.getByTestId('msg-rewind').tap();
         } else {
-          // 桌面：平时淡出，悬停淡入；图标是复制 / 引用 / 从这里重来，⋯ 里是同样的动作
+          // 桌面：平时淡出，悬停淡入；图标是复制 / 引用 / 从这里重来，不再有第二个菜单
           await page.mouse.move(0, 0);
           await expect(user.getByTestId('message-actions')).toHaveCSS('opacity', '0');
           await user.hover();
@@ -169,13 +169,10 @@ for (const width of [1280, 390]) {
           await expect(user.getByRole('button', { name: '从这里重来' })).toBeVisible();
           await expect(assistant.getByRole('button', { name: '从这里重来' })).toHaveCount(0);
           if (shots) await page.screenshot({ path: join(shots, `t3-extras-footer-${width}.png`) });
-          await user.getByTestId('msg-menu').click();
-          const menu = page.getByRole('menu', { name: '消息操作' });
-          await expect(menu.getByTestId('msg-rewind')).toBeVisible();
-          await page.keyboard.press('Escape');
-          await expect(menu).toHaveCount(0);
-          await user.hover();
-          await user.getByTestId('message-rewind').click();
+          // 桌面只有图标，没有第二个菜单
+          await expect(user.getByTestId('msg-menu')).toHaveCount(0);
+          await expect(page.getByRole('menu', { name: '消息操作' })).toHaveCount(0);
+          await user.getByTestId('msg-rewind').click();
         }
         await expect(page.getByTestId('rewind-dialog')).toBeVisible();
       } finally {
@@ -196,22 +193,24 @@ for (const width of [1280, 390]) {
 
         const openMenu = async () => {
           if (width < 600) await user.getByTestId('message-actions-trigger').tap();
-          else { await user.hover(); await user.getByTestId('msg-menu').click(); }
           const menu = page.getByRole('menu', { name: '消息操作' });
           await expect(menu).toBeVisible();
           return menu;
         };
-        let menu = await openMenu();
+        // 桌面没有消息菜单（只有图标），菜单的玻璃样式只在触屏验证
+        if (width < 600) {
+        const menu = await openMenu();
         const style = await menu.evaluate((node) => ({ blur: getComputedStyle(node).backdropFilter, transition: getComputedStyle(node).transitionDuration, background: getComputedStyle(node).backgroundColor }));
         expect(style.blur, '深色 16px / 浅色 12px 模糊').toMatch(/blur\(1[26]px\)/);
         expect(style.transition).toContain('0.12s');
         expect(style.background, '半透明底').toMatch(/rgba?\(.*,\s*0?\.\d+\)|color\(srgb .* \/ 0\.\d+\)|oklab\(.* \/ 0\.\d+\)/);
         if (shots) await page.screenshot({ path: join(shots, `t3-extras-glass-menu-${width}.png`) });
         await page.keyboard.press('Escape');
+        }
 
         // 对话框遮罩：压暗 + 模糊
         if (width < 600) { await user.getByTestId('message-actions-trigger').tap(); await page.getByRole('menu', { name: '消息操作' }).getByTestId('msg-rewind').tap(); }
-        else { await user.hover(); await user.getByTestId('message-rewind').click(); }
+        else { await user.hover(); await user.getByTestId('msg-rewind').click(); }
         await expect(page.getByTestId('rewind-dialog')).toBeVisible();
         const scrim = await page.locator('.glass-backdrop').first().evaluate((node) => getComputedStyle(node).backdropFilter);
         expect(scrim).toContain('blur(4px)');
@@ -221,9 +220,11 @@ for (const width of [1280, 390]) {
 
         // 减少动态效果：浮层直接出现，没有过渡
         await page.emulateMedia({ reducedMotion: 'reduce' });
-        menu = await openMenu();
-        expect(await menu.evaluate((node) => getComputedStyle(node).transitionDuration)).toBe('0s');
-        await page.keyboard.press('Escape');
+        if (width < 600) {
+          const reduced = await openMenu();
+          expect(await reduced.evaluate((node) => getComputedStyle(node).transitionDuration)).toBe('0s');
+          await page.keyboard.press('Escape');
+        }
         await page.emulateMedia({ reducedMotion: 'no-preference' });
       } finally {
         rmSync(dir, { recursive: true, force: true });

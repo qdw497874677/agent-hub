@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { FAKE_AGENT_ID, ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
+import { expectDraft } from './composer-draft.ts';
 import { loginByApi } from './login.ts';
 
 const shots = process.env['E2E_SCREENSHOTS'];
@@ -33,7 +34,7 @@ for (const width of [1280, 390]) {
         const composer = page.getByLabel('发送消息');
         await composer.fill('你好');
         await page.getByRole('button', { name: /^(发送|排队发送)$/ }).click();
-        await expect(composer).toHaveValue('');
+        await expectDraft(composer, '');
 
         const user = page.getByRole('log', { name: '会话记录' }).getByTestId('msg-user').filter({ hasText: '你好' });
         const bubble = user.locator('div.rounded-\\[18px\\]');
@@ -47,7 +48,7 @@ for (const width of [1280, 390]) {
           const groups = await user.getByTestId('message-actions').count();
           expect.soft(groups, label).toBe(1);
           if (width < 600) expect.soft(triggers, label).toBe(1);
-          else expect.soft(await user.getByTestId('message-copy').count(), label).toBe(1);
+          else expect.soft(await user.getByTestId('message-copy').count(), label).toBeLessThanOrEqual(1); // 排队中的消息暂不能复制，但绝不出现第二组
           // 操作在气泡下面，不在气泡右侧
           const actions = groups > 0 ? await user.getByTestId('message-actions').boundingBox() : null;
           expect.soft(actions, label).not.toBeNull();
@@ -60,6 +61,7 @@ for (const width of [1280, 390]) {
         writeFileSync(`${gate}.go`, 'go\n');
         await expect(user.getByTestId('delivery-note')).toHaveCount(0);
         await measure('delivered');
+        if (width >= 600) expect(await user.getByTestId('message-copy').count()).toBe(1);
         if (shots) await page.screenshot({ path: join(shots, `msg-delivered-${width}.png`) });
         expect.soft(Math.max(...xs) - Math.min(...xs), `气泡右边缘 ${xs.join(',')}`).toBeLessThanOrEqual(0.5);
         // 第二条起带「从这里重来」：触屏收进同一个「⋯」菜单，桌面是同一行第三个图标；不再有单独的第二个入口
