@@ -5,17 +5,18 @@ import { copyText } from './clipboard.ts';
 import { Icon } from './icons.tsx';
 import { MENU_WIDTH, menuPosition } from './session-actions.ts';
 
-type MessageAction = 'copy' | 'quote';
+type MessageAction = 'copy' | 'quote' | 'rewind';
 
-function MessageMenu({ anchor, state, onPick, onClose }: {
+function MessageMenu({ anchor, state, rewind, onPick, onClose }: {
   anchor: { x: number; y: number };
+  rewind: boolean;
   state: 'idle' | 'copied' | 'manual';
   onPick: (id: MessageAction) => void;
   onClose: (refocus: boolean) => void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => { menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true }); }, []);
-  const position = menuPosition(anchor, 2, { width: window.innerWidth, height: window.innerHeight });
+  const position = menuPosition(anchor, rewind ? 3 : 2, { width: window.innerWidth, height: window.innerHeight });
   const onKey = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(true); return; }
     if (event.key === 'Tab') { onClose(false); return; }
@@ -32,12 +33,17 @@ function MessageMenu({ anchor, state, onPick, onClose }: {
     <div ref={menu} role="menu" aria-label="消息操作" data-testid="message-actions-menu" onKeyDown={onKey} className="fixed z-[61] flex flex-col rounded-lg border border-border bg-overlay py-1 shadow-overlay" style={{ left: position.left, top: position.top, minWidth: MENU_WIDTH }}>
       <button type="button" role="menuitem" data-testid="message-copy" data-state={state} className={itemClass} onClick={() => onPick('copy')}>{state === 'copied' ? '已复制' : '复制消息'}</button>
       <button type="button" role="menuitem" data-testid="message-quote" className={itemClass} onClick={() => onPick('quote')}>引用到输入框</button>
+      {rewind ? <button type="button" role="menuitem" data-testid="msg-rewind" className={itemClass} onClick={() => onPick('rewind')}>从这里重来</button> : null}
     </div>
   </>, document.body);
 }
 
-/** 只接收当前消息可见的正文；不从 DOM 或相邻工作过程拼文本。 */
-export function MessageActions({ text, onQuote }: { text: string; onQuote: (text: string) => void }) {
+/**
+ * 只接收当前消息可见的正文；不从 DOM 或相邻工作过程拼文本。
+ * `inline`：作为气泡下面「元信息行」里的一格（用户消息）；默认绝对定位在右上角（助手消息）。
+ * `onRewind`：有就把「从这里重来」收进同一处——触屏是同一个「⋯」菜单里的一项，桌面是第三个图标。
+ */
+export function MessageActions({ text, onQuote, onRewind = null, inline = false }: { text: string; onQuote: (text: string) => void; onRewind?: (() => void) | null; inline?: boolean }) {
   // 复制时冻结正文：流式更新不能替换手动复制框里的选中内容。
   const [copy, setCopy] = useState<{ copied: boolean; manualText: string | null; attempts: number }>({ copied: false, manualText: null, attempts: 0 });
   const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -84,7 +90,7 @@ export function MessageActions({ text, onQuote }: { text: string; onQuote: (text
   };
   return (
     <div data-find-skip="" className="contents">
-      <div data-testid="message-actions" data-state={copy.copied ? 'copied' : copy.manualText !== null ? 'manual' : 'idle'} className="absolute right-0 top-0 pointer-fine:opacity-0 pointer-fine:group-hover/message:opacity-100 pointer-fine:group-focus-within/message:opacity-100 [@media(any-pointer:coarse)]:!opacity-100 transition-opacity motion-reduce:transition-none">
+      <div data-testid="message-actions" data-state={copy.copied ? 'copied' : copy.manualText !== null ? 'manual' : 'idle'} className={`${inline ? 'relative shrink-0' : 'absolute right-0 top-0'} pointer-fine:opacity-0 pointer-fine:group-hover/message:opacity-100 pointer-fine:group-focus-within/message:opacity-100 [@media(any-pointer:coarse)]:!opacity-100 transition-opacity motion-reduce:transition-none`}>
         {touch ? <button ref={trigger} type="button" data-testid="message-actions-trigger" aria-label="消息操作" aria-haspopup="menu" aria-expanded={anchor !== null} title="消息操作" onClick={(event) => {
           if (anchor) { closeMenu(false); return; }
           const rect = event.currentTarget.getBoundingClientRect();
@@ -98,12 +104,15 @@ export function MessageActions({ text, onQuote }: { text: string; onQuote: (text
           <button type="button" data-testid="message-quote" aria-label="引用到输入框" title="引用到输入框" onClick={() => onQuote(text)} className="flex size-7 items-center justify-center rounded-sm text-tertiary hover:bg-card-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-ring">
             <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M10 11H5a2 2 0 0 0-2 2v5h6v-5c0-3 1-5 3-6M21 11h-5a2 2 0 0 0-2 2v5h6v-5c0-3 1-5 3-6" /></svg>
           </button>
+          {onRewind ? <button type="button" data-testid="msg-rewind" aria-label="从这里重来" title="从这里重来" onClick={onRewind} className="flex size-7 items-center justify-center rounded-sm text-tertiary hover:bg-card-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-ring">
+            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /></svg>
+          </button> : null}
         </div>}
       </div>
       {anchor ? <MessageMenu
-        anchor={anchor} state={copy.copied ? 'copied' : copy.manualText !== null ? 'manual' : 'idle'}
+        anchor={anchor} rewind={onRewind !== null} state={copy.copied ? 'copied' : copy.manualText !== null ? 'manual' : 'idle'}
         onClose={closeMenu}
-        onPick={(id) => { closeMenu(true); if (id === 'copy') copyMessage(); else onQuote(text); }}
+        onPick={(id) => { closeMenu(true); if (id === 'copy') copyMessage(); else if (id === 'rewind') onRewind?.(); else onQuote(text); }}
       /> : null}
       <span role="status" aria-live="polite" className="sr-only">{copy.copied ? '已复制' : copy.manualText !== null ? '没法写入剪贴板，请手动复制' : ''}</span>
       {copy.manualText !== null ? <div className="w-full min-w-0 max-w-full text-left">

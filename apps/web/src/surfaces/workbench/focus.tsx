@@ -1303,7 +1303,7 @@ export function FocusView({
               <FileLinksContext.Provider value={fileLinks}>
                 <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds }}>
                   {timelineItems.map((item) => {
-                    const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false) => (
+                    const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false, onRewind: (() => void) | null = null) => (
                       <ChatBlock
                         key={index}
                         block={block}
@@ -1318,6 +1318,7 @@ export function FocusView({
                         recovered={recovered}
                         searchOpen={findOpen}
                         onQuoteMessage={quoteMessageToChat}
+                        onRewind={onRewind}
                       />
                     );
                     if (item.type === 'work') {
@@ -1331,9 +1332,8 @@ export function FocusView({
                     }
                     const { block, index } = item;
                     return (
-                      <TurnFrag key={index} badge={block.kind === 'prompt' ? badgeBefore(block.seq) : null} onOpen={openTurn}
-                        onRewind={block.kind === 'prompt' && block.seq > 0 ? () => setRewindAt(block.seq) : null}>
-                        {renderBlock(item)}
+                      <TurnFrag key={index} badge={block.kind === 'prompt' ? badgeBefore(block.seq) : null} onOpen={openTurn}>
+                        {renderBlock(item, false, block.kind === 'prompt' && block.seq > 0 ? () => setRewindAt(block.seq) : null)}
                       </TurnFrag>
                     );
                   })}
@@ -1360,6 +1360,7 @@ export function FocusView({
                         running={false}
                         showAuthor={showAuthor}
                         queued={pending.state === 'queued'}
+                        onQuoteMessage={quoteMessageToChat}
                       />
                     )}
                   />
@@ -1607,38 +1608,11 @@ function TurnBadge({ turn, onOpen }: { turn: TurnRow; onOpen: (turn: number) => 
     </button>
   );
 }
-function TurnFrag({ badge, onOpen, onRewind, children }: { badge: TurnRow | null; onOpen: (turn: number) => void; onRewind: (() => void) | null; children: ReactNode }) {
+function TurnFrag({ badge, onOpen, children }: { badge: TurnRow | null; onOpen: (turn: number) => void; children: ReactNode }) {
   return (
     <>
       {badge ? <TurnBadge turn={badge} onOpen={onOpen} /> : null}
-      {onRewind ? (
-        <div className="group/msg relative flex flex-col">
-          {children}
-          <MessageMenu onRewind={onRewind} />
-        </div>
-      ) : children}
+      {children}
     </>
-  );
-}
-
-/** 用户消息下面的「⋯」：目前只有「从这里重来」。 */
-function MessageMenu({ onRewind }: { onRewind: () => void }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="relative -mt-0.5 flex justify-end">
-      <button type="button" aria-label="消息操作" aria-expanded={open} data-testid="msg-menu"
-        className="flex min-h-9 min-w-9 items-center justify-center rounded-sm px-1.5 text-meta leading-5 text-tertiary hover:bg-hair/40 hover:text-primary"
-        onClick={() => setOpen((v) => !v)}>
-        ⋯
-      </button>
-      {open ? (
-        <div role="menu" className="absolute right-0 top-6 z-20 min-w-[132px] rounded-lg border border-border bg-overlay py-1 shadow-overlay" onMouseLeave={() => setOpen(false)}>
-          <button type="button" role="menuitem" data-testid="msg-rewind" className="block w-full px-3 py-1.5 text-left text-sub text-primary hover:bg-hair/40"
-            onClick={() => { setOpen(false); onRewind(); }}>
-            从这里重来
-          </button>
-        </div>
-      ) : null}
-    </div>
   );
 }
