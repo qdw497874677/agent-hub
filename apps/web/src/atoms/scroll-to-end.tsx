@@ -27,7 +27,7 @@ export function ScrollToEnd({
         event.stopPropagation();
         onClick();
       }}
-      className="nodrag absolute bottom-4 left-1/2 z-10 inline-flex min-h-[40px] -translate-x-1/2 items-center gap-1.5 rounded-full border border-strong bg-overlay px-3.5 text-meta text-secondary shadow-overlay transition-colors hover:border-fg/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring motion-safe:animate-[scroll-to-end-in_var(--dur-base)_var(--ease-drawer)] motion-reduce:animate-none"
+      className="nodrag absolute bottom-4 left-1/2 z-10 inline-flex min-h-[40px] -translate-x-1/2 items-center gap-1.5 rounded-full border border-border bg-overlay px-3.5 text-meta text-secondary shadow-overlay transition-colors hover:border-fg/40 hover:text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring motion-safe:animate-[scroll-to-end-in_var(--dur-base)_var(--ease-drawer)] motion-reduce:animate-none"
     >
       <span aria-hidden className="text-tertiary">
         ↓

@@ -1238,7 +1238,7 @@ export function FocusView({
             role="log"
             aria-label="会话记录"
             data-compact={settings.compact ? 'true' : undefined}
-            className={`mx-auto flex w-full max-w-[800px] flex-col px-3 md:px-4 ${settings.compact ? 'gap-2 py-3 text-[0.95em]' : 'gap-5 py-6'}`}
+            className={`mx-auto flex w-full max-w-[768px] flex-col px-3 md:px-4 ${settings.compact ? 'gap-2 py-3 text-[0.95em]' : 'gap-5 py-6'}`}
           >
             {origin.kind === 'fork' && inherited.length > 0 ? (
               <section aria-label="分叉前的会话" className="flex flex-col gap-4 opacity-60" data-testid="fork-inherited">
@@ -1390,7 +1390,7 @@ export function FocusView({
       </div>
 
       <div className="shrink-0 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-        <div className="mx-auto w-full max-w-[800px] px-3 md:px-4" data-testid="composer-lane">
+        <div className="mx-auto w-full max-w-[768px] px-3 md:px-4" data-testid="composer-lane">
           {linkedSessions.length > 0 ? (
             <div
               ref={chipsRef}
@@ -1622,7 +1622,7 @@ function MessageMenu({ onRewind }: { onRewind: () => void }) {
         ⋯
       </button>
       {open ? (
-        <div role="menu" className="absolute right-0 top-6 z-20 min-w-[132px] rounded-lg border border-strong bg-overlay py-1 shadow-overlay" onMouseLeave={() => setOpen(false)}>
+        <div role="menu" className="absolute right-0 top-6 z-20 min-w-[132px] rounded-lg border border-border bg-overlay py-1 shadow-overlay" onMouseLeave={() => setOpen(false)}>
           <button type="button" role="menuitem" data-testid="msg-rewind" className="block w-full px-3 py-1.5 text-left text-sub text-primary hover:bg-hair/40"
             onClick={() => { setOpen(false); onRewind(); }}>
             从这里重来

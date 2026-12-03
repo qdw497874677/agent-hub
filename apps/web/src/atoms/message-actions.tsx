@@ -29,7 +29,7 @@ function MessageMenu({ anchor, state, onPick, onClose }: {
   const itemClass = 'min-h-[44px] px-3 text-left text-meta text-secondary hover:bg-hover hover:text-primary focus-visible:bg-hover focus-visible:outline-2 focus-visible:outline-ring';
   return createPortal(<>
     <div className="fixed inset-0 z-[60]" onPointerDown={() => onClose(false)} onContextMenu={(event) => { event.preventDefault(); onClose(false); }} />
-    <div ref={menu} role="menu" aria-label="消息操作" data-testid="message-actions-menu" onKeyDown={onKey} className="fixed z-[61] flex flex-col rounded-lg border border-strong bg-overlay py-1 shadow-overlay" style={{ left: position.left, top: position.top, minWidth: MENU_WIDTH }}>
+    <div ref={menu} role="menu" aria-label="消息操作" data-testid="message-actions-menu" onKeyDown={onKey} className="fixed z-[61] flex flex-col rounded-lg border border-border bg-overlay py-1 shadow-overlay" style={{ left: position.left, top: position.top, minWidth: MENU_WIDTH }}>
       <button type="button" role="menuitem" data-testid="message-copy" data-state={state} className={itemClass} onClick={() => onPick('copy')}>{state === 'copied' ? '已复制' : '复制消息'}</button>
       <button type="button" role="menuitem" data-testid="message-quote" className={itemClass} onClick={() => onPick('quote')}>引用到输入框</button>
     </div>

@@ -357,11 +357,11 @@ export interface TerminalTheme {
 }
 
 const DARK: TerminalTheme = {
-  background: '#14181a',
-  foreground: '#e8e3d9',
-  cursor: '#d9a05b',
-  cursorAccent: '#14181a',
-  selectionBackground: '#d9a05b40',
+  background: '#000000',
+  foreground: '#f5f5f5',
+  cursor: '#b4cbff',
+  cursorAccent: '#000000',
+  selectionBackground: '#b4cbff40',
   black: '#2e3639',
   red: '#c08a6a',
   green: '#82a394',
@@ -381,11 +381,11 @@ const DARK: TerminalTheme = {
 };
 
 const LIGHT: TerminalTheme = {
-  background: '#f7f4ee',
-  foreground: '#24292b',
-  cursor: '#a5712f',
-  cursorAccent: '#f7f4ee',
-  selectionBackground: '#d9a05b55',
+  background: '#fcfcfc',
+  foreground: '#18181b',
+  cursor: '#26384e',
+  cursorAccent: '#fcfcfc',
+  selectionBackground: '#253f6333',
   black: '#3c4649',
   red: '#a35f3e',
   green: '#4f7466',

@@ -142,7 +142,7 @@ export function SessionDetails({ canvas, session, artifacts, live, onClose, onBr
         className={
           docked
             ? 'flex h-full w-full min-w-0 shrink-0 flex-col bg-surface-1'
-            : 'flex max-h-[85vh] w-full flex-col rounded-t-[var(--radius-overlay)] border-t border-strong bg-overlay pb-[env(safe-area-inset-bottom)] shadow-overlay md:h-full md:max-h-none md:w-[360px] md:rounded-none md:border-l md:border-t-0 md:pb-0'
+            : 'flex max-h-[85vh] w-full flex-col rounded-t-[var(--radius-overlay)] border-t border-border bg-overlay pb-[env(safe-area-inset-bottom)] shadow-overlay md:h-full md:max-h-none md:w-[360px] md:rounded-none md:border-l md:border-t-0 md:pb-0'
         }
         onClick={(event) => event.stopPropagation()}
       >
