@@ -24,8 +24,6 @@ import {
   type TerminalKeyId
 } from './terminal-core.ts';
 
-/** 断线时最多缓这么多字符（base64）；再长的按键丢掉，重连后一口气灌回去也不会有意义。 */
-const PENDING_LIMIT = 64 * 1024;
 /** 尺寸变化节流（§7）：拖窗口时不要每个像素都 fit 一次。 */
 const RESIZE_THROTTLE_MS = 120;
 /** 心跳（§2.2）：25s 一次，连续两次没有回音就当链路死了。 */
@@ -125,8 +123,7 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
     /** 退出 / error 之后是终态，不再自动重连；手动「重连 / 新开一个」才复位。 */
     let stopped = false;
     let disposed = false;
-    let pending: string[] = [];
-    let pendingChars = 0;
+    let ready = false;
     let sent = { cols: 0, rows: 0 };
 
     const send = (frame: TerminalClientFrame) => {
@@ -180,6 +177,8 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
 
     const fail = (message: string) => {
       stopped = true;
+      ready = false;
+      stopPing();
       dispatch({ type: 'error', message });
       if (!socketPath && isUnsupportedTerminal(message)) {
         markTerminalUnsupported(terminalSupportKeys(workerIdRef.current));
@@ -201,26 +200,28 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
         return;
       }
       socket = ws;
+      ready = false;
 
       ws.onopen = () => {
+        if (disposed || stopped || socket !== ws || ws.readyState !== WebSocket.OPEN) return;
         silentPings = 0;
-        // 断线期间敲的键先补上，再对齐尺寸（顺序反了会让 shell 按旧宽度重绘）。
-        for (const chunk of pending) send({ t: 'input', d: chunk });
-        pending = [];
-        pendingChars = 0;
         fitAndResize(true);
         startPing();
       };
 
       ws.onmessage = (event) => {
+        if (disposed || stopped || socket !== ws || ws.readyState !== WebSocket.OPEN) return;
         silentPings = 0;
         const frame = parseTerminalFrame(event.data);
         if (frame === null) return;
         switch (frame.t) {
           case 'ready':
+            ready = true;
+            attempts = 0;
             dispatch({ type: 'ready' });
             if (activeRef.current) {
               requestAnimationFrame(() => {
+                if (disposed || stopped || socket !== ws || !ready || ws.readyState !== WebSocket.OPEN) return;
                 fitAndResize(true);
                 if (!coarsePointer()) term.focus();
               });
@@ -228,10 +229,10 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
             break;
           case 'data':
             term.write(bytesFromBase64(frame.d));
-            dispatch({ type: 'data' });
             break;
           case 'exit':
             stopped = true;
+            ready = false;
             // PTY 没了就别再敲心跳；socket 由服务端收尾，onclose 看到 stopped 不会重连。
             stopPing();
             term.write(`\r\n\x1b[2m[进程已退出（code ${frame.code}）]\x1b[0m\r\n`);
@@ -248,6 +249,7 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
       ws.onclose = () => {
         if (socket !== ws) return;
         socket = null;
+        ready = false;
         stopPing();
         if (disposed || stopped) return;
         if (attempts >= TERMINAL_MAX_RETRIES) {
@@ -272,15 +274,15 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
       retryTimer = null;
       attempts = 0;
       stopped = false;
-      pending = [];
-      pendingChars = 0;
+      ready = false;
       sent = { cols: 0, rows: 0 };
+      const oldSocket = socket;
+      socket = null;
       try {
-        socket?.close();
+        oldSocket?.close();
       } catch {
         /* 已经断了 */
       }
-      socket = null;
       stopPing();
       // 「新开一个」换的是新的 shell：上一局的输出留着只会让人以为还连着。
       if (reset) term.reset();
@@ -294,15 +296,9 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
       if (text === '') return;
       // 软键盘上直接敲的字符也把粘滞 Ctrl 吸掉：否则灯还亮着，敲出来的东西却没带 Control。
       setCtrlArmed((prev) => (prev ? false : prev));
-      const payload = encodeInput(text);
-      if (socket !== null && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ t: 'input', d: payload } satisfies TerminalClientFrame));
-        return;
-      }
-      // 还没连上（首次连接、断线重连中）：先攒着，onopen 时补发。
-      if (socketPath || pendingChars + payload.length > PENDING_LIMIT) return;
-      pending.push(payload);
-      pendingChars += payload.length;
+      // 只有当前 socket 收到协议 ready 才收键；断线与预就绪期间绝不缓存或重放。
+      if (!ready || stopped || socket === null || socket.readyState !== WebSocket.OPEN) return;
+      socket.send(JSON.stringify({ t: 'input', d: encodeInput(text) } satisfies TerminalClientFrame));
     });
 
     connect();
@@ -382,7 +378,7 @@ export function TerminalPanel({ sessionId, workerId, active, notice = null, sock
   }, []);
 
   /**
-   * 按键条唯一出口：喂给 xterm 自己（`term.input` → `onData` → `encodeInput` + 断线缓存），
+   * 按键条唯一出口：喂给 xterm 自己（`term.input` → `onData` → `encodeInput`），
    * 不另开 socket；发完把焦点还给终端，但不主动把键盘顶起来。
    */
   const pressKey = (key: TerminalKeyId) => {

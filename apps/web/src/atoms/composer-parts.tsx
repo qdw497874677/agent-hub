@@ -9,6 +9,7 @@ export function ActionDot({
   canSend,
   onSend,
   onInterrupt,
+  offline = false,
   size
 }: {
   running: boolean;
@@ -16,18 +17,19 @@ export function ActionDot({
   canSend: boolean;
   onSend: () => void;
   onInterrupt: () => void;
+  offline?: boolean;
   size: 'sm' | 'md';
 }) {
   const box = size === 'sm' ? 'size-[44px] md:size-6' : 'size-[44px] md:size-7';
   const icon = size === 'sm' ? 13 : 15;
-  const label = running ? '中断' : '发送';
+  const label = running ? '中断' : offline ? '加入队列' : '发送';
   const iconSlot = 'col-start-1 row-start-1 motion-safe:transition-opacity motion-safe:duration-[var(--dur-fast)]';
   return (
     <span className="flex shrink-0 items-center gap-1.5">
       {running && canSend ? (
         <button
           type="button"
-          aria-label="排队发送"
+          aria-label={offline ? '加入队列' : '排队发送'}
           className={`grid ${box} shrink-0 place-items-center rounded-full border border-strong text-primary hover:bg-hover motion-safe:transition-[background-color,scale] motion-safe:duration-[var(--dur-fast)] motion-safe:active:scale-90`}
           title="排队发送：先交给服务器等待投递（⌘↵）"
           onClick={onSend}

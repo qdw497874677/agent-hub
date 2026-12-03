@@ -196,7 +196,7 @@ createTerminalHost({
   - **尺寸**：`ResizeObserver` 节流 120ms；容器宽或高为 0（`display:none`）时**跳过 fit**；
     切回页签后在 `requestAnimationFrame` 里再 fit 一次，避免 0 列导致的错乱。
   - 断线：一行提示 +「重连」；`exit`：`[进程已退出（code N）]` +「新开一个」；
-    `error`：显示原因，退避最多 5 次，不无限重试。
+    协议 `error` 显示原因并停止；意外断线连续退避最多 5 次。当前 socket 收到带终端 ID 的 `ready` 后重置次数，单是 WebSocket 已打开或已有输出不算就绪。
   - 主题跟现有 token（深/浅两套），字体 `ui-monospace, SFMono-Regular, Menlo, monospace`，字号 13。
   - 页签在 worker 在线、且未被探测为 `unsupported` 时渲染（**不要求 `status === 'running'`**：跑完的
     会话也能开 shell，顶栏加一行 `terminal-notice` 说明「只开 shell，不会重启 agent」）；
@@ -204,8 +204,8 @@ createTerminalHost({
 - 切走期间实例保留（不 dispose），只停 fit 与 resize 发送；`visited` 集合已存在（`focus.tsx:119`）。
 - **手机按键条**（`(pointer: coarse)` 才渲染，跟媒体查询 `change` 实时切换）：底部一条 `h-9` 的
   `Esc / Tab / Ctrl / ↑ / ↓ / ← / → / Ctrl+C`，`flex-nowrap overflow-x-auto`，不遮挡 xterm
-  （独立 `shrink-0` 块，不用 absolute）。发货走 `term.input()` → `onData` → 现有 `encodeInput`
-  与断线缓存，不另开 socket；`onPointerDown` 只 `preventDefault()`（保住键盘），动作放 `onClick`
+  （独立 `shrink-0` 块，不用 absolute）。按键经 `term.input()` → `onData` → `encodeInput`，仅当前终端已就绪才发送。
+  断线及握手期间的输入（包括回车）不缓存、不重放，也不另开 socket；`onPointerDown` 只 `preventDefault()`（保住键盘），动作放 `onClick`
   （拖动按键条滚动不会误发 Esc）。粘滞 `Ctrl` 只作用于方向键（`\x1b[1;5A/B/C/D`，readline/zsh
   的跳词序列），一次性修饰：点任何别的键或软键盘直接敲字都吸掉，界面不会停在「灯亮着但没带
   Control」的半成品状态。`visualViewport.resize` 额外触发一次 fit（120ms 节流），键盘弹出后

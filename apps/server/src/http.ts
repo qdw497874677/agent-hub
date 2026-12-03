@@ -232,6 +232,7 @@ import type { createWorktreePlans } from './worktree-plans.ts';
 
 export interface AppOptions {
   readonly developmentServices?: DevelopmentServicesRoutes;
+  readonly installDevelopmentBrowser?: (app: Hono) => void;
   readonly terminalBridge?: Pick<TerminalBridge, 'available'>;
   readonly workdirTerminals?: ReturnType<typeof createWorkdirTerminalService>;
   readonly workdirTerminalAdmin?: WorkdirTerminalAdminOptions;
@@ -442,6 +443,7 @@ export function createApp(options: AppOptions): Hono {
     // 授权中间件要先于下面所有路由注册（Hono 按注册顺序走）。
     installAccess(app, deps, subjectOf);
     installDevelopmentServicesRoutes(app, options.developmentServices, principalOf);
+    options.installDevelopmentBrowser?.(app);
     installHandoffMutationGate(app, deps, '/api', subjectOf);
     if (options.worktreePlans) installWorktreePlanRoutes(app, options.worktreePlans, subjectOf);
     if (options.agentHandoff) installAgentHandoffRoutes(app, options.agentHandoff, principalOf);

@@ -3,7 +3,10 @@ import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
+import { createEmbeddedBrowserPort } from './embedded-browser-port.ts';
+import { createDevelopmentBrowserBridge } from './development-browser-bridge.ts';
+import { installDevelopmentBrowserRoutes } from './development-browser-routes.ts';
 
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
@@ -227,6 +230,7 @@ let serverGateway: ServerGateway | null = null;
 /** 会话终端桥接：浏览器 WS ↔ worker PTY。装配在 serverGateway 之后。 */
 let terminalBridge: TerminalBridge | null = null;
 let workdirTerminals: ReturnType<typeof createWorkdirTerminalService> | null = null;
+let developmentBrowser: ReturnType<typeof createDevelopmentBrowserBridge> | null = null;
 let sessionEnvironment: EnvironmentPlanner | null = null;
 const optionWaiters = createOptionWaiters();
 const preparingStarts = new Map<SessionId, symbol>();
@@ -1306,6 +1310,7 @@ serverGateway = createServerGateway({
     // 机器没了，它上面的 PTY 也没了：只关对应的浏览器 WS，不发 terminal.close。
     terminalBridge?.closeWorker(workerId);
     workdirTerminals?.onWorkerGone(workerId);
+    developmentBrowser?.onWorkerGone(workerId);
     log(`worker 离线：${workerId}（${reason}）`);
   },
   // 每条认证过的长连接：挂上 MCP 中转（RPC 端口 → MCP 服务端 → ToolGateway），绑定这台 Worker。
@@ -1445,7 +1450,23 @@ const previews = wirePreviews({
 const { ports: previewPorts, reconcile: reconcilePreviews, channel: previewChannel } = previews;
 const developmentRange = developmentPreviewRange({ raw: readEnv('HUB_DEVELOPMENT_PREVIEW_PORTS'), bind: host, hubPort: port, publicUrl: readEnv('HUB_PUBLIC_URL'), legacy: previewPorts });
 let developmentPreview: ReturnType<typeof createDevelopmentPreview> | null = null;
-const developmentDirectory = createDevelopmentServices({ deps, canOpen: (workerId) => developmentPreview?.canOpen(workerId) === true });
+// Loopback-only capability probe. Static viewer absence or unverified runtime leaves existing
+// external service links intact; never silently run a browser on an unrelated machine.
+const pilotConfigured = process.platform === 'linux' && host === '127.0.0.1' && spawnWorker === '1'
+  && (process.getuid?.() ?? 0) !== 0 && (process.geteuid?.() ?? 0) !== 0
+  && readEnv('HUB_T3_BROWSER') !== '0';
+const viewerAsset = pilotConfigured
+  ? await readFile(join(repoRoot, 'integrations/t3-browser/viewer/module.js')).catch(() => null)
+  : null;
+const embeddedBrowser = viewerAsset?.length && viewerAsset.length < 4 * 1024 * 1024
+  ? createEmbeddedBrowserPort(viewerAsset, (workerId) => developmentBrowser?.onWorkerGone(workerId))
+  : null;
+const developmentDirectory = createDevelopmentServices({ deps, canOpen: (workerId) => developmentPreview?.canOpen(workerId) === true, canOpenBrowser: (workerId) => embeddedBrowser?.ready(workerId) === true });
+const developmentBrowserOptions = embeddedBrowser ? {
+  port: embeddedBrowser.port, directory: { selectOpen: developmentDirectory.selectBrowserOpen }, hubPort: port,
+  authenticate: async (login: string) => withAccess(store.access, await authenticate(accounts, login), accounts.now()),
+} : null;
+if (developmentBrowserOptions) developmentBrowser = createDevelopmentBrowserBridge(developmentBrowserOptions);
 if (developmentRange && previewChannel) {
   developmentPreview = createDevelopmentPreview({
     range: developmentRange, hubPort: port, store: createDevelopmentPreviewStore(store.db), channel: previewChannel,
@@ -1556,7 +1577,9 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
   botConversations,
   botWork,
   terminalBridge,
-  developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port },
+  developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port, browser: developmentBrowser },
+  ...(developmentBrowser && developmentBrowserOptions ? { installDevelopmentBrowser: (router) =>
+    installDevelopmentBrowserRoutes(router, developmentBrowser!, developmentBrowserOptions) } : {}),
   ...(hubCredentials && credentialAdmin ? { hubCredentials: {
     broker: hubCredentials.broker,
     async authorize(c, projectId) {
@@ -1609,7 +1632,7 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
       return workdirIngress ? { mode: 'managed', enabled: false, workers, blockedReason: incompatibleOnline ? '仍有不兼容的在线机器，不能开启' : null }
         : { mode: 'unavailable', enabled: !workdirAdminRequested && workdirTerminalsEnabled, workers: [], blockedReason: '未配置受保护的终端管理入口' };
     },
-    onRevoked: () => { workdirTerminals?.onRevoked(); }
+    onRevoked: () => { workdirTerminals?.onRevoked(); developmentBrowser?.onRevoked(); }
   },
   workdirTerminals,
   ...(worktreePlansEnabled ? { worktreePlans: createWorktreePlans({ deps, store: plannedWorktrees,
@@ -1847,6 +1870,11 @@ server.on('upgrade', (request, socket, head) => {
     else socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
     return;
   }
+  if (/^\/api\/development-services\/browser-tabs\/[^/]+\/stream\/ws$/.test(path)) {
+    if (developmentBrowser) developmentBrowser.attach(request, socket, head);
+    else socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    return;
+  }
   // 会话终端：Origin / 双 cookie / session.read 由桥接按设计稿 §2.3 的顺序自己校验。
   if (/^\/api\/sessions\/[^/]+\/terminal$/.test(path)) {
     if (terminalBridge) terminalBridge.attach(request, socket, head);
@@ -1877,7 +1905,7 @@ if (spawnWorker === '1') {
   const exits: number[] = [];
   const startLocalWorker = (): ChildProcess => {
     const next = spawn(process.execPath, [join(repoRoot, 'apps', 'worker', 'src', 'main.ts')], {
-      stdio: 'inherit',
+      stdio: embeddedBrowser ? ['inherit', 'inherit', 'inherit', 'ipc'] : 'inherit',
       env: {
         ...process.env,
         HUB_URL: `ws://${loopback}:${port}/worker`,
@@ -1886,6 +1914,7 @@ if (spawnWorker === '1') {
         HUB_PARENT_PID: String(process.pid)
       }
     });
+    embeddedBrowser?.bind(next);
     next.on('exit', (code) => {
       log(`本地 worker 退出（code ${code}）`);
       if (stopping) return;
@@ -1909,6 +1938,7 @@ if (spawnWorker === '1') {
     child.kill('SIGTERM');
     terminalBridge?.close();
     workdirTerminals?.close();
+    developmentBrowser?.close();
     void previews.proxy?.close();
     void developmentPreview?.close();
     previews.channel?.close();

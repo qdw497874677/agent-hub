@@ -119,8 +119,7 @@ test('从这里重来：能原生就原生分叉（绿）；明确不支持（-3
       await page.setViewportSize({ width, height: width > 500 ? 860 : 844 });
       await page.goto(`/#/p/${project.id}/focus/${a.sid}`);
       await page.reload();
-      await page.getByTestId('msg-menu').nth(1).click();
-      await page.getByTestId('msg-rewind').click();
+      await page.getByTestId('msg-rewind').nth(1).click();
       const mode = page.getByTestId('rewind-dialog').getByTestId('rewind-mode');
       await expect(mode).toHaveAttribute('data-mode', 'native');
       await expect(mode).toContainText('假 Claude 自带的分支');
@@ -172,8 +171,7 @@ test('从这里重来：能原生就原生分叉（绿）；明确不支持（-3
       await page.setViewportSize({ width, height: width > 500 ? 860 : 844 });
       await page.goto(`/#/p/${project.id}/focus/${c.sid}`);
       await page.reload();
-      await page.getByTestId('msg-menu').nth(1).click();
-      await page.getByTestId('msg-rewind').click();
+      await page.getByTestId('msg-rewind').nth(1).click();
       const dialog = page.getByTestId('rewind-dialog');
       const mode = dialog.getByTestId('rewind-mode');
       await expect(mode).toHaveAttribute('data-mode', 'summary');

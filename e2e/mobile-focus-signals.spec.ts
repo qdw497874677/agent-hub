@@ -188,8 +188,9 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     await expect(spinner.locator('svg')).toBeVisible();
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await expect(log.getByText('please-hold:h1')).toBeVisible();
-    // 进度合并不移除消息菜单；「从这里重来」仍从这里进入。
-    await expect(log.getByTestId('msg-menu').last()).toBeVisible();
+    // 进度合并不移除消息操作；「从这里重来」仍在气泡下面那唯一的一处操作里。
+    await expect(log.getByTestId('msg-user').last().getByTestId('message-actions')).toBeVisible();
+    await expect(log.getByTestId('msg-menu')).toHaveCount(0);
     if (SHOTS) await page.screenshot({ path: join(SHOTS, 'mobile-signal-waiting.png') });
 
     // 同一轮已有输出，只是暂时失去实时连接；不要在旧气泡下重新插入「发送中…」。

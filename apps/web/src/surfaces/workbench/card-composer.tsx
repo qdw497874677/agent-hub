@@ -32,7 +32,7 @@ export function CardComposer({
   readonly projectId: string;
   readonly draft: string;
   readonly onDraftChange: (text: string) => void;
-  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean>;
+  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>;
   /**
    * ⌘/Ctrl+Shift+Enter：这一句照样发，发成功后宿主在同一张画布上再开一张卡。
    * 不传就退回普通发送（和专注对话那边同一条规矩）。
@@ -77,10 +77,10 @@ export function CardComposer({
   const running = awaiting;
   const offline = useOfflineNotice(session.workerId);
   const modelSwitch = useModelSwitch(session.id, session.agentId, projectId);
-  const canSend = (filled || entry.items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked && offline === null;
+  const canSend = (filled || entry.items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked;
 
   async function send(derive = false): Promise<void> {
-    if (busy || modelSwitch.blocked || offline !== null) return;
+    if (busy || modelSwitch.blocked) return;
     const originHash = window.location.hash;
     const originRouteVersion = routeVersion.current;
     const claim = store.claim(session.id);
@@ -88,10 +88,13 @@ export function CardComposer({
     if (area.current) area.current.value = '';
     setFilled(false);
     let sent = false;
+    let consumed = false;
     try {
-      sent = await onSend(claim.text.trim(), claim.items.map(toInput));
+      const result = await onSend(claim.text.trim(), claim.items.map(toInput));
+      sent = result === true;
+      consumed = result === 'unknown';
     } finally {
-      store.finish(claim, sent);
+      store.finish(claim, sent || consumed);
     }
     // Even returning to the same hash must not revive a continuation from an old route.
     if (sent && derive && originLife.current === originToken &&
@@ -144,7 +147,7 @@ export function CardComposer({
           }}
           onDoubleClick={(event) => event.stopPropagation()}
         />
-        <ActionDot running={running} canInterrupt={canInterrupt} canSend={canSend} onSend={() => void send()} onInterrupt={onInterrupt} size="sm" />
+        <ActionDot running={running} canInterrupt={canInterrupt} canSend={canSend} offline={offline !== null} onSend={() => void send()} onInterrupt={onInterrupt} size="sm" />
       </div>
     </div>
   );

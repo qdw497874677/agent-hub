@@ -21,7 +21,7 @@ interface Props {
   readonly draft: string;
   readonly onDraftChange: (text: string) => void;
   /** 返回 false 表示没发出去：输入框和附件都原样留着，别让人重写一遍。 */
-  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean>;
+  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>;
   /**
    * 「发送并新建会话」（⌘/Ctrl+Shift+Enter）：草稿先照常走 onSend 发出去，发成功了才调它。
    * 宿主不传就退回普通发送，并在输入框下面说一句——手势只对硬件键盘有意义，不额外出按钮。
@@ -256,7 +256,7 @@ export function Composer({
   }
 
   /** 发出去的那一下：清空输入框与附件；没发出去就原样还回去。 */
-  async function dispatch(action: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean>): Promise<boolean> {
+  async function dispatch(action: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>): Promise<boolean> {
     if (busy || modelSwitch.blocked || (!allowOfflineSend && offline !== null)) return false;
     const claim = store.claim(session.id);
     if (!claim) return false;
@@ -264,15 +264,21 @@ export function Composer({
     setFilled(false);
     setTrigger(null);
     let sent = false;
+    let consumed = false;
     try {
-      sent = await action(claim.text.trim(), claim.items.map(toInput));
+      const result = await action(claim.text.trim(), claim.items.map(toInput));
+      if (result === 'unknown') {
+        consumed = true;
+        return false;
+      }
+      sent = result;
       if (sent) setNotice(null);
       return sent;
     } catch (failure) {
       setNotice((failure as Error).message);
       return false;
     } finally {
-      store.finish(claim, sent);
+      store.finish(claim, sent || consumed);
     }
   }
 
@@ -328,7 +334,7 @@ export function Composer({
     <div className="relative" data-model-picker-focus-scope>
       {error ? <p className="mb-1 text-meta text-rust">{error}</p> : null}
       {entry.recovery.length > 0 ? <p className="mb-1 text-meta text-rust">发送失败的草稿已保留。请先清空当前草稿，<button type="button" className="underline" onClick={() => store.recover(session.id)}>恢复旧草稿</button>（{entry.recovery.length}）</p> : null}
-      <OfflineNotice text={allowOfflineSend ? null : offline} />
+      <OfflineNotice text={offline} />
       <OptionFeedbackNotice sessionId={session.id} options={session.optionSpec} savedModel={session.model} agentId={session.agentId} projectId={projectId} />
       {options.length > 0 ? (
         <ul
@@ -483,6 +489,7 @@ export function Composer({
             running={awaiting}
             canInterrupt={canInterrupt}
             canSend={canSend}
+            offline={allowOfflineSend && offline !== null}
             onSend={() => void send()}
             onInterrupt={onInterrupt}
             size={large ? 'md' : 'sm'}

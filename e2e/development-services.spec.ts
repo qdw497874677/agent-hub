@@ -1,5 +1,5 @@
 import { spawnSync, type ChildProcess } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
@@ -13,7 +13,7 @@ import { draftText, expectDraft } from './composer-draft.ts';
 type Group = { workspaceId: string | null; services: { id: string | null; port: number; openable: boolean }[] };
 type Detail = { state: string; groups: Group[] };
 
-async function fixture(page: Page, info: TestInfo, enabled: boolean) {
+async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBrowser: false | 'bundled' | 'disabled' | 'missing' = false) {
   const root = mkdtempSync(join(tmpdir(), 'development-services-'));
   const home = join(root, 'home');
   mkdirSync(home);
@@ -28,7 +28,14 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean) {
   const hub = spawnHub(process.execPath, ['apps/server/src/main.ts'], { logFile: log, env: {
     PATH: process.env.PATH, HOME: home, TMPDIR: root, HUB_HOST: '127.0.0.1', HUB_PORT: String(port),
     HUB_PUBLIC_URL: origin, HUB_DATA_DIR: join(root, 'data'), HUB_TEST_ACCOUNT_FILE: account,
-    HUB_SPAWN_WORKER: '0', HUB_PREVIEW_PORTS: String(legacyPort), HUB_PREVIEW_AUTO: '0',
+    HUB_SPAWN_WORKER: embeddedBrowser ? '1' : '0', HUB_PREVIEW_PORTS: String(legacyPort), HUB_PREVIEW_AUTO: '0',
+    ...(embeddedBrowser ? {
+      ...(embeddedBrowser === 'missing' ? { HUB_T3_BROWSER_BUILD_DIR: join(root, 'no-such-installation'), HUB_T3_BROWSER_MANIFEST_SHA256: '0'.repeat(64) } : {}),
+      ...(embeddedBrowser === 'disabled' ? { HUB_T3_BROWSER: '0' } : {}),
+      WORKER_ID: 'fixture-embedded-browser', WORKER_ROOTS: root, WORKER_MODEL_CHECK: '0',
+      WORKER_STATE_DIR: join(home, 'state'), WORKER_RUNTIMES_DIR: join(home, 'runtimes'),
+      ACP_AGENTS: JSON.stringify([{ id: FAKE_AGENT_ID, label: '假 ACP', command: process.execPath, args: [resolve('packages/adapters/acp/test-fixtures/fake-agent.mjs')], listModelsArgs: [resolve('packages/adapters/acp/test-fixtures/fake-agent.mjs'), '--models'] }]),
+    } : {}),
     ...(enabled ? { HUB_DEVELOPMENT_PREVIEW_PORTS: String(developmentPort) } : {})
   } });
   const api = async <T>(pathname: string, options: { method?: string; data?: unknown; status?: number } = {}) => {
@@ -69,7 +76,8 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean) {
       await expect.poll(async () => (await api<Array<{ workerId?: string; id?: string; state: string }>>('/api/workers')).find((w) => (w.workerId ?? w.id) === id)?.state, { message: `worker ${name} online: ${readHubLog(join(root, `worker-${name}.log`))}` }).toBe('online');
       return id;
     }
-    const a = await worker('a');
+    const a = embeddedBrowser ? 'fixture-embedded-browser' : await worker('a');
+    if (embeddedBrowser) await expect.poll(async () => (await api<Array<{ workerId: string; state: string }>>('/api/workers')).find((w) => w.workerId === a)?.state).toBe('online');
     const b = await worker('b');
     const project = await api<{ id: string }>('/api/projects', { method: 'POST', status: 201, data: { name: '开发服务测试' } });
     const workspace = async (workerId: string, path: string) => api<{ id: string }>(`/api/projects/${project.id}/workspaces`, { method: 'POST', status: 201, data: { kind: 'long_lived', mode: 'link', workerId, path } });
@@ -91,13 +99,116 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean) {
       await expect.poll(async () => (await fetch(`http://127.0.0.1:${listenPort}`).catch(() => null))?.status ?? child.exitCode).toBe(200);
       return { port: listenPort, stop: () => stop(child) };
     }
-    return { root, origin, api, a, b, project, session, current, nested, other, pathA, pathNested, pathB, listener, cleanup };
+    return { root, origin, api, a, b, project, session, current, nested, other, pathA, pathNested, pathB, listener, children, cleanup };
   } catch (error) {
     const logs = `Hub: ${readHubLog(log)}\nWorker a: ${readHubLog(join(root, 'worker-a.log'))}\nWorker b: ${readHubLog(join(root, 'worker-b.log'))}`;
     await cleanup();
     throw new Error(`fixture failed: ${logs}`, { cause: error });
   }
 }
+
+// No production browser installation or external site is used. The opt-in gate requires
+// the pinned Linux build; if requested but unavailable, absence of a real frame FAILS.
+for (const width of [390, 1280]) {
+  test.describe(`Worker 真实浏览器 ${width}px`, () => {
+    test.use({ viewport: { width, height: 844 }, hasTouch: width === 390, isMobile: width === 390 });
+    test('原版画面 → 人工点击 → 开发服务回执 → 返回会话', async ({ page }, info) => {
+      test.skip(process.platform !== 'linux' || process.getuid?.() === 0 || !existsSync('/usr/bin/chromium') || !existsSync('/usr/bin/bwrap'), '需要带 Chromium 和 bwrap 的非 root Linux 测试机');
+      test.setTimeout(120_000);
+      const world = await fixture(page, info, false, 'bundled');
+      try {
+        const servicePort = await reservePort();
+        const mark = join(world.root, 'clicked');
+        const typed = join(world.root, 'typed');
+        const html = `<!doctype html><meta name="viewport" content="width=device-width"><style>*{margin:0}button{width:100vw;height:100vh;background:#24885c;color:white;font:24px sans-serif}input{position:absolute;left:10px;bottom:10px}</style>
+          <button>测试服务</button><input hidden aria-label="输入测试" placeholder="输入测试"><script>
+          const btn=document.querySelector('button'), field=document.querySelector('input');
+          btn.onclick=()=>{if(btn.disabled)return;btn.disabled=true;fetch('/clicked',{method:'POST'});btn.style.background='#814ab5';btn.textContent='已点击';field.hidden=false;field.focus()};
+          field.onkeydown=e=>{if(e.key==='Enter')fetch('/typed',{method:'POST',body:field.value})};
+          </script>`;
+        const service = spawnHub(process.execPath, ['-e', `
+          require('node:http').createServer((req,res)=>{
+            if(req.method==='POST' && req.url==='/clicked'){
+              require('node:fs').appendFileSync(${JSON.stringify(mark)}, '1');res.writeHead(204);res.end();
+            }else if(req.method==='POST' && req.url==='/typed'){
+              let text='';req.setEncoding('utf8');req.on('data',chunk=>{text=(text+chunk).slice(0,100)});
+              req.on('end',()=>{require('node:fs').appendFileSync(${JSON.stringify(typed)}, text+'\\n');res.writeHead(204);res.end()});
+            }else{res.writeHead(200,{'Content-Type':'text/html;charset=utf-8'});res.end(${JSON.stringify(html)})}
+          }).listen(${servicePort},'127.0.0.1');`], { cwd: world.pathA, logFile: join(world.root, 'embedded-service.log') });
+        world.children.push(service);
+        await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
+        const composer = page.getByRole('textbox', { name: '发送消息' });
+        await composer.fill('保留浏览器测试草稿');
+        const panel = await openDevelopmentServices(page);
+        const group = panel.getByTestId('development-services-current').locator(`[data-workspace-id="${world.current.id}"]`);
+        await expect(group).toContainText(`端口 ${servicePort}`);
+        // Worker.online is not browser readiness: the bundled Worker must first
+        // pass both its sandbox and packaged-host checks. Do not race discovery
+        // against them, or accept a missing button as a successful installation.
+        const selected = (await world.api<Detail>(`/api/development-services/workers/${world.a}`)).groups
+          .find((g) => g.workspaceId === world.current.id)?.services.find((s) => s.port === servicePort);
+        expect(selected?.id).toBeTruthy();
+        await expect.poll(async () => (await world.api<{ service: { browserAvailable?: true } }>(
+          `/api/development-services/services/${encodeURIComponent(selected!.id!)}`,
+        )).service.browserAvailable === true, { timeout: 40_000, message: '真实 Worker 必须为该已登记服务报告浏览器可用' }).toBe(true);
+        expect(await group.getByTestId('development-service-open').count()).toBe(0);
+        let streamConnections = 0, creates = 0;
+        page.on('request', (req) => { if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/development-services/browser-tabs') creates++; });
+        page.on('websocket', (ws) => { if (new URL(ws.url()).pathname.endsWith('/stream/ws')) streamConnections++; });
+        await group.getByTestId('development-service-view-tab').click();
+        const viewer = page.getByTestId('workspace-browser-viewer');
+        await expect(viewer.getByRole('status').filter({ hasText: /^页面已连接$/ })).toBeVisible({ timeout: 30_000 });
+        const canvas = viewer.locator('canvas').first();
+        const center = () => canvas.evaluate((c: HTMLCanvasElement) => Array.from(c.getContext('2d')!.getImageData(Math.floor(c.width / 4), Math.floor(c.height / 4), 1, 1).data).slice(0, 3));
+        await expect.poll(async () => { const [, green, blue] = await center(); return green! > blue! + 20; }).toBe(true);
+        expect(existsSync(mark)).toBe(false);
+        if (width === 390) await canvas.tap(); else await canvas.click();
+        await expect.poll(() => existsSync(mark) && readFileSync(mark, 'utf8')).toBe('1');
+        await expect.poll(async () => { const [, green, blue] = await center(); return blue! > green! + 40; }).toBe(true);
+        if (width === 1280) {
+          const box = await canvas.boundingBox(); expect(box).toBeTruthy();
+          await page.mouse.move(box!.x + box!.width * 0.72, box!.y + box!.height * 0.62, { steps: 24 });
+          await page.keyboard.type('workbench123', { delay: 35 });
+          await page.keyboard.press('Enter');
+          await expect.poll(() => existsSync(typed) && readFileSync(typed, 'utf8')).toBe('workbench123\n');
+        }
+        expect(streamConnections).toBe(1);
+        expect(creates).toBe(1);
+        await page.screenshot({ path: info.outputPath(`real-t3-viewer-${width}.png`) });
+        const closed = page.waitForResponse((r) => r.request().method() === 'DELETE' && r.url().includes('/api/development-services/browser-tabs/') && r.status() === 204);
+        await viewer.getByRole('button', { name: '返回来源' }).click(); await closed;
+        await expect(page.getByTestId('workspace-web-service-view')).toBeVisible();
+        await expect(page.getByTestId('workspace-web-service-open')).toBeDisabled();
+        expect(creates).toBe(1);
+        await page.getByTestId('workspace-resource-back').click();
+        await expect(composer).toHaveValue('保留浏览器测试草稿');
+        expect(readFileSync(mark, 'utf8')).toBe('1');
+        expect((await fetch(`http://127.0.0.1:${servicePort}`)).status).toBe(200);
+      } finally { await world.cleanup(); }
+    });
+  });
+}
+
+for (const fallback of ['missing', 'disabled'] as const) test(`本机缺少可信浏览器或管理端关闭时，已有外开路径仍可使用 (${fallback})`, async ({ page }, info) => {
+  const world = await fixture(page, info, true, fallback);
+  try {
+    const service = await world.listener(world.pathA, '缺少浏览器时的开发服务');
+    await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
+    const panel = await openDevelopmentServices(page);
+    const group = panel.getByTestId('development-services-current').locator(`[data-workspace-id="${world.current.id}"]`);
+    await expect(group).toContainText(`端口 ${service.port}`);
+    await group.getByTestId('development-service-view-tab').click();
+    const card = page.getByTestId('workspace-resource-view').getByTestId('workspace-web-document');
+    await expect(card.getByTestId('workspace-web-service-open')).toBeEnabled();
+    await expect(card.getByTestId('workspace-web-service-view')).toHaveCount(0);
+    await expect(page.getByTestId('workspace-browser-viewer')).toHaveCount(0);
+    const opened = page.waitForEvent('popup');
+    await card.getByTestId('workspace-web-service-open').click();
+    const popup = await opened;
+    await expect(popup.getByText('缺少浏览器时的开发服务')).toBeVisible();
+    await popup.close();
+  } finally { await world.cleanup(); }
+});
 
 for (const width of [1440, 1280, 390, 320]) {
   test.describe(`开发服务 ${width}px`, () => {
@@ -210,3 +321,115 @@ test('未启用新监听端口时仍可发现服务但不能打开', async ({ pa
     await expect(current.getByTestId('development-service-open')).toHaveCount(0);
   } finally { await world.cleanup(); }
 });
+
+// Resource tabs use the real isolated Hub, Worker, ACP and listener fixture above.
+for (const width of [1440, 390]) {
+  test.describe(`网页标签 ${width}px`, () => {
+    test.use({ viewport: { width, height: 844 }, hasTouch: width < 640, isMobile: width < 640 });
+
+    test('普通链接与开发服务共用来源卡，只有主动外开才发起打开', async ({ page }, info) => {
+      const world = await fixture(page, info, true);
+      try {
+        const listener = await world.listener(world.pathA, '网页标签真实开发服务');
+        const detail = () => world.api<Detail>(`/api/development-services/workers/${world.a}`);
+        await expect.poll(async () => (await detail()).groups.find((g) => g.workspaceId === world.current.id)?.services.map((s) => s.port) ?? []).toEqual([listener.port]);
+        const service = (await detail()).groups.find((g) => g.workspaceId === world.current.id)!.services[0]!;
+        expect(service.id).toBeTruthy();
+        expect(service.openable).toBe(true);
+        const requests: { method: string; path: string }[] = [];
+        page.on('request', (request) => {
+          const url = new URL(request.url());
+          if (url.pathname.startsWith('/api/development-services/') || url.hostname === 'example.com') requests.push({ method: request.method(), path: url.hostname === 'example.com' ? 'external' : url.pathname });
+        });
+        const opens = () => requests.filter((r) => r.method === 'POST' && r.path === '/api/development-services/open').length;
+        const identity = `/api/development-services/services/${encodeURIComponent(service.id!)}`;
+        await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
+        const composer = page.getByRole('textbox', { name: '发送消息' });
+        await composer.fill('please-test-workspace-web-links');
+        await page.getByRole('button', { name: '发送', exact: true }).click();
+        const link = page.getByRole('link', { name: '普通网页', exact: true });
+        await expect(link).toBeVisible();
+        await link.click();
+        const resource = page.getByTestId('workspace-resource-view');
+        const card = resource.getByTestId('workspace-web-document');
+        await expect(card).toBeVisible();
+        await expect(card).toContainText('example.com');
+        await expect(card).toContainText('不会加载网页正文');
+        await expect(card.getByTestId('workspace-web-link-open')).toHaveAttribute('href', 'https://example.com/path?token=WORKSPACE_WEB_SECRET#fragment');
+        expect(requests.filter((r) => r.path === 'external')).toHaveLength(0);
+        expect(opens()).toBe(0);
+        expect(await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }))).not.toContain('WORKSPACE_WEB_SECRET');
+        await page.screenshot({ path: info.outputPath(`workspace-web-${width}.png`) });
+        await page.getByTestId('workspace-resource-back').click();
+        const panel = await openDevelopmentServices(page);
+        const group = panel.getByTestId('development-services-current').locator(`[data-testid="development-services-group"][data-workspace-id="${world.current.id}"]`);
+        await expect(group).toContainText(`端口 ${listener.port}`);
+        const initialChecks = requests.filter((r) => r.method === 'GET' && r.path === identity).length;
+        await group.getByTestId('development-service-view-tab').click();
+        await expect(card).toBeVisible();
+        await expect(card).toContainText('开发服务');
+        await expect(card).toContainText('页面响应未检查');
+        await expect(card).toContainText('不加载服务页面正文');
+        await expect.poll(() => requests.filter((r) => r.method === 'GET' && r.path === identity).length).toBe(initialChecks + 1);
+        expect(opens()).toBe(0);
+        await page.screenshot({ path: info.outputPath(`workspace-service-${width}.png`) });
+        const popupPromise = page.waitForEvent('popup');
+        await card.getByTestId('workspace-web-service-open').click();
+        const popup = await popupPromise;
+        await expect(popup.getByText('网页标签真实开发服务')).toBeVisible();
+        expect(opens()).toBe(1);
+        expect(requests.filter((r) => r.method === 'GET' && r.path === identity)).toHaveLength(initialChecks + 2);
+        const openedUrl = popup.url();
+        await popup.close();
+        const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
+        expect(storage).not.toContain('WORKSPACE_WEB_SECRET');
+        expect(storage).not.toContain(openedUrl);
+        await page.getByTestId('workspace-resource-back').click();
+        expect((await fetch(`http://127.0.0.1:${listener.port}`)).status).toBe(200);
+        expect(opens()).toBe(1);
+
+        // Reopen the existing card, then replace the listener at the same port.
+        const again = await openDevelopmentServices(page);
+        await again.getByTestId('development-services-current').getByTestId('development-service-view-tab').click();
+        await expect(card.getByTestId('workspace-web-service-open')).toBeEnabled();
+        await listener.stop();
+        const replacement = await world.listener(world.pathA, '不得打开替代服务', listener.port);
+        const stalePopupPromise = page.waitForEvent('popup');
+        await card.getByTestId('workspace-web-service-open').click();
+        const stalePopup = await stalePopupPromise;
+        await expect(card).toContainText(/身份或打开权限已变化|打开结果未确认/);
+        await expect.poll(() => stalePopup.isClosed()).toBe(true);
+        expect(opens()).toBe(1);
+        await page.getByTestId('workspace-resource-back').click();
+        expect((await fetch(`http://127.0.0.1:${replacement.port}`)).status).toBe(200);
+      } finally { await world.cleanup(); }
+    });
+
+    test('有身份但不可外开的服务可查看，不能自动或手动打开', async ({ page }, info) => {
+      const world = await fixture(page, info, false);
+      try {
+        const listener = await world.listener(world.pathA, '不可外开的真实服务');
+        const detail = () => world.api<Detail>(`/api/development-services/workers/${world.a}`);
+        await expect.poll(async () => (await detail()).groups.find((g) => g.workspaceId === world.current.id)?.services.map((s) => s.port) ?? []).toEqual([listener.port]);
+        const service = (await detail()).groups.find((g) => g.workspaceId === world.current.id)!.services[0]!;
+        expect(service.id).toBeTruthy();
+        expect(service.openable).toBe(false);
+        const requests: { method: string; path: string }[] = [];
+        page.on('request', (request) => { const path = new URL(request.url()).pathname; if (path.startsWith('/api/development-services/')) requests.push({ method: request.method(), path }); });
+        await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
+        const panel = await openDevelopmentServices(page);
+        const current = panel.getByTestId('development-services-current');
+        await expect(current.getByTestId('development-service-open')).toHaveCount(0);
+        await current.getByTestId('development-service-view-tab').click();
+        const card = page.getByTestId('workspace-resource-view').getByTestId('workspace-web-document');
+        await expect(card).toContainText('服务不可用或暂不支持打开');
+        await expect(card.getByTestId('workspace-web-service-view')).toHaveCount(0);
+        await expect(card.getByTestId('workspace-web-service-open')).toBeDisabled();
+        expect(requests.filter((r) => r.method === 'GET' && r.path === `/api/development-services/services/${encodeURIComponent(service.id!)}`)).toHaveLength(1);
+        expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0);
+        await page.getByTestId('workspace-resource-back').click();
+        expect((await fetch(`http://127.0.0.1:${listener.port}`)).status).toBe(200);
+      } finally { await world.cleanup(); }
+    });
+  });
+}

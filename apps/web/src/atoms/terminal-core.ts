@@ -33,7 +33,7 @@ export function parseTerminalFrame(raw: unknown): TerminalServerFrame | null {
   const frame = value as { t?: unknown; d?: unknown; code?: unknown; message?: unknown; terminalId?: unknown };
   switch (frame.t) {
     case 'ready':
-      return { t: 'ready', terminalId: typeof frame.terminalId === 'string' ? frame.terminalId : '' };
+      return typeof frame.terminalId === 'string' && frame.terminalId !== '' ? { t: 'ready', terminalId: frame.terminalId } : null;
     case 'data':
       return typeof frame.d === 'string' ? { t: 'data', d: frame.d } : null;
     case 'exit':
@@ -107,7 +107,7 @@ function arrowKey(final: 'A' | 'B' | 'C' | 'D', ctrl: boolean): string {
 
 /**
  * 按键 → 喂给 xterm 的字节串。调用方用 `term.input(...)` 灌进去，
- * 走的是 `term.onData` → `encodeInput` → 现有的断线缓存，不另开 socket。
+ * 走的是 `term.onData` → `encodeInput`，未就绪时丢弃输入，不另开 socket。
  *
  * 粘滞 Ctrl 只作用于方向键：`\x1b[1;5C` / `1;5D` 是终端里 Ctrl+左右跳词的标准写法，
  * readline / zsh 都认；Esc、Tab、Ctrl+C 没有有意义的 Ctrl 变体，带不带都发原样。
@@ -171,7 +171,7 @@ export type TerminalPhase = 'connecting' | 'open' | 'reconnecting' | 'closed' | 
 
 export interface TerminalState {
   readonly phase: TerminalPhase;
-  /** 已经尝试过的自动重连次数（0 = 还没重连过）。 */
+  /** 自上次 ready 以来的自动重连次数。 */
   readonly attempt: number;
   /** 失败原因（已经翻成人话）。 */
   readonly message: string | null;
@@ -195,8 +195,6 @@ export type TerminalEvent =
   | { readonly type: 'connecting' }
   /** hub 回了 ready（PTY 已就绪）。 */
   | { readonly type: 'ready' }
-  /** 收到任意输出：老 hub 可能不发 ready，用输出当「已连上」。 */
-  | { readonly type: 'data' }
   /** 断线后的第 attempt 次自动重连。 */
   | { readonly type: 'retrying'; readonly attempt: number }
   /** 自动重连次数用尽。 */
@@ -210,7 +208,6 @@ export function terminalReducer(state: TerminalState, event: TerminalEvent): Ter
     case 'connecting':
       return { ...state, phase: 'connecting', attempt: 0, message: null, exitCode: null };
     case 'ready':
-    case 'data':
       // 已经退出/失败的终端不再被迟到的输出拽回「已连接」。
       if (state.phase === 'exited' || state.phase === 'failed') return state;
       if (state.phase === 'open' && state.message === null) return state;

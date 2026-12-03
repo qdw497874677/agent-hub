@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, connectorApi, type AttentionItemDto, type AttentionPhase } from '../shell/api.ts';
+import { api, connectorApi, RequestFailed, type AttentionItemDto, type AttentionPhase } from '../shell/api.ts';
 import { formatRoute } from '../shell/route.ts';
 import { relativeTime } from '../shell/workers.tsx';
 import { useNarrow } from '../shell/device.ts';
 import { DialogShell, PRIMARY_BUTTON, SECONDARY_BUTTON } from '../shell/dialog-shell.tsx';
 import { RowMenu } from './row-menu.tsx';
+import { awaitDecision, readAttempt, writeAttempt } from './approval-attempt.ts';
+import { useAccount } from '../shell/account-context.ts';
 
 /**
  * 「等我处理」（ADR 0031 D1）：不推送，只给角标、标题前的 (N) 和首页收件箱。
@@ -408,18 +410,100 @@ export function AttentionInbox({
 
 /** 连接器的事（ADR 0032）：自动暂停的触发、超额等批准的 bot 任务。 */
 function ConnectorNotices() {
-  const client = useQueryClient();
-  const notices = useQuery({ queryKey: ['connector-notices'], queryFn: connectorApi.notices, refetchInterval: 15_000 });
-  const decide = useMutation({
-    mutationFn: ({ id, approve }: { id: string; approve: boolean }) => connectorApi.decide(id, approve),
-    onSuccess: () => client.invalidateQueries({ queryKey: ['connector-notices'] })
+  const account = useAccount();
+  if (!account) return null;
+  return <AccountConnectorNotices key={account.id} accountId={account.id} />;
+}
+
+function AccountConnectorNotices({ accountId }: { accountId: string }) {
+  const storageKey = `quota-attempts:${JSON.stringify([accountId])}`;
+  const accessKey = `quota-access-denied:${JSON.stringify([accountId])}`;
+  const noticeKey = ['connector-notices', accountId] as const;
+  const [uncertain, setUncertain] = useState<Record<string, string>>(() => {
+    try {
+      const value: unknown = JSON.parse(readAttempt(storageKey) ?? '{}');
+      return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, string> : {};
+    } catch { return {}; }
   });
+  // Never discard a tombstone and accidentally reopen a stale notice. If the
+  // bounded ledger fills, fail closed rather than evicting earlier decisions.
+  const full = Object.keys(uncertain).length >= 512;
+  const fence = (id: string, message: string) => {
+    setUncertain((previous) => {
+      const next = { ...previous, [id]: message };
+      writeAttempt(storageKey, JSON.stringify(next));
+      return next;
+    });
+  };
+  const [accessDenied, setAccessDenied] = useState(() => readAttempt(accessKey) === 'true');
+  const [storageError, setStorageError] = useState(false);
+  const pending = useRef(new Set<string>());
+  const notices = useQuery({ queryKey: noticeKey, queryFn: async () => {
+    try {
+      const result = await connectorApi.notices();
+      if (!result || !Array.isArray(result.notices)) throw new Error('通知格式不正确');
+      return result;
+    } catch (cause) {
+      if (cause instanceof RequestFailed && (cause.status === 401 || cause.status === 403)) {
+        writeAttempt(accessKey, 'true');
+        setAccessDenied(true);
+      }
+      throw cause;
+    }
+  }, refetchInterval: 15_000, retry: false });
+  const decide = useMutation({
+    mutationFn: async ({ id, projectId, approve }: { id: string; projectId: string; approve: boolean }) => {
+      const result = await awaitDecision(connectorApi.decide(id, approve));
+      if (!result || typeof result !== 'object' || !('id' in result) || result.id !== id || !('projectId' in result) || result.projectId !== projectId || !('accountId' in result) || result.accountId !== accountId || !('approval' in result) || result.approval !== (approve ? 'approved' : 'rejected')) throw new Error('回执格式不正确');
+      return result;
+    },
+    onSuccess: async (_result, { id, projectId }) => {
+      const key = JSON.stringify([projectId, id]);
+      // Keep a tab-lifetime tombstone even after a fresh list drops the notice: a later
+      // stale response must never reopen an already completed decision.
+      fence(key, '已处理，等待通知刷新。');
+      await notices.refetch();
+    }
+  });
+  const answer = (id: string, projectId: string, approve: boolean) => {
+    const key = JSON.stringify([projectId, id]);
+    if (full || pending.current.has(key) || uncertain[key]) return;
+    pending.current.add(key);
+    // Persist before sending: a reload or navigation must not reopen a possibly delivered decision.
+    const existing = { ...uncertain, [key]: '提交结果待确认，请核对通知和任务列表；不要重复提交。' };
+    if (!writeAttempt(storageKey, JSON.stringify(existing))) {
+      pending.current.delete(key);
+      setStorageError(true);
+      return;
+    }
+    setUncertain(existing);
+    decide.mutate({ id, projectId, approve }, {
+      onError: (cause) => {
+        if (cause instanceof RequestFailed && (cause.status === 401 || cause.status === 403)) {
+          writeAttempt(storageKey, JSON.stringify({ ...existing, [key]: '没有权限提交，请检查登录状态或权限。' }));
+          fence(key, '没有权限提交，请检查登录状态或权限。');
+          writeAttempt(accessKey, 'true');
+          setAccessDenied(true);
+        } else {
+          fence(key, '提交结果待确认，请核对通知和任务列表；不要重复提交。');
+        }
+      },
+      onSettled: () => { pending.current.delete(key); }
+    });
+  };
+  const denied = accessDenied || (notices.error instanceof RequestFailed && (notices.error.status === 401 || notices.error.status === 403));
+  if (denied) return <section data-testid="connector-notices" className="mb-3 rounded-md border border-rust/40 bg-card"><p role="alert" data-testid="connector-notices-error" className="px-3 py-2 text-meta text-rust">没有权限读取或处理通知，请检查登录状态或权限。<button type="button" className="min-h-11 px-2 text-link underline" onClick={() => void notices.refetch().then((result) => { if (result.isSuccess) { writeAttempt(accessKey, null); setAccessDenied(false); } })}>重试读取</button></p></section>;
   const list = notices.data?.notices ?? [];
-  if (!list.length) return null;
+  if (!list.length && !notices.isError) return null;
   return (
     <section data-testid="connector-notices" className="mb-3 rounded-md border border-rust/40 bg-card">
+      {notices.isError ? <p role="alert" data-testid="connector-notices-error" className="px-3 py-2 text-meta text-rust">通知读取失败{notices.data ? '，以下内容可能不是最新的' : ''}。<button type="button" className="min-h-11 px-2 text-link underline" onClick={() => void notices.refetch()}>重试读取</button></p> : null}
+      {storageError ? <p role="alert" className="px-3 py-2 text-meta text-rust">无法保存审批状态，本次没有提交。请检查浏览器设置。</p> : null}
+      {full ? <p role="alert" className="px-3 py-2 text-meta text-rust">本页审批记录已满，暂时不能继续处理，请在其他已核实的渠道处理。</p> : null}
       <ul>
-        {list.map((n) => (
+        {list.map((n) => {
+          const key = JSON.stringify([n.projectId, n.id]);
+          return (
           <li
             key={`${n.kind}|${n.id}`}
             data-testid="connector-notice"
@@ -433,16 +517,18 @@ function ConnectorNotices() {
               <span className="block truncate text-body text-primary">{n.title}</span>
               <span className="block truncate text-meta text-tertiary">{n.reason} · {relativeTime(n.since)}</span>
             </span>
-            {n.kind === 'task_pending' ? (
+            {n.kind === 'task_pending' && uncertain[key] ? (
+              <span role="status" className="text-meta text-rust">{uncertain[key]} <button type="button" className="min-h-11 text-link underline" onClick={() => void notices.refetch()}>重新读取通知</button></span>
+            ) : n.kind === 'task_pending' ? (
               <span className="flex gap-1">
-                <button data-testid="agent-task-approve" className="text-meta text-link" disabled={decide.isPending} onClick={() => decide.mutate({ id: n.id, approve: true })}>批准</button>
-                <button data-testid="agent-task-reject" className="text-meta text-secondary" disabled={decide.isPending} onClick={() => decide.mutate({ id: n.id, approve: false })}>拒绝</button>
+                <button data-testid="agent-task-approve" className="text-meta text-link" disabled={full || decide.isPending || notices.isError} onClick={() => answer(n.id, n.projectId, true)}>批准</button>
+                <button data-testid="agent-task-reject" className="text-meta text-secondary" disabled={full || decide.isPending || notices.isError} onClick={() => answer(n.id, n.projectId, false)}>拒绝</button>
               </span>
             ) : (
               <a className="text-meta text-link" href={formatRoute({ page: 'bots', projectId: n.projectId })}>去 Bot 页</a>
             )}
           </li>
-        ))}
+        ); })}
       </ul>
     </section>
   );

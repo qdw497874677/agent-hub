@@ -1,5 +1,5 @@
 import type { Principal } from '../account.ts';
-import { forbidden, invalid, notFound, type DomainError } from '../errors.ts';
+import { conflict, forbidden, invalid, notFound, type DomainError } from '../errors.ts';
 import {
   effectiveGroupLimits,
   groupProblem,
@@ -139,7 +139,8 @@ export interface GroupChat {
   /** 帖子列表，每条带聚合后的 reactions（顺序 = 表情首次出现的先后）。 */
   posts(actor: Principal, groupId: string, afterSeq: number | null, limit: number): Promise<Result<GroupPostView[], DomainError>>;
   chains(actor: Principal, groupId: string, limit: number): Promise<Result<ChainView[], DomainError>>;
-  post(actor: Principal, groupId: string, body: string): Promise<Result<GroupPostView, DomainError>>;
+  post(actor: Principal, groupId: string, body: string, clientMessageId?: string): Promise<Result<GroupPostView, DomainError>>;
+  postReceipt(actor: Principal, groupId: string, clientMessageId: string): Promise<Result<{ postId: string | null }, DomainError>>;
   /**
    * 外部渠道的消息落成群帖（#219 C3）：作者是 `{kind:'external'}`，不冒充人；
    * 按群策略起一轮（volunteer 竞价 / host 分派 / 无主持人就只记录）。同 externalId 幂等。
@@ -186,6 +187,7 @@ export interface GroupChat {
 }
 
 const summary = (text: string): string => (text.length > 60 ? `${text.slice(0, 60)}…` : text).replaceAll('\n', ' ');
+const validClientMessageId = (id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
 
 export function createGroupChat(deps: GroupChatDeps): GroupChat {
   const lane = deps.lane ?? createSessionLane();
@@ -792,20 +794,43 @@ export function createGroupChat(deps: GroupChatDeps): GroupChat {
       return ok(out);
     },
 
-    async post(actor, groupId, body) {
+    async postReceipt(actor, groupId, clientMessageId) {
+      if (!validClientMessageId(clientMessageId)) return err(invalid('clientMessageId 格式不对'));
+      const found = await authorize(actor, await deps.groups.group(groupId), 'group.post');
+      if (!found.ok) return found;
+      const post = await deps.groups.clientPost(groupId, actor.user.id, clientMessageId);
+      return ok({ postId: post?.id ?? null });
+    },
+
+    async post(actor, groupId, body, clientMessageId) {
       const text = typeof body === 'string' ? body.trim() : '';
       if (!text) return err(invalid('消息不能为空'));
       if (text.length > MAX_POST_CHARS) return err(invalid(`消息太长（最多 ${MAX_POST_CHARS} 字符）`));
+      if (clientMessageId !== undefined && !validClientMessageId(clientMessageId)) return err(invalid('clientMessageId 格式不对'));
       const found = await authorize(actor, await deps.groups.group(groupId), 'group.post');
       if (!found.ok) return found;
       return run(groupId, async (pending) => {
-        let group = (await deps.groups.group(groupId))!;
+        const current = await authorize(actor, await deps.groups.group(groupId), 'group.post');
+        if (!current.ok) return current;
+        let group = current.value.group;
         const me: PostAuthor = { kind: 'user', id: actor.user.id, name: actor.user.displayName || actor.user.email };
+
+        // Admission precedes every group mutation and cascade. A replay never runs them again.
+        let admitted: GroupPost | null = null;
+        if (clientMessageId !== undefined) {
+          const mentions = parseMentions(text, group.members);
+          const result = await deps.groups.admitClientPost({ id: newId(), groupId, threadId: null, round: 0, author: me, body: text, mentions: mentions.members, needsUser: false, createdAt: deps.now() }, actor.user.id, clientMessageId, body);
+          if (!result.created) {
+            if (result.requestBody !== body) return err(conflict('同一 clientMessageId 对应不同消息'));
+            return ok(await withReactionOf(groupId, result.post));
+          }
+          admitted = result.post;
+        }
 
         // 「停止 @x」：只暂停点名的成员，不开新对话
         const stopped = parseStopCommand(text, group.members);
         if (stopped) {
-          const post = await append(group, null, 0, me, text);
+          const post = admitted ?? await append(group, null, 0, me, text);
           group = await saveGroup(group, { held: [...new Set([...group.held, ...stopped])], needsUser: false });
           for (const thread of await deps.groups.runningThreads(groupId)) {
             for (const d of await deps.groups.deliveries(thread.id)) {
@@ -825,7 +850,7 @@ export function createGroupChat(deps: GroupChatDeps): GroupChat {
         // 人说话了：解除暂停、清掉「需要你」
         group = await saveGroup(group, { held: [], needsUser: false });
         const now = deps.now();
-        const root = await append(group, null, 0, me, text);
+        const root = admitted ?? await append(group, null, 0, me, text);
         let thread: GroupThread = { id: newId(), groupId, rootPostId: root.id, status: 'running', round: 0, messages: 0, createdAt: now, updatedAt: now };
         await deps.groups.saveThread(thread);
         const mentions = parseMentions(text, group.members);

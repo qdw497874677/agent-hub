@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
-import { backToChat } from './session-tools.ts';
 
 /**
  * 对话里工具调用参数的文件路径可点：点了切到会话「文件」页并打开那个文件，知道行号就滚到那一行。
@@ -74,27 +73,24 @@ for (const viewport of [{ width: 390, height: 844, tag: 'mobile-390' }, { width:
     await page.screenshot({ path: `${SHOTS}/${viewport.tag}-chat.png` });
 
     await links.nth(0).click();
-    if (viewport.width < 768) await expect(page.getByTestId('session-back-to-chat')).toBeVisible();
-    else await expect(page.getByTestId('session-tab-files')).toHaveAttribute('aria-pressed', 'true');
-    const panel = page.getByTestId('files-panel-files');
+    const panel = page.getByTestId('workspace-resource-view');
+    await expect(panel).toBeVisible();
     await expect(panel.getByTestId('file-content')).toContainText('v80 = 80');
     const target = panel.locator('[data-target-line="80"]');
     await expect(target).toContainText('v80 = 80');
     await expect(target).toBeInViewport();
-    if (viewport.width >= 768) await expect(panel.locator('[data-path="src/app.ts"]')).toBeVisible();
-    else await expect(panel.getByTestId('files-back')).toBeVisible();
+    await expect(page.getByTestId('workspace-resource-back')).toBeVisible();
     await page.screenshot({ path: `${SHOTS}/${viewport.tag}-file.png` });
 
     // 回到对话点第二个（绝对路径、在工作目录内，没有行号）
-    await backToChat(page);
+    await page.getByTestId('workspace-resource-back').click();
+    await expect(log).toBeVisible();
     const toggle = log.getByTestId('work-group-toggle');
     if (await toggle.getAttribute('aria-expanded') === 'false') {
       await toggle.click();
       await log.getByTestId('tool-card').evaluateAll((cards) => cards.forEach((card) => ((card as HTMLDetailsElement).open = true)));
     }
     await links.nth(1).click();
-    if (viewport.width < 768) await expect(page.getByTestId('session-back-to-chat')).toBeVisible();
-    else await expect(page.getByTestId('session-tab-files')).toHaveAttribute('aria-pressed', 'true');
-    await expect(panel.getByTestId('file-content')).toContainText('说明');
+    await expect(panel).toContainText('说明');
   });
 }

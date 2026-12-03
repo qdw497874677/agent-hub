@@ -27,7 +27,7 @@ for (const width of [1280, 390]) {
           super(url, init);
           window.addEventListener('test-stream-pause', this.pause);
           window.addEventListener('test-stream-resume', this.resume);
-          this.addEventListener('open', () => { document.documentElement.dataset.liveStreamOpened = 'true'; });
+          this.addEventListener('open', () => { document.documentElement.dataset.liveStreamOpened = 'true'; document.documentElement.dataset.liveStreamOpens = String(Number(document.documentElement.dataset.liveStreamOpens ?? 0) + 1); });
           this.addEventListener('frame', (message) => {
             if (this.paused) { message.stopImmediatePropagation(); return; }
             const frame = JSON.parse((message as MessageEvent<string>).data) as { event?: { kind: string; text?: string } };
@@ -260,13 +260,37 @@ for (const width of [1280, 390]) {
         await route.continue();
       });
       await page.evaluate(() => window.dispatchEvent(new Event('test-stream-pause')));
-      await expect(sync).toHaveAttribute('data-state', 'stale');
+      await expect(sync).toHaveCount(0);
+      await expect(page.getByTestId('stream-status')).toHaveCount(0);
       expect(await position()).toEqual(beforeSync);
       await page.evaluate(() => window.dispatchEvent(new Event('test-stream-resume')));
       await expect(sync).toHaveAttribute('data-state', 'syncing');
       expect(await position()).toEqual(beforeSync);
       quietGate.release();
       await expect(sync).toHaveCount(0);
+      expect(await position()).toEqual(beforeSync);
+
+      // 长断流只有一个连接入口；手动重开流后仍需等只读补齐。
+      const manualGate = deferred(); releases.push(manualGate.release);
+      await page.route((url) => url.pathname === `/api/sessions/${session.id}/events` && url.searchParams.has('after'), async (route) => {
+        await manualGate.promise;
+        await route.continue();
+      });
+      const opens = Number(await page.locator('html').getAttribute('data-live-stream-opens'));
+      await page.evaluate(() => window.dispatchEvent(new Event('test-stream-pause')));
+      await expect(page.getByTestId('stream-status')).toHaveCount(0);
+      const streamStatus = page.getByTestId('stream-status');
+      await expect(streamStatus).toContainText('实时连接未就绪');
+      await expect(sync).toHaveCount(0);
+      expect(await position()).toEqual(beforeSync);
+      await streamStatus.getByRole('button', { name: '立即重连' }).click();
+      await expect.poll(async () => Number(await page.locator('html').getAttribute('data-live-stream-opens'))).toBeGreaterThan(opens);
+      await expect(streamStatus).toHaveCount(0);
+      await expect(sync).toHaveAttribute('data-state', 'syncing');
+      await expect(composer).toHaveValue('回执期间写的草稿');
+      manualGate.release();
+      await expect(sync).toHaveCount(0);
+      await expect(log.getByText(missedText, { exact: true })).toHaveCount(1);
       expect(await position()).toEqual(beforeSync);
     } finally {
       for (const release of releases) release();

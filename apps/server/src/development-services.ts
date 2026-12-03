@@ -14,6 +14,8 @@ export interface DevelopmentServiceSelection {
   readonly cwd: string;
   readonly listenerIdentity: string;
   readonly openable: boolean;
+  /** Internal eligibility for the embedded browser, independent of the external proxy. */
+  readonly browserOpenable?: boolean;
 }
 export interface DevelopmentServiceView {
   readonly id: string | null;
@@ -28,6 +30,7 @@ export interface DevelopmentWorkerView {
 export interface DevelopmentServicesOptions {
   readonly deps: Pick<Deps, 'access' | 'gateway' | 'workspaces' | 'projects' | 'tasks'>;
   readonly canOpen: (workerId: string) => boolean;
+  readonly canOpenBrowser?: (workerId: string) => boolean;
 }
 
 const validActor = (actor: Principal): boolean => !!actor && actor.via === undefined && !!actor.user?.id && actor.user.disabledAt === null && actor.user.deletedAt === null && actor.user.emailVerifiedAt !== null;
@@ -53,7 +56,7 @@ function parseId(id: string): [string, string, number] | null {
 }
 
 /** Discovery is scoped to one requested worker. Listener evidence and filesystem paths stay internal. */
-export function createDevelopmentServices({ deps, canOpen }: DevelopmentServicesOptions) {
+export function createDevelopmentServices({ deps, canOpen, canOpenBrowser = () => false }: DevelopmentServicesOptions) {
   // Additive protocol: older gateways have no canonical-root proof and fail closed.
   const gateway = deps.gateway as typeof deps.gateway & { developmentRoots?: (workerId: string, paths: readonly string[]) => Promise<Result<readonly (string | null)[], DomainError>> };
   const inFlight = new Map<string, Promise<Awaited<ReturnType<NonNullable<Deps['gateway']['processes']>>>>>();
@@ -174,7 +177,7 @@ export function createDevelopmentServices({ deps, canOpen }: DevelopmentServices
       groups.set(current.id, group);
       targets.set(port, { workerId, workspaceId: current.id, root: match.root, cwd });
       if (id && entry.identity) {
-        selections.push({ id, name, port, workspaceId: current.id, workerId, root: match.root, cwd, listenerIdentity: entry.identity, openable });
+        selections.push({ id, name, port, workspaceId: current.id, workerId, root: match.root, cwd, listenerIdentity: entry.identity, openable, browserOpenable: use && canOpenBrowser(workerId) });
       }
     }
     // A policy change during projection must not release stale results.
@@ -199,7 +202,7 @@ export function createDevelopmentServices({ deps, canOpen }: DevelopmentServices
     if (fingerprint(finalRoots.map((r) => r.workspace)) !== fingerprint(await registrations(fresh))) return { view: { state: 'unavailable', groups: [] }, selections: [] };
     if (!(await readable(actor, workerId))) return null;
     const visibleIds = new Set(visibleGroups.flatMap((g) => g.services.flatMap((s) => s.id ? [s.id] : [])));
-    return { view: { state: 'ready', groups: visibleGroups }, selections: selections.filter((s) => visibleIds.has(s.id)).map((s) => ({ ...s, openable: stillUse && s.openable })) };
+    return { view: { state: 'ready', groups: visibleGroups }, selections: selections.filter((s) => visibleIds.has(s.id)).map((s) => ({ ...s, openable: stillUse && s.openable, browserOpenable: stillUse && s.browserOpenable === true })) };
   }
   return {
     async workers(actor: Principal) {
@@ -215,7 +218,10 @@ export function createDevelopmentServices({ deps, canOpen }: DevelopmentServices
       if (!locator) return null;
       const inspected = await inspect(actor, locator[0]);
       const selected = inspected?.selections.find((s) => s.id === id && s.workspaceId === locator[1] && s.port === locator[2]);
-      return selected && await verifiedWorkspace(actor, selected, false) ? selected : null;
+      if (!selected || !(await verifiedWorkspace(actor, selected, false))) return null;
+      const browserOpenable = selected.browserOpenable === true && canOpenBrowser(selected.workerId)
+        && await verifiedWorkspace(actor, selected, true) && canOpenBrowser(selected.workerId);
+      return { ...selected, browserOpenable };
     },
     async selectOpen(actor: Principal, id: string): Promise<DevelopmentServiceSelection | null> {
       const locator = parseId(id);
@@ -223,6 +229,14 @@ export function createDevelopmentServices({ deps, canOpen }: DevelopmentServices
       const inspected = await inspect(actor, locator[0]);
       const selected = inspected?.selections.find((s) => s.id === id && s.openable);
       return selected && canOpen(selected.workerId) && await verifiedWorkspace(actor, selected, true) ? selected : null;
+    },
+    async selectBrowserOpen(actor: Principal, id: string): Promise<DevelopmentServiceSelection | null> {
+      const locator = parseId(id);
+      if (!locator) return null;
+      const inspected = await inspect(actor, locator[0]);
+      const selected = inspected?.selections.find((s) => s.id === id && s.browserOpenable);
+      return selected && canOpenBrowser(selected.workerId) && await verifiedWorkspace(actor, selected, true) && canOpenBrowser(selected.workerId)
+        ? { ...selected, openable: true } : null;
     },
     async manual(actor: Principal, input: { workerId: string; workspaceId: string; port: number }): Promise<DevelopmentServiceSelection | null> {
       if (!input.workerId || !input.workspaceId || !validPort(input.port)) return null;

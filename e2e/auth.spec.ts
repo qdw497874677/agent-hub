@@ -4,6 +4,34 @@ import { currentRun } from './run-id.ts';
 
 test.beforeAll(async ({ baseURL }) => openRegistration(baseURL));
 
+for (const width of [1280, 390]) {
+  test(`身份确认失败可原地重试并区分权限 (${width}px)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 800 });
+    let status = 503;
+    let reads = 0;
+    await page.route('**/api/auth/state', async (route) => {
+      reads++;
+      if (status) return route.fulfill({ status, json: { error: { code: 'test', message: 'test' } } });
+      return route.continue();
+    });
+    await page.goto('/');
+    const alert = page.getByRole('alert');
+    await expect(alert).toContainText('身份确认失败');
+    // A LAN Hub may remain reachable after the browser has announced an offline network.
+    await page.evaluate(() => window.dispatchEvent(new Event('offline')));
+    status = 403;
+    await alert.getByRole('button', { name: '重试' }).click();
+    await expect(alert).toContainText('没有权限确认身份');
+    status = 401;
+    await alert.getByRole('button', { name: '重试' }).click();
+    await expect(alert).toContainText('登录已失效');
+    status = 0;
+    await alert.getByRole('button', { name: '重试' }).click();
+    await expect(page.getByRole('tab', { name: '登录' })).toBeVisible();
+    expect(reads).toBe(4);
+  });
+}
+
 async function menu(page: Page) {
   const mobile = page.getByTestId('global-menu-button');
   if (await mobile.isVisible()) await mobile.click();

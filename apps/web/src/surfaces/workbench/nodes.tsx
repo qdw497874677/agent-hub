@@ -362,12 +362,12 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
     .map((item) => item.seq));
   const timeline = cardBlocks(markQueued(neutralizeUncertainStops(blocks, uncertainSeqs, held), held));
 
-  async function send(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean> {
+  async function send(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean | 'unknown'> {
     setBusy(true);
     setError(null);
     try {
-      await delivery.deliver(text, attachments);
-      return true;
+      const ack = await delivery.deliver(text, attachments);
+      return ack ? true : 'unknown';
     } catch (failure) {
       setError((failure as Error).message);
       return false;
@@ -590,6 +590,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
           )}
           {/* 还没写进对话的消息就是日志末尾的普通一行：发完立刻看得到「已收到 · 排队中」还是「未送达」。 */}
           <PendingPrompts
+            onCheck={delivery.check}
             pending={delivery.pending}
             onRetry={(pending) => void retry(pending)}
             onDiscard={delivery.discard}
