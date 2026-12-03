@@ -103,8 +103,7 @@ test('从这里重来：只回滚对话，文件不变；非 git 临时目录有
     expect(refused.status()).toBe(409);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`/#/p/${project.id}/focus/${s0}`);
-    await page.getByTestId('msg-menu').first().click();
-    await page.getByTestId('msg-rewind').click();
+    await page.getByTestId('msg-rewind').first().click();
     const d0 = page.getByTestId('rewind-dialog');
     await expect(d0.getByTestId('rewind-files')).toBeDisabled();
     await expect(d0.getByTestId('rewind-files-note')).toContainText('临时工作目录');
@@ -159,9 +158,8 @@ test('从这里重来：只回滚对话，文件不变；非 git 临时目录有
       await page.setViewportSize({ width, height: width > 500 ? 860 : 844 });
       await page.goto(`/#/p/${project.id}/focus/${s1}`);
       await page.reload();
-      await page.getByTestId('msg-menu').nth(1).click();
+      await page.getByTestId('msg-rewind').nth(1).click();
       await page.screenshot({ path: join(SHOTS, `menu-${width}.png`) });
-      await page.getByTestId('msg-rewind').click();
       const dialog = page.getByTestId('rewind-dialog');
       await expect(dialog.getByTestId('rewind-files')).toBeDisabled();
       await expect(dialog.getByTestId('rewind-files-note')).toHaveText(pre1.filesBlocked);
