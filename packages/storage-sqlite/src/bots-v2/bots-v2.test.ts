@@ -36,6 +36,29 @@ test('迁移：备份、档案、SOUL = 原描述、role 记忆并进 MEMORY；�
   assert.deepEqual(migrateBotsToV2(db, 3000), { backedUp: false, profiles: 0, chats: 0 });
 });
 
+test('迁移：旧私聊（bot_direct_binding 里有效的）转成只读历史 chat，作废的不迁；幂等', async (t) => {
+  const store = openSqliteStore(':memory:');
+  t.after(() => store.close());
+  const db = store.db;
+  db.prepare("INSERT INTO teams(id,name,owner_id,created_at) VALUES('team_a','A','u_owner',1)").run();
+  await store.bots.save(oldBot('bot_a', 'qa'));
+  await store.bots.grant({ botId: 'bot_a', projectId: asProjectId('p1'), workspaceId: null, createdAt: 5, createdBy: 'u_granter' });
+  // 只造绑定行（会话本身与迁移无关）：关掉外键再插。
+  db.exec('PRAGMA foreign_keys=OFF');
+  const bind = db.prepare("INSERT INTO bot_direct_binding(project_id,bot_id,account_id,session_id,workspace_id,worker_id,root,active) VALUES('p1','bot_a',?,?,'ws','w','/r',?)");
+  bind.run('u_granter', 'ses_live', 1);
+  bind.run('u_granter', 'ses_old', 0);
+  db.exec('PRAGMA foreign_keys=ON');
+  assert.deepEqual(migrateBotsToV2(db, 2000), { backedUp: true, profiles: 1, chats: 1 });
+  const chats = await store.botsV2.chats('bot_a', true);
+  assert.equal(chats.length, 1);
+  assert.equal(chats[0]!.sessionId, 'ses_live');
+  assert.equal(chats[0]!.kind, 'chat');
+  assert.equal(chats[0]!.origin, 'v1-direct');
+  assert.equal(chats[0]!.archivedAt, 2000);
+  assert.deepEqual(migrateBotsToV2(db, 3000), { backedUp: false, profiles: 0, chats: 0 });
+});
+
 test('文档：If-Match 版本、历史；名单与申请；Home Chat 唯一', async (t) => {
   const store = openSqliteStore(':memory:');
   t.after(() => store.close());

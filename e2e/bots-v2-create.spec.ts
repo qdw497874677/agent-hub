@@ -12,7 +12,7 @@ test('界面建 Bot：填表 → 落到 Home → 首次运行卡 → 发消息 �
   await loginByApi(page);
   const { root, projectId } = await setupProject(page, baseURL!, 'Bot v2 建');
   try {
-    // 旧入口 #/bots 在 flag 打开时让位给 #/b。
+    // 旧入口 #/bots 只做跳转到 #/b。
     await page.goto('/#/bots');
     await expect(page).toHaveURL(/#\/b(\/|$)/);
     await page.goto('/#/b/new');

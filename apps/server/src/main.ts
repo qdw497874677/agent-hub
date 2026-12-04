@@ -115,11 +115,9 @@ import { serveAssetFetch } from './asset-relay.ts';
 import { createMemorySources } from './memory-sources.ts';
 import { createWorkerEnroll } from './worker-enroll.ts';
 import { loadActor } from './role-session.ts';
-import { createBotConversationService } from './bot-conversation.ts';
-import { createBotWorkService } from './bot-work.ts';
 import { createSqliteBotWork, createSqliteModelFavorites, migrateAutomationsToV2, migrateBotsToV2 } from '@agent-hub/storage-sqlite';
 import { createBotsV2Service, type BotsV2Service } from './bots/service.ts';
-import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG, type BotToolsPort } from '@agent-hub/domain';
+import { createBotToolProvider, BOT_TOOL_SCOPE, type BotToolsPort } from '@agent-hub/domain';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
 import { createModelResume } from './model-resume.ts';
@@ -222,9 +220,8 @@ await mkdir(dataDir, { recursive: true });
 console.log(`[hub] 数据目录：${dataDir}`);
 
 const store = openSqliteStore(join(dataDir, 'hub.db'));
-// Bot v2（ADR 0040）：开关打开才迁移、挂路由、注入 preamble 与 bot 工具。迁移幂等，不改旧 doc。
-const botsV2Enabled = readEnv(BOTS_V2_FLAG) === '1';
-if (botsV2Enabled) {
+// Bot v2（ADR 0040）：每次启动跑迁移（幂等，不改旧 doc）。旧开关 AGENT_HUB_BOTS_V2 已拿掉，v2 恒开。
+{
   const migrated = migrateBotsToV2(store.db, Date.now());
   if (migrated.profiles > 0 || migrated.backedUp) console.log(`Bot v2 迁移：备份 ${migrated.backedUp ? '已做' : '已存在'}，补了 ${migrated.profiles} 个档案，${migrated.chats} 条旧私聊转成只读历史`);
   const automations = migrateAutomationsToV2(store.db, Date.now());
@@ -301,14 +298,10 @@ const workdirHeldWorkersAtBoot = new Set(store.workdirTerminals.listNonEnded().m
 
 const deps: Deps = {
   botDirect: {
-    isBound: id => !!store.botConversations.bySession(id) || !!botsV2?.isBound(id),
+    // 旧私聊（bot_direct_*）已转成 v2 的只读历史，不再投递；只剩 v2 的会话要过闸。
+    isBound: id => !!botsV2?.isBound(id),
     async allowDelivery(id,deliveryId) {
-      if (botsV2?.isBound(id)) return botsV2.check(id,deliveryId);
-      const binding = store.botConversations.bySession(id);
-      if (!binding) return ok(undefined);
-      const allowed = await botConversations.check(binding,deliveryId);
-      if (!allowed.ok) return allowed;
-      return allowed.value() ? ok(undefined) : err(unavailable('授权或会话正在变化'));
+      return botsV2?.isBound(id) ? botsV2.check(id,deliveryId) : ok(undefined);
     }
   },
   handoffTokenCap: handoffCapFromEnv(readEnv('HUB_HANDOFF_TOKEN_CAP') ?? undefined),
@@ -451,14 +444,6 @@ const deps: Deps = {
         const allowed = await botsV2.check(effective.sessionId,effective.kind === 'prompt' ? effective.deliveryId : undefined);
         if (!allowed.ok) return err({...unavailable(`Bot 会话未发送：${allowed.error.message}`),...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
       }
-      if (effective.kind === 'start_session' || effective.kind === 'prompt') {
-        const binding = store.botConversations.bySession(effective.sessionId);
-        if (binding) {
-          if (effective.kind === 'start_session' ? !botConversations.matchesStart(binding,effective) : !effective.deliveryId) return err(unavailable('Bot 项目会话落点或回执不匹配'));
-          const allowed = await botConversations.check(binding,effective.kind === 'prompt' ? effective.deliveryId : undefined);
-          if (!allowed.ok || !allowed.value()) return err({...unavailable('Bot 项目会话授权已变化，未发送'),...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
-        }
-      }
       // Keep these connection/start checks synchronous with the actual socket send,
       // including when the direct grant needs an asynchronous policy lookup.
       const finalGuard = modelResumes.byId(command.sessionId);
@@ -571,9 +556,7 @@ const deps: Deps = {
 };
 
 const log = (message: string) => console.log(`[hub] ${message}`);
-const botConversations = createBotConversationService(deps,store);
 const agentTurnEvidence = createSqliteAgentObserve(store.db);
-const botWork = createBotWorkService(deps, store, createSqliteBotWork(store.db), agentTurnEvidence);
 // 所有常驻定时器登记到一处，关停时统一 clear。
 const schedules = createSchedules();
 
@@ -1065,20 +1048,18 @@ toolGateway = wireTools({
     }),
     scopes: { read: projectToolScope('project:read'), write: projectToolScope('asset:write') }
   }),
-  projectSessionScopeCap: botsV2Enabled
-    ? async (session, actor) => {
-      const cap = await projectSessionGrant.toolScopeCap(session, actor);
-      return cap && botsV2?.isBound(session.id) ? [...cap, BOT_TOOL_SCOPE] : cap;
-    }
-    : projectSessionGrant.toolScopeCap,
-  ...(botsV2Enabled ? { toolGuard: async (sessionId: string, tool: string) => (botsV2 ? botsV2.toolGuard(sessionId, tool) : null) } : {}),
+  projectSessionScopeCap: async (session, actor) => {
+    const cap = await projectSessionGrant.toolScopeCap(session, actor);
+    return cap && botsV2?.isBound(session.id) ? [...cap, BOT_TOOL_SCOPE] : cap;
+  },
+  toolGuard: async (sessionId: string, tool: string) => (botsV2 ? botsV2.toolGuard(sessionId, tool) : null),
   // 懒转发：botsV2 在工具装配之后才建；每次调用时再取，后续阶段加的工具方法也自动跟上。
-  ...(botsV2Enabled ? { botTools: createBotToolProvider(new Proxy({} as BotToolsPort, {
+  botTools: createBotToolProvider(new Proxy({} as BotToolsPort, {
     get: (_target, key) => {
       const fn = botsV2 ? (botsV2.tools as unknown as Record<string | symbol, unknown>)[key] : undefined;
       return typeof fn === 'function' ? (...a: unknown[]) => (fn as (...x: unknown[]) => unknown).apply(botsV2!.tools, a) : undefined;
     }
-  })) } : {})
+  }))
 });
 // ADR 0016 迁移：老资产记到 hub 管理员名下（全局 / 项目级，已发布）；幂等，重启不重复。
 {
@@ -1669,11 +1650,11 @@ const botDeps = {
   contextSettings: store.contextSettings,
   detach: (actor: Parameters<typeof groupChat.detachAgent>[0], projectId: Parameters<typeof groupChat.detachAgent>[1], name: string) => groupChat.detachAgent(actor, projectId, name)
 };
-if (botsV2Enabled) {
+{
   botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub, channelReply, log, fake: fakeChannelHooks, providers: providerRepo });
-  // P4：一次性提醒到点就跑，跑完的删掉。
   // P6 后台例行：每分钟看一次谁到点（默认都关）。
   schedules.every(60_000, () => void botsV2?.routines.tick().catch((error: unknown) => log(`Bot 后台例行失败：${String(error)}`)));
+  // P4：一次性提醒到点就跑，跑完的删掉。
   schedules.every(5_000, () => void botsV2?.automations.onceTick().catch((error: unknown) => log(`Bot 一次性提醒失败：${String(error)}`)));
   // P2：worker 回合结束 → 报告回到派活的 chat。
   const v2 = botsV2;
@@ -1690,9 +1671,7 @@ const projectGitProbe = await setupProjectGitProbe({
   secretKey
 });
 const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agentTasks: store.agentTasks, dispatcher, onCreated: enqueueDispatch }, waitOptions: optionWaiters.wait, optionConfirmations: optionWaiters, guard,
-  botConversations,
   ...(botsV2 ? { botsV2 } : {}),
-  botWork,
   modelFavorites: createSqliteModelFavorites(store.db),
   terminalBridge,
   developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port, browser: developmentBrowser },

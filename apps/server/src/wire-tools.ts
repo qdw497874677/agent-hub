@@ -258,7 +258,7 @@ export interface ToolWiringInput {
   readonly projectRepositoryTools?: ToolProvider;
   readonly projectAssetTools?: ToolProvider;
   readonly workspaceReportTools?: ToolProvider;
-  /** Bot v2（ADR 0040）：只在 AGENT_HUB_BOTS_V2=1 时传入；scope 'bot' 只签给 bot_chats 会话。 */
+  /** Bot v2（ADR 0040）：scope `bot` 只签给 bot_chats 会话。 */
   readonly botTools?: ToolProvider;
   readonly projectSessionScopeCap?: NonNullable<Parameters<typeof createToolGateway>[0]['scopeCap']>;
   /** Bot v2 P6：巡视会话只能用只读工具。 */

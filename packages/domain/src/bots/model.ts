@@ -3,9 +3,6 @@
  * 这里只放形状与常量；读写端口在 ports.ts，规则在各自的纯函数文件里。
  */
 
-/** 环境开关名：没开时 v2 的路由、注入和工具都不挂。 */
-export const BOTS_V2_FLAG = 'AGENT_HUB_BOTS_V2';
-
 export const BOT_PERMISSION_MODES = ['ask', 'accept_edits', 'auto', 'full'] as const;
 export type BotPermissionMode = (typeof BOT_PERMISSION_MODES)[number];
 

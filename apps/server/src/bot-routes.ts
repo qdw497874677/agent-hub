@@ -6,37 +6,25 @@ import {
   AGENT_REF_OPTIONS_MAX,
   AGENT_REF_OPTION_VALUE_MAX,
   asProjectId,
-  asSessionId,
-  authorizeBot,
-  authorizeProject,
-  authorizeSession,
   err,
   invalid,
   notFound,
   ok,
-  unavailable,
   PERSISTENT_AGENT_COLORS,
   PERSISTENT_AGENT_DESCRIPTION_MAX,
   PERSISTENT_AGENT_DISPLAY_NAME_MAX,
   principalOfSubject,
-  projectOfSessionOrigin,
   type ApiToken,
   type Bot,
   type BotGrant,
   type BotId,
   type BotInput,
   type BotPatch,
-  type ConnectorBinding,
-  type ConnectorHub,
-  type Deps,
   type DomainError,
-  type GroupChat,
   type Principal,
   type ProjectId,
-  type Result,
-  type TriggerRun
+  type Result
 } from '@agent-hub/domain';
-import type { BotTriggerDto, BotTriggerRunDto, BotTriggersDto } from '@agent-hub/contract';
 import type { SubjectOf } from './auth.ts';
 import { botRecordDto } from './agent-ref-dto.ts';
 import { fail } from './http-error.ts';
@@ -66,7 +54,6 @@ export interface BotsApi {
  * - GET    /api/bots/:idOrName     单条（`bot_` 开头按 id；否则按 ?projectId= + 名字）
  * - PATCH  /api/bots/:id           改显示名 / 颜色 / 职责 / 运行时 / 模型 / 复用（name 不可改；只认 id）
  * - DELETE /api/bots/:id           删除（只认 id；不拦群 / 会话引用；群聊的收尾由 /agents 那条路径负责）
- * - GET    /api/bots/:idOrName/triggers   这个 bot 的触发器 + 每个最近 5 条运行（C4）
  *
  * 鉴权在用例里做（读 project.read、写 project.share），这里只负责解析、身份与 DTO。
  * 老的 /api/projects/:id/agents 在 `bot-legacy-routes.ts`（旧路径别名，逐步下线），内部走同一套用例。
@@ -95,31 +82,11 @@ const fields = {
 const createBody = z.object({ projectId: z.string().min(1), name: z.string().min(1).max(40), ...fields });
 const patchBody = z.object({ ...fields, agentId: fields.agentId.optional(), name: z.string().min(1).max(40).optional() });
 
-// 这个是摘要，不是调试日志。reason/pausedReason 可能抄了外部异常（含 URL、参数或正文）；
-// 只投影已知的内部文案，不能用连接器返回的任意字符串当摘要。
-const safeReasons = new Set(['智能体正忙，等它这一轮结束', '上一条还在处理，排队等它结束',
-  '上一次还没结束，本次跳过', '这一轮失败了', '这一轮被打断了']);
-const runDto = (run: TriggerRun): BotTriggerRunDto => ({
-  id: run.id, bindingId: run.bindingId, externalId: run.externalId, state: run.state,
-  plannedAt: run.plannedAt, catchup: run.catchup, reason: run.reason && safeReasons.has(run.reason) ? run.reason : null, sessionId: run.sessionId,
-  createdAt: run.createdAt, updatedAt: run.updatedAt
-});
-
-const triggerDto = (binding: ConnectorBinding, runs: readonly TriggerRun[]): BotTriggerDto => ({
-  id: binding.id, connector: binding.connector, kind: binding.kind, name: binding.name, target: binding.target,
-  ...(binding.targetKind === 'group' ? { targetKind: binding.targetKind, groupId: binding.groupId ?? null } : {}),
-  projectId: binding.projectId, enabled: binding.enabled, pausedReason: binding.pausedReason ? '触发器已暂停' : null,
-  consecutiveFailures: binding.consecutiveFailures, nextRunAt: binding.nextRunAt, mainSessionId: binding.mainSessionId,
-  createdAt: binding.createdAt, updatedAt: binding.updatedAt, runs: runs.map(runDto)
-});
-
 export function installBotRoutes(
   app: Hono<any>,
   bots: BotsApi,
   subjectOf: SubjectOf,
-  scope: { deps: Pick<Deps, 'bots' | 'projects' | 'tasks' | 'sessions' | 'workspaces' | 'workspaceGroups' | 'access'>; groups?: Pick<GroupChat, 'list'> },
-  botTokens?: BotTokenSource,
-  hub?: Pick<ConnectorHub, 'sources' | 'list' | 'runs'>
+  botTokens?: BotTokenSource
 ): void {
   const me = (c: Parameters<SubjectOf>[0]) => principalOfSubject(subjectOf(c));
   const needUser = { code: 'forbidden' as const, message: '要以账号身份管理 bot' };
@@ -184,76 +151,6 @@ export function installBotRoutes(
     if (!actor) return fail(c, needUser);
     const bot = await resolve(actor, c.req.param('idOrName'), c.req.query('projectId')?.trim());
     return bot.ok ? c.json(await recordOf(actor, bot.value, c.req.query('projectId')?.trim())) : fail(c, bot.error);
-  });
-
-  app.get('/api/bots/:idOrName/triggers', async (c) => {
-    c.header('cache-control', 'no-store');
-    const actor = me(c);
-    if (!actor) return fail(c, needUser);
-    const { deps } = scope;
-    const idOrName = c.req.param('idOrName');
-    const byId = idOrName.startsWith('bot_');
-    const notInProject = notFound('项目中没有这个 Bot');
-    try {
-      if (!deps.access) return fail(c, unavailable('项目读取权限暂不可核实'));
-      let project = c.req.query('projectId')?.trim();
-      if (project === undefined) {
-        if (!byId) return fail(c, invalid('按名字找 bot 要带 projectId'));
-        // 旧客户端只带 id；只在落点唯一时兼容，不选第一条，不列出其它授权。
-        const grants = await deps.bots.grantsOf(idOrName);
-        if (grants.length === 1) project = grants[0]!.projectId;
-      }
-      if (!project) return fail(c, invalid('请指定当前项目 projectId'));
-      const projectId = asProjectId(project);
-      const allowed = await authorizeProject(deps.access, actor, await deps.projects.byId(projectId), 'project.read');
-      if (!allowed.ok) return fail(c, allowed.error);
-      // 不走包含旧 roles 回落/懒采用的管理用例。这里需要持久化实例及 grant，GET 不补授权。
-      const teamId = allowed.value.teamId ?? 'team_legacy';
-      const bot = byId ? await deps.bots.byId(idOrName) : await deps.bots.byName(teamId, idOrName);
-      if (!bot || bot.teamId !== teamId || !authorizeBot(actor, bot).ok || !(await deps.bots.grantsOf(bot.id)).some(g => g.projectId === projectId))
-        return fail(c, notInProject);
-      if (!hub) return fail(c, unavailable('连接器未接入，无法读取触发记录'));
-      const listed = await hub.list(actor, projectId, bot.name);
-      if (!listed.ok) return fail(c, {code: listed.error.code, message: '无法读取项目触发器'});
-      const sessionReads = new Map<string, boolean>();
-      const visibleSession = async (id: string) => {
-        if (sessionReads.has(id)) return sessionReads.get(id)!;
-        const session = await deps.sessions.byId(asSessionId(id));
-        const origin = session && await projectOfSessionOrigin(deps, session);
-        if (!origin || !session) throw new Error('无法核实触发会话的来源');
-        const visible = origin.id === projectId && (!session.botId || session.botId === bot.id)
-          && (await authorizeSession(deps.access, actor, origin, session, 'session.read')).ok;
-        sessionReads.set(id, visible);
-        return visible;
-      };
-      const bindings: BotTriggerDto[] = [];
-      let groupIds: Set<string> | undefined;
-      for (const binding of listed.value) {
-        if (binding.agentProjectId !== projectId || binding.agentName !== bot.name)
-          return fail(c, unavailable('触发记录的实例归属不符'));
-        if (binding.projectId !== null && binding.projectId !== projectId) continue;
-        if (binding.targetKind === 'group') {
-          if (!scope.groups || !binding.groupId) return fail(c, unavailable('无法核实触发的目标群'));
-          if (!groupIds) {
-            const groups = await scope.groups.list(actor, projectId);
-            if (!groups.ok) return fail(c, {code: groups.error.code, message: '无法核实触发的目标群'});
-            groupIds = new Set(groups.value.filter(g => g.projectId === projectId).map(g => g.id));
-          }
-          if (!groupIds.has(binding.groupId)) continue;
-        }
-        if (binding.mainSessionId && !(await visibleSession(binding.mainSessionId))) continue;
-        const runs = await hub.runs(actor, binding.id, 5);
-        if (!runs.ok) return fail(c, {code: runs.error.code, message: '无法读取触发器的运行记录'});
-        if (runs.value.some(r => r.bindingId !== binding.id)) return fail(c, unavailable('运行记录的触发实例不符'));
-        // 同一绑定的暂停原因等也可能来自该回合；不能只去掉一个 sessionId，还泄露它的运行摘要。
-        if (!(await Promise.all(runs.value.map(r => !r.sessionId || visibleSession(r.sessionId)))).every(Boolean)) continue;
-        bindings.push(triggerDto(binding, runs.value));
-      }
-      const sources = hub.sources().map((source) => ({ id: source.id, kinds: [...source.kinds] }));
-      return c.json({ sources, bindings } satisfies BotTriggersDto);
-    } catch {
-      return fail(c, unavailable('暂时无法读取触发记录'));
-    }
   });
 
   app.patch('/api/bots/:id', async (c) => {

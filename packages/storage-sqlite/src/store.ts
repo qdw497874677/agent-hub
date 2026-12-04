@@ -68,7 +68,7 @@ import type { RepositorySet } from './mappers.ts';
 
 export interface SqliteStore extends RepositorySet {
   readonly botConversations: ReturnType<typeof createBotConversations>;
-  /** Bot v2（ADR 0040）：表总是建，读写只在 AGENT_HUB_BOTS_V2 打开时发生。 */
+  /** Bot v2（ADR 0040）：表总是建。 */
   readonly botsV2: ReturnType<typeof createBotsV2Store>;
   readonly plannedWorktrees: import('@agent-hub/domain').PlannedWorktreeStore;
   readonly workdirTerminals: import('@agent-hub/domain').WorkdirTerminalStore;

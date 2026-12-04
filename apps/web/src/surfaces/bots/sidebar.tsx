@@ -1,19 +1,17 @@
 import { Icon } from '../../atoms/icons.tsx';
 import { formatRoute } from '../../shell/route.ts';
 import { useRoute } from '../../shell/use-route.ts';
-import { BotAvatar, useBotsV2Enabled, useBotsV2List } from './shared.tsx';
+import { BotAvatar, useBotsV2List } from './shared.tsx';
 
 const rowBase = 'flex min-h-[44px] w-full min-w-0 items-center gap-2 rounded-control px-2 text-left text-sub outline-none hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring lg:pointer-fine:min-h-[30px]';
 
 /**
  * 侧栏的「Bot」区（ADR 0040 D11，照 Orca）：每个 Bot 一行，选中的那个展开
- * 「等你 / Home / 其他对话」。只在服务端开了 v2 时出现。
+ * 「等你 / Home / 其他对话」。
  */
 export function BotsSidebarSection({ onNavigate }: { onNavigate?: () => void }) {
-  const enabled = useBotsV2Enabled();
-  const list = useBotsV2List(enabled);
+  const list = useBotsV2List();
   const [route] = useRoute();
-  if (!enabled) return null;
   const activeBot = route?.page === 'bot' ? route.botId : null;
   const activeChat = route?.page === 'bot' ? route.chatId ?? null : null;
   const bots = list.data ?? [];

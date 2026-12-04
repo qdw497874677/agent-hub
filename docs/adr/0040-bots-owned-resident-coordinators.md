@@ -1,6 +1,6 @@
 # ADR 0040：Bot 是有主人的常驻协调者（参照 Orca）
 
-- 状态：已接受（2026-12-04，David 确认；实现在 AGENT_HUB_BOTS_V2 flag 后，分 P1..P6 落地）
+- 状态：已接受（2026-12-04，David 确认；实现在 AGENT_HUB_BOTS_V2 flag 后，分 P1..P6 落地；删除旧代码的 PR 拿掉了 flag，线上用 flag 跑满一周后再合）
 - 日期：2026-12-04
 - 取代：ADR 0037 中 §1 对 Bot「持久性」的定义、§2 中 Bot 面的位置（消息区），以及 GLOSSARY 中「Bot」「容器会话」两条的部分内容
 - 不变：ADR 0037 的三层词汇（Runtime / Agent / Session）、Project / Repo / WorkDir 的定义、Adapter 规则

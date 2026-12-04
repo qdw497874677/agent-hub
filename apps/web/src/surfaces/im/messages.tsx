@@ -17,7 +17,7 @@ import { TypingLine } from '../../atoms/group-typing.tsx';
 import { insertMention, mentionItems, mentionRange, stepMention, type MentionItem, type MentionMember } from '../../atoms/mention-suggest.ts';
 import { useCompact } from '../../shell/device.ts';
 import { newClientMessageId } from '../../atoms/pending-prompt.ts';
-import { BotAvatar, PROJECT_SELECT, botLabel, hubTabs } from './bots.tsx';
+import { BotAvatar, PROJECT_SELECT, botLabel, hubTabs } from './bot-chrome.tsx';
 import { definitiveGroupPostRejection, groupDraft, groupDraftRevision, groupLoadError, groupPayloads, isGroupAccessError, loadGroupIntents, saveGroupDraft, saveGroupIntents, saveGroupPayloads, withGroupPostTimeout } from './group-post-recovery.ts';
 
 /**

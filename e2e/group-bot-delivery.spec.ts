@@ -69,24 +69,6 @@ for (const mode of ['direct', 'host'] as const) {
       await json(page.request.put(`/api/projects/${project.id}/messaging`, {
         headers, data: { roles: roles.map((name) => ({ name, agentId: FAKE_AGENT_ID, model: '' })), limits: {} }
       }));
-      const directory = await get<{ bots: { id: string; name: string }[] }>(`/api/bots?projectId=${project.id}`);
-      const bot = directory.bots.find((b) => b.name === member)!;
-      let assigned: { sessionId: string; deliveryId: string } | undefined;
-      if (mode === 'direct') {
-        // Same member, same project, two genuinely independent channels.
-        await page.setViewportSize({ width: 390, height: 844 });
-        await page.goto(`/#/bots/${project.id}`);
-        await page.locator(`[data-testid="bot-item"][data-name="${member}"] a`).click();
-        await page.getByTestId('bot-direct-draft').fill('please-mark:assigned');
-        const sending = page.waitForResponse(r => r.request().method() === 'POST' &&
-          new URL(r.url()).pathname === `/api/projects/${project.id}/bots/${bot.id}/conversation/messages`);
-        await page.getByTestId('bot-direct-send').click();
-        const accepted = await sending;
-        expect(accepted.status()).toBe(202);
-        assigned = await accepted.json() as { sessionId: string; deliveryId: string };
-        await verifyTurn(assigned.sessionId, 'assigned', assigned.deliveryId);
-        await expect(page.getByTestId('bot-journal')).toContainText('marked:assigned');
-      }
       const group = await json<Id>(post(`/api/projects/${project.id}/groups`, {
         name: mode, members: roles, ...(mode === 'host' ? { hostRole: host } : {})
       }));
@@ -137,16 +119,6 @@ for (const mode of ['direct', 'host'] as const) {
         else expect(delivery.result).toBe('marked:group 开跑');
         await verifyTurn(sid, 'group');
       }
-      // The member's work view must trace this exact group execution, not the
-      // unrelated task on the same machine or another member of the same group.
-      const memberSession = sessions.find((s) => s.role === member)!.sessionId;
-      const receipts = await get<Receipt[]>(`/api/sessions/${memberSession}/deliveries`);
-      const work = await get<{ items: unknown[] }>(`/api/projects/${project.id}/bots/${bot.id}/work`);
-      expect(work.items).toHaveLength(assigned ? 2 : 1);
-      expect(work.items).toContainEqual(expect.objectContaining({
-        sessionId: memberSession, source: { kind: 'group', id: group.id, label: mode }, artifacts: [],
-        latestDelivery: expect.objectContaining({ deliveryId: receipts[0].id, state: 'delivered', outcome: 'done' })
-      }));
       expect(markCount('group')).toBe(roles.length);
       expect(replies).toHaveLength(1);
       expect(replies[0]).toMatchObject({
@@ -154,29 +126,6 @@ for (const mode of ['direct', 'host'] as const) {
         author: { kind: 'agent', role: member, sessionId: sessions.find((s) => s.role === member)!.sessionId }
       });
       await expect(page.locator('[data-testid="group-post"][data-author="agent"]')).toHaveText(/marked:group 开跑/);
-      if (assigned) {
-        expect(memberSession).not.toBe(assigned.sessionId);
-        expect(receipts[0].id).not.toBe(assigned.deliveryId);
-        expect(work.items).toContainEqual(expect.objectContaining({ sessionId: assigned.sessionId,
-          source: { kind: 'direct', id: assigned.sessionId },
-          latestDelivery: expect.objectContaining({ deliveryId: assigned.deliveryId, state: 'delivered', outcome: 'done' })
-        }));
-        for (const width of [390, 1280]) {
-          await page.setViewportSize({ width, height: 844 });
-          await page.goto(`/#/bots/${project.id}/member/${bot.id}/work`);
-          const items = page.getByTestId('bot-work-item');
-          await expect(items).toHaveCount(2);
-          for (const [source, sid] of [['群', memberSession], ['直接交办', assigned.sessionId]]) {
-            const row = items.filter({ has: page.getByRole('link', { name: '查看会话' }).and(page.locator(`[href="#/p/${project.id}/focus/${sid}"]`)) });
-            await expect(row).toContainText(source);
-            await expect(row).toContainText('本轮已结束');
-          }
-          await expect(items.getByRole('link', { name: '查看来源群' })).toHaveAttribute('href', `#/messages/${project.id}/${group.id}`);
-          await page.screenshot({ path: info.outputPath(`member-two-channels-${width}.png`) });
-        }
-        expect(markCount('assigned')).toBe(1);
-        expect(markCount('group')).toBe(1);
-      }
     } finally {
       stopFakeWorker();
       rmSync(rootPath, { recursive: true, force: true });

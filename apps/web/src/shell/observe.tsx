@@ -380,7 +380,7 @@ function NodeDetail({ node, externalUrl, source }: { node: ObserveNodeDto | null
         ))}
       </dl>
       {href ? <a className="mt-3 inline-block text-meta text-link" href={href}>打开会话</a> : null}
-      {projectId ? <a className="mt-3 ml-3 inline-block text-meta text-link" href={formatRoute({ page: 'bots', projectId })}>Bot 页</a> : null}
+      {projectId ? <a className="mt-3 ml-3 inline-block text-meta text-link" href={formatRoute({ page: 'bot', botId: null })}>Bot 页</a> : null}
       {externalUrl ? <a className="mt-3 block text-meta text-link" href={externalUrl}>在外部打开</a> : null}
       <p className="mt-3 text-meta text-tertiary">这里不能批准、取消或重试。</p>
     </aside>

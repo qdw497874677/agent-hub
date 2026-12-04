@@ -10,7 +10,7 @@ import { useWide } from '../../shell/device.ts';
 import { useWorkers } from '../../shell/workers.tsx';
 import { BotChat } from './chat.tsx';
 import { BOT_SETTINGS_TABS, type BotSettingsTab } from './manifest.ts';
-import { AVATAR_BG, AVATAR_COLORS, BOTS_V2_KEY, BotAvatar, PERMISSION_LABEL, runtimeLabel, useBotsV2Enabled, useBotsV2List } from './shared.tsx';
+import { AVATAR_BG, AVATAR_COLORS, BOTS_V2_KEY, BotAvatar, PERMISSION_LABEL, runtimeLabel, useBotsV2List } from './shared.tsx';
 import { BotsSidebarSection } from './sidebar.tsx';
 import { BotItems } from './items.tsx';
 import { BotAutomations } from './automations.tsx';
@@ -24,12 +24,6 @@ function Rail() {
 }
 
 export function BotPage({ botId, chatId, section, settingsTab }: { botId: string | null; chatId?: string; section?: 'new' | 'settings' | 'items' | 'automations'; settingsTab?: BotSettingsTab }) {
-  const enabled = useBotsV2Enabled();
-  const flag = useQuery({ queryKey: ['bots-v2-flag'], enabled: false });
-  if (!enabled) {
-    return <AppShell testId="bot-page"><PageHeader title="Bot" />
-      <main className="px-5 py-6 text-sub text-secondary">{flag.isFetching ? '正在读取…' : <>新版 Bot 还没有在这个 hub 上打开。<a className="underline" href="#/bots">去旧的 Bot 页</a></>}</main></AppShell>;
-  }
   return <AppShell testId="bot-page">
     <div className="flex min-h-0 flex-1">
       <Rail />

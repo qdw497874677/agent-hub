@@ -42,7 +42,7 @@ const groupCreate = z.object({ name: z.string().min(1).max(40), members: z.array
 const groupPatch = z.object({ name: z.string().max(40).optional(), replyMode: replyMode.optional(), addMembers: z.array(z.string().max(100)).max(12).optional(), removeMembers: z.array(z.string().max(100)).max(12).optional(), resume: z.boolean().optional(), newRoom: z.boolean().optional() }).strict();
 const itemComment = z.object({ text: z.string().min(1).max(4000) }).strict();
 
-/** /api/v2/bots*：只在 AGENT_HUB_BOTS_V2=1 时挂（main.ts 决定传不传 service）。 */
+/** /api/v2/bots*（ADR 0040）。 */
 export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, principalOf: PrincipalOf) {
   const json = async (c: any) => c.req.json().catch(() => null);
   const send = (c: any, result: { ok: true; value: unknown } | { ok: false; error: any }, status = 200) => {
@@ -52,7 +52,6 @@ export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, prin
   const bad = (c: any, message: string) => fail(c, { code: 'invalid', message });
   const base = '/api/v2/bots';
 
-  app.get(`${base}/flag`, (c) => c.json({ enabled: true }));
   app.get(base, async (c) => send(c, await service.list(principalOf(c))));
   app.post(base, async (c) => {
     const parsed = createBody.safeParse(await json(c));

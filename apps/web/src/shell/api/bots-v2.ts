@@ -1,7 +1,7 @@
 import type { JournalEntryDto } from '@agent-hub/contract';
 import { call, post } from './http.ts';
 
-/** Bot v2（ADR 0040）的接口：只在服务端开了 AGENT_HUB_BOTS_V2 时存在，`flag()` 404 = 没开。 */
+/** Bot v2（ADR 0040）的接口。 */
 export type BotV2Color = 'amber' | 'sage' | 'sky' | 'rose' | 'olive' | 'slate';
 export type BotV2PermissionMode = 'ask' | 'accept_edits' | 'auto' | 'full';
 export interface BotV2ChatRef { readonly id: string; readonly kind: string; readonly title: string | null; readonly updatedAt: number }
@@ -71,7 +71,6 @@ export const botGroupsV2Api = {
 };
 const b = (id: string) => `/api/v2/bots/${encodeURIComponent(id)}`;
 export const botsV2Api = {
-  flag: () => call<{ enabled: boolean }>('/api/v2/bots/flag', undefined, undefined, () => false),
   list: () => call<BotV2ListItem[]>('/api/v2/bots'),
   get: (id: string) => call<BotV2View>(b(id)),
   create: (input: BotV2CreateInput) => post<BotV2View>('/api/v2/bots', input),
