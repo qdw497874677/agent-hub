@@ -8,7 +8,7 @@
  */
 import type { Route } from './route.ts';
 
-export type SurfaceId = 'im' | 'workbench';
+export type SurfaceId = 'im' | 'workbench' | 'bots';
 
 /**
  * 导航分组由壳统一排序与命名，形态只说自己属于哪一组：

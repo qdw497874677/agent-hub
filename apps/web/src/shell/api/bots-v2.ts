@@ -1,0 +1,58 @@
+import type { JournalEntryDto } from '@agent-hub/contract';
+import { call, post } from './http.ts';
+
+/** Bot v2（ADR 0040）的接口：只在服务端开了 AGENT_HUB_BOTS_V2 时存在，`flag()` 404 = 没开。 */
+export type BotV2Color = 'amber' | 'sage' | 'sky' | 'rose' | 'olive' | 'slate';
+export type BotV2PermissionMode = 'ask' | 'accept_edits' | 'auto' | 'full';
+export interface BotV2ChatRef { readonly id: string; readonly kind: string; readonly title: string | null; readonly updatedAt: number }
+export interface BotV2ListItem {
+  readonly botId: string; readonly handle: string; readonly displayName: string; readonly avatar: { color: BotV2Color; char?: string };
+  readonly ownerUserId: string; readonly isOwner: boolean; readonly canAsk: boolean; readonly paused: boolean; readonly firstRun: boolean;
+  readonly needsYou: number; readonly chats: readonly BotV2ChatRef[];
+}
+export interface BotV2Settings {
+  readonly itemsStaleDays: 3 | 5 | 7 | 14 | null;
+  readonly notifications: { needsYou: boolean; done: boolean; failed: boolean };
+  readonly lookAround: { on: boolean; every: string };
+  readonly tidyUp: { on: boolean; every: string };
+}
+export interface BotV2View extends Omit<BotV2ListItem, 'needsYou' | 'chats'> {
+  readonly teamId: string; readonly ownerName: string; readonly canManage: boolean;
+  readonly runtime: string; readonly launch: { model?: string; options?: Record<string, string | boolean> };
+  readonly permissionMode: BotV2PermissionMode | null; readonly permission: { mode: BotV2PermissionMode | null; locked: boolean }; readonly canApprove: boolean;
+  readonly homeProjectId: string | null; readonly homeWorkdirId: string | null;
+  readonly home: { ok: true; projectId: string; workspaceId: string; workerId: string; root: string } | { ok: false; reason: string };
+  readonly askers: readonly { kind: 'user' | 'channel'; subject: string; label: string; addedAt: number }[];
+  readonly grants: readonly { projectId: string; workspaceId: string | null }[];
+  readonly docs: readonly { path: string; version: number; updatedAt: number; updatedBy: string }[];
+  readonly settings: BotV2Settings;
+}
+export interface BotV2Doc { readonly path: string; readonly version: number; readonly body: string; readonly updatedBy: string; readonly updatedAt: number }
+export interface BotV2Chat { readonly id: string; readonly botId: string; readonly kind: string; readonly sessionId: string; readonly askerUserId: string | null; readonly origin: string | null; readonly title: string | null; readonly archivedAt: number | null; readonly createdAt: number; readonly updatedAt: number }
+export interface BotV2NeedsYou { readonly kind: 'asker-request'; readonly botId: string; readonly handle: string; readonly id: string; readonly title: string; readonly text: string; readonly at: number }
+export interface BotV2Receipt { readonly chatId: string; readonly receipt: { sessionId: string; requestId: string; seq: number; turn: number; deliveryId: string } }
+export interface BotV2CreateInput { handle: string; displayName: string; color?: BotV2Color; purpose?: string; runtime: string; model?: string; homeProjectId: string; homeWorkdirId?: string | null }
+export type BotV2Patch = Partial<{ displayName: string; color: BotV2Color; runtime: string; model: string | null; permissionMode: BotV2PermissionMode | null; paused: boolean; settings: Partial<BotV2Settings>; homeProjectId: string; homeWorkdirId: string | null; firstRun: false }>;
+
+const b = (id: string) => `/api/v2/bots/${encodeURIComponent(id)}`;
+export const botsV2Api = {
+  flag: () => call<{ enabled: boolean }>('/api/v2/bots/flag', undefined, undefined, () => false),
+  list: () => call<BotV2ListItem[]>('/api/v2/bots'),
+  get: (id: string) => call<BotV2View>(b(id)),
+  create: (input: BotV2CreateInput) => post<BotV2View>('/api/v2/bots', input),
+  patch: (id: string, patch: BotV2Patch) => call<BotV2View>(b(id), { method: 'PATCH', body: JSON.stringify(patch) }),
+  remove: (id: string) => call<{ removed: string }>(b(id), { method: 'DELETE' }),
+  doc: (id: string, path: string) => call<BotV2Doc>(`${b(id)}/docs?path=${encodeURIComponent(path)}`),
+  saveDoc: (id: string, path: string, body: string, version: number) =>
+    call<BotV2Doc>(`${b(id)}/docs?path=${encodeURIComponent(path)}`, { method: 'PUT', body: JSON.stringify({ body }), headers: { 'if-match': String(version) } }),
+  history: (id: string, path: string) => call<BotV2Doc[]>(`${b(id)}/docs/history?path=${encodeURIComponent(path)}`),
+  restore: (id: string, path: string, version: number) => post<BotV2Doc>(`${b(id)}/docs/restore`, { path, version }),
+  addAsker: (id: string, subject: string) => post<unknown>(`${b(id)}/askers`, { kind: 'user', subject }),
+  removeAsker: (id: string, kind: string, subject: string) => call<unknown>(`${b(id)}/askers/${kind}/${encodeURIComponent(subject)}`, { method: 'DELETE' }),
+  resolveRequest: (id: string, requestId: string, approve: boolean) => post<unknown>(`${b(id)}/asker-requests/${encodeURIComponent(requestId)}`, { approve }),
+  chats: (id: string) => call<BotV2Chat[]>(`${b(id)}/chats`),
+  newHome: (id: string) => post<{ archived: string | null }>(`${b(id)}/chats`, { kind: 'home', fresh: true }),
+  events: (id: string, chatId: string, after: number) => call<{ chat: BotV2Chat; entries: JournalEntryDto[] }>(`${b(id)}/chats/${encodeURIComponent(chatId)}/events?after=${after}`),
+  send: (id: string, requestId: string, text: string) => post<BotV2Receipt>(`${b(id)}/messages`, { requestId, text }),
+  needsYou: () => call<BotV2NeedsYou[]>('/api/v2/needs-you')
+};

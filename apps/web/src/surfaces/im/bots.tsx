@@ -1,4 +1,6 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useBotsV2Flag } from '../bots/shared.tsx';
+import { useRoute } from '../../shell/use-route.ts';
 import { AppShell, PageBody, PageHeader, type PageTab } from '../../shell/page-shell.tsx';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, botsApi, botWorkApi, groupApi, teamApi, tokensApi, type BotColorDto, type BotRecordDto, type BotTriggerDto, type BotTriggerSourceDto, type MessagingRoleDto, type WorkerInfoDto } from '../../shell/api.ts';
@@ -621,7 +623,16 @@ function BotSettings({ bot, projectId, accountId, groups, onDelete, onDone }: { 
   </div>;
 }
 
-export function BotsPage({ projectId, memberId, section }: { projectId: string | null; memberId?: string; section?: 'new' | 'settings' | 'work' }) {
+/** 新版 Bot（ADR 0040）打开时，旧的 Bot 页让位给 #/b（旧接口仍在，删除放到单独的 PR）。 */
+export function BotsPage(props: { projectId: string | null; memberId?: string; section?: 'new' | 'settings' | 'work' }) {
+  const v2 = useBotsV2Flag();
+  const [, navigate] = useRoute();
+  useEffect(() => { if (v2) navigate({ page: 'bot', botId: null }, 'replace'); }, [v2, navigate]);
+  if (v2 !== false) return null;
+  return <LegacyBotsPage {...props} />;
+}
+
+function LegacyBotsPage({ projectId, memberId, section }: { projectId: string | null; memberId?: string; section?: 'new' | 'settings' | 'work' }) {
   const account = useAccount();
   const projects = useQuery({ queryKey: ['projects', account?.id], queryFn: api.projects, enabled: !!account });
   const pid = projectId ?? projects.data?.[0]?.id ?? null;
