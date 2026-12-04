@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, mkdir, rm, chmod } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, chmod, lstat } from 'node:fs/promises';
 import { createServer, createConnection, type Server, type Socket } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,9 +9,9 @@ import { verifyDevelopmentBrowserManifest } from './development-browser-manifest
 import { createDevelopmentBrowserTarget } from './development-browser-target.ts';
 
 const sandboxDir = join(dirname(fileURLToPath(import.meta.url)), '../../../integrations/t3-browser/sandbox');
-const packagedRuntime = join(sandboxDir, '../host/runtime');
-const packagedManifest = '6a5e18c64053271c0a1443cd62c8d9c00b81605d462bb3eb8a651da249e5a1ab';
-const limit = 4;
+const packagedRuntime = join(sandboxDir, '../host/runtime-c0d430bb6db317c4');
+const packagedManifest = 'c0d430bb6db317c4b4f8d28642cc9b34de9a59459271f3116b317dac2bb2a3f3';
+export const DEVELOPMENT_BROWSER_TAB_LIMIT = 4;
 type Tab = { cleanup: () => void };
 
 function argumentsFor(root: string, directory: string, program: string): string[] {
@@ -28,18 +28,21 @@ function argumentsFor(root: string, directory: string, program: string): string[
     '--', '/runtime-bin/node', '/entry.mjs'];
 }
 
-function waitLine(child: ChildProcessWithoutNullStreams, timeout: number): Promise<string> {
+function waitLine(child: ChildProcessWithoutNullStreams, timeout: number, signal?: AbortSignal): Promise<string> {
   return new Promise((resolve, reject) => {
     const lines = createInterface({ input: child.stdout });
     const timer = setTimeout(() => finish(new Error('startup timeout')), timeout);
     function finish(error?: Error, line?: string): void {
-      clearTimeout(timer); lines.close(); child.off('error', failed); child.off('exit', exited);
+      clearTimeout(timer); lines.close(); child.off('error', failed); child.off('exit', exited); signal?.removeEventListener('abort', aborted);
       if (error) reject(error); else resolve(line!);
     }
     function failed(error: Error): void { finish(error); }
     function exited(): void { finish(new Error('sandbox exited')); }
+    function aborted(): void { finish(new Error('aborted')); }
     child.once('error', failed); child.once('exit', exited);
     lines.once('line', (line) => line.length > 1024 ? finish(new Error('oversized output')) : finish(undefined, line));
+    signal?.addEventListener('abort', aborted, { once: true });
+    if (signal?.aborted) aborted();
   });
 }
 
@@ -64,11 +67,12 @@ async function makeDir(): Promise<string> {
   }
 }
 
-async function selftest(root: string, program: string): Promise<boolean> {
+async function selftest(root: string, program: string, signal?: AbortSignal): Promise<boolean> {
   const dir = await makeDir();
+  if (signal?.aborted) { await rm(dir, { recursive: true, force: true }); return false; }
   const process = child(root, dir, program);
   try {
-    const result = JSON.parse(await waitLine(process, 20_000)) as { ok?: unknown };
+    const result = JSON.parse(await waitLine(process, 20_000, signal)) as { ok?: unknown };
     return result.ok === true;
   } catch { return false; }
   finally { process.kill('SIGKILL'); await rm(dir, { recursive: true, force: true }); }
@@ -84,23 +88,48 @@ export function developmentBrowserConfig(env: NodeJS.ProcessEnv): { root: string
   return { root, digest };
 }
 
-/** This IPC is only attached to the embedded Worker after verification and self-tests. */
-export async function startDevelopmentBrowser(workerId: string, localSecret: string): Promise<() => void> {
+let packagedProvision: Promise<void> | undefined;
+
+/** Once per eligible standalone process, install only the missing pinned built-in tree. */
+export function provisionPackagedDevelopmentBrowser(): Promise<void> {
+  if (packagedProvision) return packagedProvision;
+  packagedProvision = (async () => {
+    const config = developmentBrowserConfig(process.env);
+    if (!config || config.root !== packagedRuntime || process.env['HUB_T3_BROWSER_BUILD_DIR'] !== undefined || process.platform !== 'linux' || !process.getuid || process.getuid() === 0 || !process.geteuid || process.geteuid() === 0) return;
+    try { await lstat(packagedRuntime); return; } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
+    }
+    // Fixed-destination offline installer validates the archive and never replaces a tree.
+    const provision = spawn(process.execPath, [join(sandboxDir, '../host/provision.mjs')], { stdio: 'ignore' });
+    await new Promise<void>((resolve) => {
+      const finish = () => { clearTimeout(timer); resolve(); };
+      const timer = setTimeout(() => { provision.kill('SIGKILL'); }, 30_000);
+      provision.once('error', finish);
+      provision.once('exit', finish);
+    });
+  })().catch(() => {});
+  return packagedProvision;
+}
+
+/** Verify the pinned runtime and sandbox before advertising either transport. */
+export async function prepareDevelopmentBrowser(signal?: AbortSignal): Promise<string | undefined> {
   const config = developmentBrowserConfig(process.env);
-  if (!config || !localSecret || !process.send || process.platform !== 'linux' || !process.getuid || process.getuid() === 0 || !process.geteuid || process.geteuid() === 0) return () => {};
-  const { root, digest } = config;
-  if (!await verifyDevelopmentBrowserManifest(root, digest) || !await selftest(root, 'selftest.mjs') || !await selftest(root, 'host-selftest.mjs') || !process.connected) return () => {};
+  if (!config || signal?.aborted || process.platform !== 'linux' || !process.getuid || process.getuid() === 0 || !process.geteuid || process.geteuid() === 0) return undefined;
+  if (signal?.aborted || !await verifyDevelopmentBrowserManifest(config.root, config.digest) || signal?.aborted || !await selftest(config.root, 'selftest.mjs', signal) || !await selftest(config.root, 'host-selftest.mjs', signal) || signal?.aborted) return undefined;
+  return config.root;
+}
+
+type BrowserStart = { tabId: string; threadId: string; listenerIdentity: string; port: number };
+type BrowserResult = { socketPath: string; token: string };
+
+/** The same attested, isolated runtime is used by embedded and standalone transports. */
+export function createDevelopmentBrowserRuntime(root: string, notify: (tabId: string, result: BrowserResult | null) => void, notifyPublishedFailure = false) {
   const tabs = new Map<string, Tab>();
   let stopped = false;
-  const send = (message: object): void => { if (process.connected && process.send) process.send(message, () => {}); };
   const stop = (): void => { stopped = true; for (const tab of tabs.values()) tab.cleanup(); tabs.clear(); };
-  const onMessage = (raw: unknown): void => {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
-    const message = raw as Record<string, unknown>;
-    if (message.type === 'browser.close' && typeof message.tabId === 'string') { tabs.get(message.tabId)?.cleanup(); return; }
-    if (message.type !== 'browser.start' || typeof message.tabId !== 'string' || typeof message.threadId !== 'string' || typeof message.listenerIdentity !== 'string' || typeof message.port !== 'number') return;
-    const { tabId, threadId, listenerIdentity, port } = message;
-    if (Object.keys(message).some((key) => !['type', 'tabId', 'threadId', 'port', 'listenerIdentity'].includes(key)) || !tabId || tabId.length > 256 || !threadId || threadId.length > 256 || tabs.has(tabId) || tabs.size >= limit) { send({ type: 'browser.failed', tabId }); return; }
+  const close = (tabId: string): void => { tabs.get(tabId)?.cleanup(); };
+  const start = ({ tabId, threadId, listenerIdentity, port }: BrowserStart): void => {
+    if (stopped || !tabId || tabId.length > 256 || !threadId || threadId.length > 256 || tabs.has(tabId) || tabs.size >= DEVELOPMENT_BROWSER_TAB_LIMIT) { notify(tabId, null); return; }
     let alive = true;
     let published = false;
     let dir: string | undefined;
@@ -114,7 +143,7 @@ export async function startDevelopmentBrowser(workerId: string, localSecret: str
       for (const socket of sockets) socket.destroy();
       if (dir) void rm(dir, { recursive: true, force: true });
     };
-    const fail = (): void => { if (alive) { if (!published) send({ type: 'browser.failed', tabId }); cleanup(); } };
+    const fail = (): void => { if (alive) { cleanup(); if (!published || notifyPublishedFailure) notify(tabId, null); } };
     tabs.set(tabId, { cleanup });
     void (async () => {
       try {
@@ -137,15 +166,35 @@ export async function startDevelopmentBrowser(workerId: string, localSecret: str
         });
         await new Promise<void>((resolve, reject) => { server!.once('error', reject); server!.listen(socketPath, resolve); });
         server.on('error', fail);
+        if (!alive || stopped) { server.close(); throw new Error('closed'); }
         await chmod(socketPath, 0o600);
         if (!alive || stopped) throw new Error('closed');
         published = true;
-        send({ type: 'browser.started', tabId, socketPath, token });
-      } catch { if (alive) { send({ type: 'browser.failed', tabId }); cleanup(); } else if (dir) void rm(dir, { recursive: true, force: true }); }
+        notify(tabId, { socketPath, token });
+      } catch { if (alive) fail(); else if (dir) void rm(dir, { recursive: true, force: true }); }
     })();
   };
+  return { start, close, stop };
+}
+
+/** This IPC is only attached to the embedded Worker after verification and self-tests. */
+export async function startDevelopmentBrowser(workerId: string, localSecret: string): Promise<() => void> {
+  if (!localSecret || !process.send) return () => {};
+  const root = await prepareDevelopmentBrowser();
+  if (!root || !process.connected) return () => {};
+  const send = (message: object): void => { if (process.connected && process.send) process.send(message, () => {}); };
+  const runtime = createDevelopmentBrowserRuntime(root, (tabId, result) => send(result ? { type: 'browser.started', tabId, ...result } : { type: 'browser.failed', tabId }));
+  const onMessage = (raw: unknown): void => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const message = raw as Record<string, unknown>;
+    if (message.type === 'browser.close' && typeof message.tabId === 'string') { runtime.close(message.tabId); return; }
+    if (message.type !== 'browser.start' || typeof message.tabId !== 'string' || typeof message.threadId !== 'string' || typeof message.listenerIdentity !== 'string' || typeof message.port !== 'number') return;
+    const { tabId, threadId, listenerIdentity, port } = message;
+    if (Object.keys(message).some((key) => !['type', 'tabId', 'threadId', 'port', 'listenerIdentity'].includes(key))) { send({ type: 'browser.failed', tabId }); return; }
+    runtime.start({ tabId, threadId, listenerIdentity, port });
+  };
   process.on('message', onMessage);
-  process.once('disconnect', stop);
+  process.once('disconnect', runtime.stop);
   send({ type: 'browser.ready', workerId });
-  return () => { process.off('message', onMessage); process.off('disconnect', stop); stop(); };
+  return () => { process.off('message', onMessage); process.off('disconnect', runtime.stop); runtime.stop(); };
 }
