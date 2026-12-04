@@ -5,11 +5,13 @@ import { INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON } from '../../shell/dialog-shel
 import { providersApi, RequestFailed } from '../../shell/api.ts';
 import { useWorkers } from '../../shell/workers.tsx';
 import { runtimeLabel } from '../../shell/agent-defaults.ts';
+import { useTrustedQueryData } from '../../shell/agent-defaults.tsx';
 import {
   agentDraft,
   draftAgent,
   hasDefaultAgent,
   modelChoices,
+  modelChoiceSource,
   optionChoices,
   runtimeChoices,
   sameDraft,
@@ -25,7 +27,7 @@ import {
  *
  * 项目设置和任务详情共用这一块（testid 前缀分别是 `pda-` 与 `tda-`），
  * 只是外面那句话和保存去向不同。运行时候选来自各台机器的 agentIds（离线也列，标一下）；
- * 模型候选来自在线机器上报的 agentModels + hub 提供商，取不到就纯手填；思考强度只列
+ * 模型候选来自在线机器上报与协议兼容的项目 Hub 建议，取不到就纯手填；思考强度只列
  * 这个运行时真的有的那一项，没有就整行不显示。
  */
 function errorText(error: unknown): string {
@@ -59,6 +61,8 @@ export function DefaultAgentEditor({
   readonly onSave: (agent: DefaultAgentRef | null) => void;
 }) {
   const workers = useWorkers();
+  const trustedWorkers = useTrustedQueryData<typeof workers.list>(['workers']);
+  const reportsCurrent = trustedWorkers !== undefined;
   // 和会话里的模型选择共用同一份缓存，打开这个面板通常不会多发请求。
   const hub = useQuery({
     queryKey: ['hub-models', 'project', projectId],
@@ -67,6 +71,7 @@ export function DefaultAgentEditor({
     retry: false,
     staleTime: 30_000
   });
+  const trustedHub = useTrustedQueryData<typeof hub.data>(['hub-models', 'project', projectId]);
 
   const optionsFor = (runtime: string): readonly RuntimeOptionLike[] =>
     agents.find((agent) => agent.id === runtime)?.options ?? [];
@@ -82,12 +87,14 @@ export function DefaultAgentEditor({
   }, [storedKey]);
 
   const runtimes = useMemo(
-    () => runtimeChoices(workers.list, draft.runtime === '' ? [] : [draft.runtime]),
-    [workers.list, draft.runtime]
+    () => runtimeChoices(trustedWorkers ?? [], draft.runtime === '' ? [] : [draft.runtime]),
+    [trustedWorkers, draft.runtime]
   );
   const models = useMemo(
-    () => modelChoices(workers.list, draft.runtime, agents, hub.data?.providers ?? []),
-    [workers.list, draft.runtime, agents, hub.data]
+    // Canvas agents are an unattributed, hub-wide merge; they may contain
+    // models from workers the current user cannot read.
+    () => modelChoices(trustedWorkers ?? [], draft.runtime, [], trustedHub?.providers ?? []),
+    [trustedWorkers, draft.runtime, trustedHub]
   );
   const thinking = useMemo(() => thinkingOption(optionsFor(draft.runtime)), [agents, draft.runtime]);
   const efforts = useMemo(() => optionChoices(thinking), [thinking]);
@@ -116,7 +123,7 @@ export function DefaultAgentEditor({
             {runtimes.map((choice) => (
               <option key={choice.runtimeId} value={choice.runtimeId}>
                 {runtimeLabel(choice.runtimeId)}
-                {choice.offline ? '（离线）' : ''}
+                {choice.offline ? (trustedWorkers?.some((worker) => worker.state === 'offline' && (worker.agentIds?.includes(choice.runtimeId) || worker.agentModels?.some((entry) => entry.agentId === choice.runtimeId))) ? '（离线）' : '（未确认在线）') : ''}
               </option>
             ))}
           </select>
@@ -134,10 +141,20 @@ export function DefaultAgentEditor({
           />
           <datalist id={`${prefix}-models`}>
             {models.map((model) => (
-              <option key={model} value={model} />
+              <option key={model.id} value={model.id} label={modelChoiceSource(model)} />
             ))}
           </datalist>
           <span className="text-[11px] text-tertiary">{modelFallback}</span>
+          {draft.model.trim() !== '' && !models.some((model) => model.id === draft.model.trim()) && (
+            <span className="text-[11px] text-tertiary">当前值为手填或已保存的名称，未在当前候选中验证。</span>
+          )}
+          {models.length > 0 && (
+            <ul data-testid={`${prefix}-model-sources`} className="max-h-32 overflow-y-auto break-all text-[11px] leading-relaxed text-tertiary">
+              {models.map((model) => <li key={model.id}><span className="text-secondary">{model.id}</span> · {modelChoiceSource(model)}</li>)}
+            </ul>
+          )}
+          {workers.failed && <span className="text-[11px] text-tertiary">机器列表刷新失败，上次结果未作为在线上报。</span>}
+          {!reportsCurrent && !workers.failed && <span className="text-[11px] text-tertiary">正在更新机器上报，旧结果不作为当前候选。</span>}
         </label>
         {thinking === null ? null : (
           <label className="grid min-w-0 gap-1 text-meta text-tertiary sm:col-span-2">

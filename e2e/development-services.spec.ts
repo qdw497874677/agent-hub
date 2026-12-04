@@ -181,7 +181,7 @@ for (const width of [390, 1280]) {
         await expect(page.getByTestId('workspace-web-service-open')).toBeDisabled();
         expect(creates).toBe(1);
         await page.getByTestId('workspace-resource-back').click();
-        await expect(composer).toHaveValue('保留浏览器测试草稿');
+        await expectDraft(composer, '保留浏览器测试草稿');
         expect(readFileSync(mark, 'utf8')).toBe('1');
         expect((await fetch(`http://127.0.0.1:${servicePort}`)).status).toBe(200);
       } finally { await world.cleanup(); }

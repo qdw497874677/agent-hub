@@ -1,7 +1,7 @@
 import { afterFailure, type Delivery } from '../delivery.ts';
 import { isUnknownOutcomeEnded } from '../attention.ts';
 import type { JournalEntry } from '../event.ts';
-import { notFound, type DomainError } from '../errors.ts';
+import { invalid, notFound, type DomainError } from '../errors.ts';
 import { err, ok, type Result } from '../result.ts';
 import type { SessionId, Seq } from '../ids.ts';
 import type { PromptPart } from '../attachment.ts';
@@ -488,4 +488,93 @@ export async function cancelDelivery(deps: DeliveryDeps, id: string): Promise<Re
     }
     return ok(undefined);
   });
+}
+
+/** 还排在后面、一次都没送过的 prompt：输入框上方那一摞能改、能删、能插队的就是这些。 */
+function editableQueued(d: Delivery | null): d is Delivery {
+  return d !== null && d.kind === 'prompt' && d.state === 'queued' && d.attempt === 0;
+}
+
+/**
+ * 改一条还在排队的消息（设计 01）：原位替换。
+ *
+ * journal 只追加，所以不是改旧 prompt 事件，而是在会话队列里一次做完：
+ * 旧送达记成 cancelled、追加一条新 prompt（作者、附件沿用旧的）、新送达沿用旧的 createdAt / nextAt，
+ * 队列按 createdAt、seq 排序，所以位置不变。和认领共用会话队列：已经被认领（sending）或送过的返回 409。
+ * 附件不在这里改；Bot / 跨会话转来的消息（带 messageOrigin）不能改。
+ */
+export async function editQueuedDelivery(
+  deps: DeliveryDeps,
+  id: string,
+  text: string
+): Promise<Result<{ readonly deliveryId: string; readonly seq: number }, DomainError>> {
+  const first = await deps.deliveries.byId(id);
+  if (!first || first.kind !== 'prompt') return err(notFound('没有这条排队的消息'));
+  const sessionId = first.sessionId as SessionId;
+  const edited = await deps.queue.run(sessionId, async (): Promise<Result<{ readonly deliveryId: string; readonly seq: number }, DomainError>> => {
+    const d = await deps.deliveries.byId(id);
+    if (!editableQueued(d)) return err({ code: 'conflict', message: '已经发出去了，不能再改' });
+    const payload = d.payload as PromptPayload;
+    if (payload.messageOrigin) return err({ code: 'conflict', message: '这条消息不能修改' });
+    const handoff = await handoffRecord(deps, sessionId);
+    if (!handoff.ok) return handoff;
+    if (handoff.value?.first?.delivery.id === id) return err({ code: 'conflict', message: '交接首条消息不能修改' });
+    const old = (await deps.sessions.eventsAfter(sessionId, (d.seq - 1) as Seq)).find((entry) => entry.seq === d.seq);
+    if (!old || old.event.kind !== 'prompt') return err(notFound('没有这条排队的消息'));
+    const attachments = old.event.attachments ?? [];
+    if (text.trim() === '' && attachments.length === 0) return err(invalid('消息不能为空'));
+    const inFlight = await deps.deliveries.inFlight(sessionId);
+    const preserveInterrupted = inFlight != null && !(await findDeliveryEnded(deps, inFlight));
+    const { clientMessageId: _drop, queuedBehindInterrupted: _q, ...kept } = old.event as typeof old.event & { queuedBehindInterrupted?: true };
+    const logged = await recordEvent(deps, { sessionId, preserveInterrupted, event: { ...kept, kind: 'prompt', text } });
+    if (!logged.ok) return logged;
+    // 发给 agent 的正文 = 当时垫的前缀（连接说明等）+ 人说的话；只换后半段。
+    const oldText = old.event.text;
+    const prefix = oldText === ''
+      ? (payload.text === '' ? '' : `${payload.text}\n\n`)
+      : payload.text.endsWith(oldText) ? payload.text.slice(0, payload.text.length - oldText.length) : '';
+    const now = deps.now();
+    await deps.deliveries.save({ ...d, state: 'cancelled', nextAt: null, updatedAt: now });
+    const next: Delivery = {
+      ...d, id: `dlv_${globalThis.crypto.randomUUID()}`, seq: logged.value.lastSeq,
+      payload: { ...payload, text: `${prefix}${text}` }, lastError: null, updatedAt: now
+    };
+    // 同一毫秒排进来的后几条按 seq 排在旧的后面，新 seq 会越过它们：把它们往后挪 1ms，保住原顺序。
+    for (const later of await deps.deliveries.pendingFor(sessionId)) {
+      if (later.id !== d.id && later.createdAt === d.createdAt && later.seq > d.seq) await deps.deliveries.save({ ...later, createdAt: later.createdAt + 1 });
+    }
+    await deps.deliveries.save(next);
+    return ok({ deliveryId: next.id, seq: next.seq });
+  });
+  // 放行方可能在替换前读到了旧队首、认领落空：新的这条成了队首且没有在途时补一次派发，不必等定时泵。
+  if (edited.ok && (await deps.deliveries.inFlight(sessionId)) === null) {
+    const head = (await deps.deliveries.pendingFor(sessionId))[0];
+    if (head?.id === edited.value.deliveryId && head.state === 'queued') void attemptDelivery(deps, head).catch(() => undefined);
+  }
+  return edited;
+}
+
+/**
+ * 「中断并发送」（设计 01）：只给排队队首用。ACP 不能往进行中的回合里追加，
+ * 所以语义是：确认它是等待中的第一条，然后中断正在跑的回合；回合收尾后由现有送达循环把它发出去。
+ * 空闲时不发中断（返回 interrupted=false），队列自己会送。
+ */
+export async function promoteQueuedDelivery(
+  deps: DeliveryDeps & { readonly interrupt: (sessionId: SessionId) => Promise<Result<void, DomainError>> },
+  id: string
+): Promise<Result<{ readonly interrupted: boolean }, DomainError>> {
+  const first = await deps.deliveries.byId(id);
+  if (!first || first.kind !== 'prompt') return err(notFound('没有这条排队的消息'));
+  const sessionId = first.sessionId as SessionId;
+  const checked = await deps.queue.run(sessionId, async (): Promise<Result<boolean, DomainError>> => {
+    const d = await deps.deliveries.byId(id);
+    if (!editableQueued(d)) return err({ code: 'conflict', message: '已经发出去了' });
+    const waiting = (await deps.deliveries.pendingFor(sessionId)).filter((row) => row.state !== 'sending');
+    if (waiting[0]?.id !== id) return err({ code: 'conflict', message: '前面还有排队的消息，先处理前面的' });
+    return ok(await turnInProgress(deps, sessionId));
+  });
+  if (!checked.ok) return checked;
+  if (!checked.value) return ok({ interrupted: false });
+  const stopped = await deps.interrupt(sessionId);
+  return stopped.ok ? ok({ interrupted: true }) : stopped;
 }

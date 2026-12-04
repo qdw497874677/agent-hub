@@ -451,10 +451,36 @@ test('provider replacements revoke old loopback relay; native reuse and failed v
   }
 });
 
+test('catalog launches only keyed OpenCode hub grants with one local relay and no upstream credential', async () => {
+  const specs: Parameters<AgentRuntime['start']>[0][] = [];
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode'), providers: ['openai-chat', 'anthropic'] }, async start(spec) {
+    specs.push(spec); return { ok: true, value: fakeSession('s', String(specs.length), []) };
+  } };
+  const { ctx, sessions } = setup(runtime);
+  const provider: NonNullable<StartCommand['provider']> = { slug: 'main', name: 'Main', protocol: 'openai-chat', models: [{ id: 'same' }],
+    via: 'hub', baseUrl: '/provider-relay/abcdefghijklmnop', apiKey: 'hub-secret',
+    relayCatalog: [{ slug: 'alt', name: 'Alt', protocol: 'anthropic', models: [{ id: 'same' }] }] };
+  try {
+    await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', provider }));
+    assert.equal(specs.length, 0);
+    await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'a', provider: { ...provider, baseUrl: 'http://evil.invalid/provider-relay/abcdefghijklmnop' } }));
+    assert.equal(specs.length, 0);
+    await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'b', provider }));
+    assert.equal(specs.length, 1);
+    const launched = specs[0]!.provider!;
+    assert.match(launched.baseUrl, /^http:\/\/127\.0\.0\.1:\d+\/r\//);
+    assert.notEqual(launched.token, provider.apiKey);
+    assert.deepEqual(launched.relayCatalog, provider.relayCatalog);
+    assert.ok(!JSON.stringify(launched).includes('hub-secret'));
+    assert.equal((await fetch(`${launched.baseUrl}/catalog/alt/messages`, { headers: { authorization: 'Bearer wrong' } })).status, 401);
+  } finally { await sessions.closeAll(); await ctx.providerRelay.stop(); }
+});
+
 test('strict OpenCode rehost requires a fresh runtime and exact ready proof', async (t) => {
   const log: string[] = [];
   const specs: Parameters<AgentRuntime['start']>[0][] = [];
   let ref = 'original';
+  let reported: unknown = 'hub-gw/m';
   const modelOption = { id: 'model', label: 'Model', category: 'model' as const, kind: 'select' as const, current: 'hub-gw/m', choices: [] };
   let values: ReturnType<RuntimeSession['options']> = [modelOption];
   const runtime: AgentRuntime = {
@@ -465,6 +491,7 @@ test('strict OpenCode rehost requires a fresh runtime and exact ready proof', as
       const startedRef = ref;
       session.nativeSessionRef = () => startedRef;
       session.options = () => values;
+      if (reported !== undefined) (session as TaggedSession & { reportedModelCurrent(): unknown }).reportedModelCurrent = () => reported;
       return { ok: true, value: session };
     }
   };
@@ -484,6 +511,7 @@ test('strict OpenCode rehost requires a fresh runtime and exact ready proof', as
     ['one', 'original', 'hub-gw/m'], ['two', 'original', 'hub-gw/m']
   ]);
   assert.deepEqual(ready.map((f) => (f as typeof f & { modelResume?: string }).modelResume), ['hub-gw/m', 'hub-gw/m']);
+  assert.deepEqual(ready.map((f) => f.modelCurrent), ['hub-gw/m', 'hub-gw/m']);
 
   values = [modelOption, ...Array.from({ length: 65 }, (_, i) => ({ ...modelOption, id: `other-${i}` }))];
   await sessions.run(command('large-catalog'));
@@ -491,6 +519,20 @@ test('strict OpenCode rehost requires a fresh runtime and exact ready proof', as
   assert.ok(large && large.type === 'session_start_result' && large.state === 'ready');
   assert.equal(large.options, undefined);
   assert.equal((large as typeof large & { modelResume?: string }).modelResume, 'hub-gw/m');
+  assert.equal(large.modelCurrent, 'hub-gw/m');
+
+  for (const [attempt, raw, expected] of [
+    ['contradictory-modern', 'other/model', 'other/model'],
+    ['missing-modern', undefined, null],
+    ['invalid-modern', '', null]
+  ] as const) {
+    reported = raw;
+    await sessions.run(command(attempt));
+    const frame = frames.find((f) => f.type === 'session_start_result' && f.startAttemptId === attempt);
+    assert.ok(frame && frame.type === 'session_start_result' && frame.state === 'ready');
+    assert.equal(frame.modelResume, 'hub-gw/m');
+    assert.equal(frame.modelCurrent, expected);
+  }
 
   for (const [name, nextRef, nextOptions] of [
     ['ref', 'other', [modelOption]],
@@ -679,6 +721,40 @@ test('keyed option receipts serialize mutations, classify uncertain errors and f
   await sessions.run({ kind: 'set_option', sessionId: 's', optionId: 'effort', value: true, requestId: 'three' });
   assert.equal(frames.filter((f) => f.type === 'option_receipt').find((f) => f.requestId === 'three')?.outcome, 'rejected');
   await sessions.closeAll();
+});
+
+test('hot model attestation requires raw exact model and an idle unchanged keyed runtime', async (t) => {
+  for (const scenario of ['exact', 'missing', 'mismatch', 'busy', 'socket', 'overlap'] as const) {
+    const session = fakeSession('s', 'first', []) as TaggedSession & { reportedModelCurrent?: () => string | null };
+    session.nativeSessionRef = () => 'native';
+    session.options = () => [{ id: 'model', label: 'Model', category: 'model', kind: 'select', current: 'new', choices: [] }];
+    if (scenario !== 'missing') session.reportedModelCurrent = () => scenario === 'mismatch' ? 'old' : 'new';
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    session.changeOption = async () => { await gate; return { ok: true, value: session.options() }; };
+    const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() { return { ok: true, value: session }; } };
+    const { ctx, sessions, frames } = setup(runtime);
+    t.after(() => sessions.closeAll());
+    ctx.socket = Object.assign(new EventEmitter(), { readyState:  1 }) as typeof ctx.socket;
+    await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'start' }));
+    const first = sessions.run({ kind: 'set_option', sessionId: 's', optionId: 'model', value: 'new', requestId: 'first' });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    let second: Promise<void> | undefined;
+    if (scenario === 'busy') await sessions.run({ kind: 'interrupt', sessionId: 's' });
+    if (scenario === 'socket') ctx.socket = Object.assign(new EventEmitter(), { readyState: 1 }) as typeof ctx.socket;
+    if (scenario === 'overlap') second = sessions.run({ kind: 'set_option', sessionId: 's', optionId: 'model', value: 'new', requestId: 'second' });
+    release();
+    await first; await second;
+    const receipt = frames.find((frame) => frame.type === 'option_receipt' && frame.requestId === 'first');
+    assert.ok(receipt && receipt.type === 'option_receipt', scenario);
+    assert.deepEqual(receipt.modelAttestation, scenario === 'exact'
+      ? { startAttemptId: 'start', agentSessionRef: 'native', modelCurrent: 'new' } : undefined, scenario);
+    if (second) {
+      const later = frames.find((frame) => frame.type === 'option_receipt' && frame.requestId === 'second');
+      assert.ok(later && later.type === 'option_receipt');
+      assert.equal(later.modelAttestation, undefined);
+    }
+  }
 });
 
 test('attested branch installs exact session before result; unknown never falls back', async () => {

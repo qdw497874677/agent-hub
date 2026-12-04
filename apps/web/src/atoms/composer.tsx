@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { AttachmentInputDto, CapabilityDto, SessionDto } from '../shell/api.ts';
 import { api } from '../shell/api.ts';
 import { checkAdd, filterCommands, formatBytes, mentionDraft, toInput, triggerAt, type SlashCommand } from './attachments.ts';
@@ -53,6 +53,14 @@ interface Props {
    * 这里负责写回输入框、收起还开着的 `@` 菜单、光标落到末尾。nonce 变了才做一次。
    */
   readonly quote?: { readonly text: string; readonly nonce: number; readonly focus?: boolean } | null;
+  /** 输入框正上方的插槽（排队消息那一摞）。 */
+  readonly above?: ReactNode;
+  /**
+   * 正在改一条排队消息（设计 01）：原文进输入框，主按钮变「保存」，Esc 取消。
+   * 进入时把手上的草稿（文字和附件）先收起来，退出时放回；保存失败（409）时文字留在输入框。
+   * onSave 抛错 = 没保存，错误文案显示在输入框下面。
+   */
+  readonly editing?: { readonly key: string; readonly text: string; readonly onSave: (text: string) => Promise<void>; readonly onCancel: () => void } | null;
 }
 
 /**
@@ -82,7 +90,9 @@ export function Composer({
   capability,
   commands,
   projectId,
-  quote
+  quote,
+  above,
+  editing = null
 }: Props) {
   // 模型清单要补上 hub 提供商的模型（`session.optionSpec` 里只有 agent 原生模型）。
   const sessionOptions = useSessionOptions(session.optionSpec, projectId, session.workerId, session.agentId);
@@ -130,6 +140,59 @@ export function Composer({
     setFilled(quoted.trim() !== '');
     setTrigger(null);
   }, [quoteNonce, quoted, focusQuote]);
+
+  // 改排队消息：进来时收起手上的草稿，换上原文；退出（保存 / 取消）时放回去。
+  // 只有「保存成功」和「取消」会把 keepEditText 置假；宿主自己撤掉编辑（那条已经发出去了、保存 409）时，
+  // 改到一半的字留在输入框，收起的草稿接在后面。
+  const editKey = editing?.key ?? null;
+  const editText = editing?.text ?? '';
+  const stash = useRef<{ text: string; items: typeof items } | null>(null);
+  const keepEditText = useRef(true);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    const element = area.current;
+    if (!element) return;
+    if (editKey !== null) {
+      const current = store.getEntry(session.id);
+      if (stash.current === null) stash.current = { text: current.text, items: current.items };
+      keepEditText.current = true;
+      store.setItems(session.id, () => []);
+      element.setText(editText, !coarsePointer());
+      store.setText(session.id, editText);
+      onDraftChange(editText);
+      setFilled(editText.trim() !== '');
+      setTrigger(null);
+      return;
+    }
+    const saved = stash.current;
+    if (saved === null) return;
+    stash.current = null;
+    const kept = keepEditText.current ? element.text() : '';
+    if (keepEditText.current && notice === null) setNotice('这条已经发出去了，改的字留在输入框里');
+    keepEditText.current = true;
+    const text = kept.trim() === '' ? saved.text : saved.text.trim() === '' ? kept : `${kept}\n\n${saved.text}`;
+    element.setText(text, false);
+    store.setText(session.id, text);
+    onDraftChange(text);
+    store.setItems(session.id, () => saved.items);
+    setFilled(text.trim() !== '');
+  }, [editKey]);
+
+  async function saveEdit(): Promise<void> {
+    if (!editing || saving) return;
+    const text = (area.current?.text() ?? '').trim();
+    setSaving(true);
+    setNotice(null);
+    try {
+      keepEditText.current = false;
+      await editing.onSave(text);
+    } catch (failure) {
+      keepEditText.current = true;
+      setNotice((failure as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   // `@` 选择器：每次查询变了就去问服务端；慢的旧回答不能盖掉新的。
   const mentionQuery = trigger?.kind === '@' ? trigger.query : null;
@@ -266,7 +329,18 @@ export function Composer({
     if (originRef.current.store === store && originRef.current.sessionId === origin) setNotice(problem);
   }
 
+  function cancelEdit(): void {
+    if (!editing) return;
+    keepEditText.current = false;
+    setNotice(null);
+    editing.onCancel();
+  }
+
   async function send(): Promise<void> {
+    if (editing) {
+      await saveEdit();
+      return;
+    }
     await dispatch(onSend);
   }
 
@@ -332,6 +406,10 @@ export function Composer({
     const action = composerKeyAction(event);
     // 发送并新建排在命令面板前面：这是明确要发消息的手势，不该被弹出列表吃掉
     if (action === 'send-and-new') {
+      if (editing) {
+        void saveEdit();
+        return true;
+      }
       void sendAndNew();
       return true;
     }
@@ -352,6 +430,10 @@ export function Composer({
     }
     if (action === 'send') {
       void send();
+      return true;
+    }
+    if (editing && event.key === 'Escape' && !event.isComposing) {
+      cancelEdit();
       return true;
     }
     return false;
@@ -380,6 +462,7 @@ export function Composer({
         onUndo={() => { setDeferredModel(session.id, null); area.current?.focus(); }}
         onNow={deferred.kind === 'restart' && !deferred.applying ? () => { void applyRestart(deferred); } : undefined} /> : null}
       <div ref={setSlot} data-testid="composer-inline" />
+      {above}
       {options.length > 0 ? (
         <ul
           role="listbox"
@@ -457,7 +540,7 @@ export function Composer({
               : 'Meta+Enter Control+Enter Meta+Shift+Enter Control+Shift+Enter'
           }
           className={`w-full max-h-[200px] overflow-y-auto bg-transparent text-primary outline-none ${large ? 'text-chat min-h-[52px]' : 'text-body min-h-[44px]'}`}
-          placeholder={coarsePointer() ? '接着说…（@ 引用文件，/ 命令）' : `接着说…（@ 引用文件，/ 命令，${sendKeyHint(currentPlatform())}）`}
+          placeholder={editing ? '改这条排队消息…' : coarsePointer() ? '接着说…（@ 引用文件，/ 命令）' : `接着说…（@ 引用文件，/ 命令，${sendKeyHint(currentPlatform())}）`}
           onText={(text) => {
             setFilled(text.trim() !== '');
             store.setText(session.id, text);
@@ -529,7 +612,16 @@ export function Composer({
               mobileLayout
             />
           </div>
-          <ActionDot
+          {editing ? (
+            <span className="flex shrink-0 items-center gap-1.5">
+              <button type="button" data-testid="composer-edit-cancel" aria-keyshortcuts="Escape" className="inline-flex min-h-[44px] items-center px-2 text-meta text-tertiary hover:text-primary md:min-h-7" onClick={cancelEdit}>
+                {coarsePointer() ? '取消' : 'Esc 取消'}
+              </button>
+              <button type="button" data-testid="composer-save" disabled={saving || (!filled && editText.trim() === '')} className="inline-flex min-h-[44px] items-center rounded-control bg-brand px-3 text-meta font-medium text-brand-fg hover:bg-brand/90 disabled:opacity-50 md:min-h-7" onClick={() => void saveEdit()}>
+                {saving ? '保存中…' : '保存'}
+              </button>
+            </span>
+          ) : <ActionDot
             running={awaiting}
             canInterrupt={canInterrupt}
             canSend={canSend}
@@ -537,7 +629,7 @@ export function Composer({
             onSend={() => void send()}
             onInterrupt={onInterrupt}
             size={large ? 'md' : 'sm'}
-          />
+          />}
         </div>
       </div>
     </div>

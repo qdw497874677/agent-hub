@@ -20,6 +20,7 @@ import {
   WORKER_CAPABILITY_SESSION_START_READY,
   WORKER_CAPABILITY_SESSION_START_NATIVE_REF,
   WORKER_CAPABILITY_MODEL_RESUME_V1,
+  WORKER_CAPABILITY_OPENCODE_RELAY_CATALOG_V1,
   WORKER_CAPABILITY_MODEL_REVERIFY_V2,
   WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
   WORKER_CAPABILITY_TURN_RECEIPT_V1,
@@ -176,7 +177,7 @@ export interface GatewayHooks {
   onEvent(workerId: string, sessionId: SessionId, event: SessionEvent, sessionStart?: SessionStartMetadata): void;
   onAgentSession(workerId: string, sessionId: SessionId, agentSessionRef: string, sessionStart?: SessionStartMetadata): void;
   onOptions(workerId: string, sessionId: SessionId, options: readonly RuntimeOption[], sessionStart?: SessionStartMetadata): void;
-  onOptionReceipt?(workerId: string, sessionId: SessionId, requestId: string, optionId: string, outcome: 'applied' | 'rejected' | 'unknown', options: readonly RuntimeOption[] | undefined, isCurrent: () => boolean): void;
+  onOptionReceipt?(workerId: string, sessionId: SessionId, requestId: string, optionId: string, outcome: 'applied' | 'rejected' | 'unknown', options: readonly RuntimeOption[] | undefined, isCurrent: () => boolean, modelAttestation?: { startAttemptId: string; agentSessionRef: string; modelCurrent: string }): void;
   /** ADR 0028：这一轮的原生标识 / 带 branch 的启动结果。 */
   onTurnRef?(workerId: string, sessionId: SessionId, turnRef: string, deliveryId?: string): void;
   onBranchResult?(workerId: string, sessionId: SessionId, outcome: 'native' | 'failed', reason?: string): void;
@@ -341,6 +342,7 @@ interface Registered {
   sessionStartReady: boolean;
   sessionStartNativeRef: boolean;
   modelResume: boolean;
+  opencodeRelayCatalog: boolean;
   modelReverify: boolean;
   modelLiveInspect: boolean;
   turnReceipts: boolean;
@@ -592,6 +594,10 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   function sessionModelResumeConnection(workerId: string, requireReverify = false): string | null {
     const entry = online(workerId);
     return entry?.modelResume && (!requireReverify || entry.modelReverify) ? sessionStartConnection(workerId) : null;
+  }
+  function supportsOpenCodeRelayCatalog(workerId: string): boolean {
+    const entry = online(workerId);
+    return !!entry?.opencodeRelayCatalog && !!sessionStartConnection(workerId);
   }
   function sessionModelResumeInspectionConnection(workerId: string): string | null {
     return online(workerId)?.modelLiveInspect ? sessionModelResumeConnection(workerId, true) : null;
@@ -1068,6 +1074,10 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     if (command.kind === 'start_session') {
       const entry = online(command.workerId);
       const explicitAttempt = command.startAttemptId;
+      if (command.provider?.relayCatalog !== undefined && (command.agentId !== 'opencode' || !supportsOpenCodeRelayCatalog(command.workerId)))
+        return { ok: false, error: conflict('Worker cannot accept an attested OpenCode relay catalog; command not sent') };
+      if (command.provider?.relayCatalog !== undefined && (!/^\/provider-relay\/[A-Za-z0-9_-]{16,64}\/?$/.test(command.provider.baseUrl) || !serverToWorkerSchema.safeParse(toWire(command)).success))
+        return { ok: false, error: invalid('Invalid OpenCode relay catalog; command not sent') };
       let modelResume: { ref: string; model: string; proven: boolean } | undefined;
       if (command.requireModelResume) {
         const ref = command.resume?.agentSessionRef;
@@ -1348,6 +1358,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           sessionStartReady: frame.capabilities?.includes(WORKER_CAPABILITY_SESSION_START_READY) === true,
           sessionStartNativeRef: frame.capabilities?.includes(WORKER_CAPABILITY_SESSION_START_NATIVE_REF) === true,
           modelResume: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_RESUME_V1) === true,
+          opencodeRelayCatalog: frame.capabilities?.includes(WORKER_CAPABILITY_OPENCODE_RELAY_CATALOG_V1) === true,
           modelReverify: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_REVERIFY_V2) === true,
           modelLiveInspect: frame.capabilities?.includes(WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1) === true,
           turnReceipts: !!hooks.onTurnReceipt && !!hooks.onTurnReceiptRefused &&
@@ -1619,7 +1630,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
               ...(frame.agentSessionRef === undefined ? {} : { agentSessionRef: frame.agentSessionRef }),
               ...(frame.options === undefined ? {} : { options: frame.options }),
               ...(start.modelResume && frame.modelResume !== undefined ? { modelResume: frame.modelResume } : {}),
-              ...(!start.modelResume && frame.modelCurrent !== undefined ? { modelCurrent: frame.modelCurrent } : {})
+              ...(frame.modelCurrent !== undefined ? { modelCurrent: frame.modelCurrent } : {})
             }
           }
           : metadata);
@@ -1663,7 +1674,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         const current = () => optionRequests.get(frame.sessionId) === request && request?.socket === socket && request.workerId === from && placement.get(frame.sessionId) === from && starts.get(frame.sessionId) === request.start && entry?.socket === socket;
         if (!request || request.consumed || !current() || request.requestId !== frame.requestId || request.optionId !== frame.optionId) return;
         request.consumed = true;
-        hooks.onOptionReceipt?.(from, frame.sessionId as SessionId, frame.requestId, frame.optionId, frame.outcome, frame.options, current);
+        hooks.onOptionReceipt?.(from, frame.sessionId as SessionId, frame.requestId, frame.optionId, frame.outcome, frame.options, current, frame.modelAttestation);
       } else if (frame.type === 'status') {
         if ((frame.status === 'ended' || frame.status === 'gone') && managedSessions.has(frame.sessionId)) return;
         // 路由只由 start_session / adopt 建立；一台 Worker 报「running」不能把别人的会话改道到自己身上，
@@ -1914,6 +1925,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   }
 
   const gateway: NodeGateway = {
+    supportsOpenCodeRelayCatalog,
     sessionStartConnection,
     sessionModelResumeConnection,
     sessionModelResumeInspectionConnection,
@@ -2262,7 +2274,21 @@ function toWire(command: WorkerCommand): ServerToWorker {
         ...(command.assetIds ? { assetIds: [...command.assetIds] } : {}),
         ...(command.assetDigests ? { assetDigests: { ...command.assetDigests } } : {}),
         ...(command.pinned === true ? { pinned: true } : {}),
-        ...(command.provider ? { provider: { ...command.provider, models: command.provider.models.map((model) => ({ ...model })) } } : {})
+        ...(command.provider ? { provider: {
+          ...command.provider,
+          models: command.provider.models.map((model) => ({ ...model })),
+          relayCatalog: command.provider.relayCatalog?.map((descriptor) => ({
+            slug: descriptor.slug,
+            name: descriptor.name,
+            protocol: descriptor.protocol,
+            models: descriptor.models.map((model) => ({
+              id: model.id,
+              ...(model.name === undefined ? {} : { name: model.name }),
+              ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+              ...(model.maxTokens === undefined ? {} : { maxTokens: model.maxTokens })
+            }))
+          }))
+        } } : {})
       };
     case 'prompt':
       return {

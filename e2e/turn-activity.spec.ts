@@ -85,11 +85,18 @@ for (const width of [1280, 390]) {
         const progress = log.getByTestId('turn-hint');
         await expect(log.getByTestId('work-group-progress')).toHaveCount(0);
         await expect(progress).toHaveCount(1);
+        await expect(progress).toHaveAttribute('data-stage', 'runtime');
         await expect(progress).toHaveAttribute('data-phase', 'tool');
+        await expect(progress).toHaveText('正在工作…');
         await expect(progress).toBeVisible();
-        expect(await second.evaluate((node) =>
-          Boolean(node.compareDocumentPosition(document.querySelector('[data-testid="turn-hint"]')!) & Node.DOCUMENT_POSITION_FOLLOWING)
-        )).toBe(true);
+        const promptBubble = log.getByTestId('msg-user').filter({ hasText: 'please-turn-activity' });
+        await expect(promptBubble).toHaveCount(1);
+        expect(await promptBubble.evaluate((node, hint) =>
+          Boolean(node.compareDocumentPosition(hint!) & Node.DOCUMENT_POSITION_FOLLOWING), await progress.elementHandle())).toBe(true);
+        expect(await progress.evaluate((node, work) =>
+          Boolean(node.compareDocumentPosition(work!) & Node.DOCUMENT_POSITION_FOLLOWING), await first.elementHandle())).toBe(true);
+        expect(await progress.evaluate((node, body) =>
+          Boolean(node.compareDocumentPosition(body!) & Node.DOCUMENT_POSITION_FOLLOWING), await middle.elementHandle())).toBe(true);
         writeFileSync(join(dir, 'activity-shell.go'), 'go');
         await expect(log.getByText('这一轮正常结束', { exact: true })).toBeVisible();
         await expect(progress).toHaveCount(0);

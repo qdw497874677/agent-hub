@@ -357,11 +357,22 @@ for (const width of [1440, 390]) {
         await expect(chat).toBeVisible();
         await expect(changes).toBeHidden();
         await focus(source.id);
+        if (phone) {
+          // 2026-12-03 决定：手机重进会话先看对话；改动页里的位置照旧记着，打开就回到原文件。
+          await expect(chat).toBeVisible();
+          await expect(changes).toBeHidden();
+          if (shots) await page.screenshot({ path: join(shots, 'reopen-chat-390.png') });
+          await openSessionTool(page, 'changes');
+        }
         await expect(diff).toContainText('written-in-turn');
         await expect(diff).toContainText('第 1 轮的两个快照');
         if (phone) await expect(chat).toBeHidden();
         else await expect(chat).toBeVisible();
         await page.reload();
+        if (phone) {
+          await expect(chat).toBeVisible();
+          await openSessionTool(page, 'changes');
+        }
         await expect(diff).toContainText('written-in-turn');
         await diff.getByTestId('files-back').click();
         await expect(changes.getByTestId('review-note').filter({ hasText: '确认本轮新增的这一行' })).toBeVisible();

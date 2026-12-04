@@ -1,0 +1,30 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { createSqliteModelFavorites, MODEL_FAVORITES_LIMIT } from './model-favorites.ts';
+
+test('favorites are ordered, account-scoped, idempotent and bounded', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec("PRAGMA foreign_keys = ON; CREATE TABLE users (id TEXT PRIMARY KEY); INSERT INTO users VALUES ('a'), ('b')");
+  const store = createSqliteModelFavorites(db);
+  const x = { agentId: 'agent-a', modelId: 'provider/model' };
+  const y = { agentId: 'agent-b', modelId: 'provider/model' };
+  assert.equal(store.set('a', x, true).ok, true);
+  assert.equal(store.set('a', x, true).ok, true);
+  assert.equal(store.set('a', y, true).ok, true);
+  assert.deepEqual(store.list('a'), [x, y]);
+  assert.deepEqual(store.list('b'), []);
+  store.set('b', y, true);
+  store.set('a', x, false);
+  store.set('a', x, false);
+  store.set('a', x, true);
+  assert.deepEqual(store.list('a'), [y, x]);
+  for (let i = 2; i < MODEL_FAVORITES_LIMIT; i++) store.set('a', { agentId: 'a', modelId: `model-${i}` }, true);
+  assert.deepEqual(store.set('a', { agentId: 'a', modelId: 'overflow' }, true), { ok: false, reason: 'limit' });
+  assert.equal(store.set('a', x, true).ok, true);
+  assert.equal(store.list('a').length, MODEL_FAVORITES_LIMIT);
+  assert.deepEqual(store.list('b'), [y]);
+  db.exec("DELETE FROM users WHERE id = 'b'");
+  assert.deepEqual(store.list('b'), []);
+  db.close();
+});
