@@ -119,6 +119,7 @@ import { createBotConversationService } from './bot-conversation.ts';
 import { createBotWorkService } from './bot-work.ts';
 import { createSqliteBotWork, createSqliteModelFavorites, migrateAutomationsToV2, migrateBotsToV2 } from '@agent-hub/storage-sqlite';
 import { createBotsV2Service, type BotsV2Service } from './bots/service.ts';
+import { createBotEventSource } from './bots/events.ts';
 import { createBotGithub } from './bots/github.ts';
 import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG, type BotToolsPort } from '@agent-hub/domain';
 import { createNpmResolver } from './components.ts';
@@ -584,6 +585,14 @@ const toolEndpoint = readEnv('HUB_TOOLS') === '0' ? null : { url: '', transport:
 if (readEnv('HUB_TOOLS_TRANSPORT') === 'http') log('HUB_TOOLS_TRANSPORT=http 已移除，忽略：工具一律经 worker 长连接中转');
 // P2P 消息和群聊共用一道按会话的投递闸：同一条会话同一时间只有一个通道在等它的回复。
 const sessionLane = createSessionLane();
+const botGithub = createBotGithub({ base: readEnv('HUB_GITHUB_API') ?? undefined });
+// P7：Bot 事件源（GitHub 轮询 / webhook）。团队 token 在 wireConnectors 之后才有：延迟取。
+let botTeamTokenOf: ((projectId: string) => Promise<string | null>) | null = null;
+const botEventSource = botsV2Enabled ? createBotEventSource({
+  github: botGithub, cursors: store.botsV2.automations, log,
+  tokenFor: async (b) => (botTeamTokenOf ? botTeamTokenOf(b.agentProjectId) : null),
+  ...(Number(readEnv('HUB_BOT_EVENT_EVERY_MS')) > 0 ? { everyMs: Number(readEnv('HUB_BOT_EVENT_EVERY_MS')), intervalMs: Math.min(15_000, Number(readEnv('HUB_BOT_EVENT_EVERY_MS'))) } : {})
+}) : null;
 // 消息 / 群聊 / 收件箱 / 连接器 / 调度 / 出站：整块装配在 wire-connectors.ts，这里只按原顺序调用。
 const {
   messageBus, groupChat, inbox, releaseDelivery, persistentAgents, botOfSession, subjectOf,
@@ -593,8 +602,10 @@ const {
   // botsV2 在后面才建：这里延迟取。flag 关时恒为 null，全走旧路径。
   spawn: async (bindingId) => botsV2 ? botsV2.automations.spawn(bindingId) : null,
   deliver: async (sessionId, text, author) => botsV2 ? botsV2.automations.deliver(sessionId, text, author) : null,
-  route: async (binding, event) => botsV2 ? botsV2.channels.inbound(binding, event) : false
+  route: async (binding, event) => botsV2 ? botsV2.channels.inbound(binding, event) : false,
+  ...(botEventSource ? { sources: [botEventSource] } : {})
 } });
+botTeamTokenOf = teamTokenOf;
 const contextService = createContextService({ projects: deps.projects, tasks: deps.tasks, sessions: deps.sessions, workspaces: deps.workspaces, workspaceGroups: store.workspaceGroups, access: deps.access, now: () => Date.now(), contextSettings: store.contextSettings, audit: store.audit, gateway: deps.gateway,
   // 角色层（ADR 0020 §8）：派生出来的角色会话 → 角色；否则群里的成员 → 角色
   roleOf: async (sessionId) => (await store.messages.spawnOf(sessionId as SessionId))?.role ?? (await store.groups.memberOfSession(sessionId as SessionId))?.role ?? null,
@@ -696,7 +707,6 @@ deps.cleanup = {
 };
 // 提交 / 推送 / PR（ADR 0027 阶段 2）：文字由提炼模型写（D4），PR 走团队 token → gh → 链接（D3）
 const gitHost = createGitHubApi({ base: readEnv('HUB_GITHUB_API') ?? undefined });
-const botGithub = createBotGithub({ base: readEnv('HUB_GITHUB_API') ?? undefined });
 const gitService = createGitWorkflowService({
   projects: deps.projects, tasks: deps.tasks, sessions: deps.sessions, workspaces: deps.workspaces, workspaceGroups: store.workspaceGroups, bots: store.bots, gateway: deps.gateway, access: deps.access, audit: store.audit,
   workLog: store.workLog, git: deps.git,

@@ -102,16 +102,16 @@ export interface BotAutomationTemplate {
 }
 export const BOT_AUTOMATION_TEMPLATES: readonly BotAutomationTemplate[] = [
   {
-    id: 'daily-brief', name: '每日小结', description: '每天汇总昨天的进展和今天要做的，续在 Home Chat',
-    prompt: '汇总昨天完成的、还卡着的待办和派出去的活，列出今天最该做的三件事。', trigger: { kind: 'every', everyMin: 24 * 60 }, runsIn: 'main'
+    id: 'daily-brief', name: '每日小结', description: '工作日早上 9 点汇总昨天的进展和今天要做的，续在一条对话',
+    prompt: '汇总昨天完成的、还卡着的待办和派出去的活，列出今天最该做的三件事。', trigger: { kind: 'schedule', cron: '0 9 * * 1-5' }, runsIn: 'main'
   },
   {
     id: 'pr-watch', name: '盯 PR', description: '每小时看一次你开的 PR：检查失败、有人评论就提醒',
     prompt: '看一遍我名下还开着的 PR：检查失败的、有新评论的列出来，没有就回「没有新情况」。', trigger: { kind: 'every', everyMin: 60 }, runsIn: 'main'
   },
   {
-    id: 'weekly-review', name: '每周回顾', description: '每周一次：这周做了什么、哪些待办该关掉',
-    prompt: '回顾这一周：完成了什么、哪些待办超过一周没动该关掉或问主人、下周的重点。', trigger: { kind: 'every', everyMin: 7 * 24 * 60 }, runsIn: 'new'
+    id: 'weekly-review', name: '每周回顾', description: '每周五下午 5 点：这周做了什么、哪些待办该关掉',
+    prompt: '回顾这一周：完成了什么、哪些待办超过一周没动该关掉或问主人、下周的重点。', trigger: { kind: 'schedule', cron: '0 17 * * 5' }, runsIn: 'new'
   }
 ];
 export const automationTemplate = (id: string) => BOT_AUTOMATION_TEMPLATES.find((t) => t.id === id) ?? null;

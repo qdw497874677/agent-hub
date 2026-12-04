@@ -155,18 +155,31 @@ export function createBotToolProvider(port: BotToolsPort): ToolProvider {
 }
 
 function BOT_AUTOMATION_TOOLS(): ToolDescriptor[] {
-  const trigger = { type: 'object', properties: { kind: { type: 'string', enum: ['every', 'once'] }, everyMin: { type: 'integer', minimum: 5, maximum: 10080 }, at: { type: 'integer' } }, required: ['kind'], additionalProperties: false };
-  const runsIn = { type: 'string', pattern: '^(new|main|chat:[A-Za-z0-9_-]{1,80})$' };
-  const resultsTo = { type: 'string', enum: ['chat', 'none'] };
+  const rule = {
+    type: 'object', properties: {
+      source: { type: 'string', enum: ['github', 'feishu', 'fake', 'webhook'] }, event: { type: 'string', maxLength: 40 },
+      in: { type: 'array', items: { type: 'string', maxLength: 201 }, maxItems: 10 }, textContains: { type: 'string', maxLength: 100 }, from: { type: 'array', items: { type: 'string', maxLength: 120 }, maxItems: 20 }
+    }, required: ['source', 'event'], additionalProperties: false
+  };
+  const trigger = {
+    type: 'object', properties: {
+      kind: { type: 'string', enum: ['schedule', 'every', 'event', 'once'] }, cron: { type: 'string', maxLength: 100 }, rrule: { type: 'string', maxLength: 300 },
+      preset: { type: 'string', enum: ['hourly', 'daily', 'weekdays', 'weekly'] }, at: { type: ['integer', 'string', 'null'] }, weekday: { type: 'integer', minimum: 0, maximum: 6 },
+      everyMin: { type: 'integer', minimum: 5, maximum: 10080 }, on: { type: 'array', items: rule, maxItems: 5 }
+    }, required: ['kind'], additionalProperties: false
+  };
+  const runsIn = { type: 'string', pattern: '^(new|main|(chat|group):[A-Za-z0-9_-]{1,80})$' };
+  const resultsTo = { type: 'string', maxLength: 260, description: 'chat | none | home | thread | channel:<feishu|fake>:<id> | issue:<owner/repo#n>' };
+  const extra = { letBotReact: { type: 'boolean' }, item: { type: 'integer', minimum: 1 } };
   const id = { type: 'string', minLength: 1, maxLength: 80 };
   return [
     { name: 'bot.trigger_options', version: 1, scope: 'bot', perMinute: 30, description: 'List the trigger kinds, where-to-run and where-results-go options. Call this before bot.automation.create.', inputSchema: obj({}) },
     {
       name: 'bot.automation.create', version: 1, scope: 'bot', perMinute: 10,
-      description: 'Create an automation: on a schedule (every N minutes) or once at a time, send yourself `prompt`. Call bot.trigger_options first. Runs as your owner; that turn cannot write memory.',
-      inputSchema: obj({ name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo }, ['name', 'prompt', 'trigger'])
+      description: 'Create an automation that sends yourself `prompt`: on a wall-clock schedule (cron / preset / RRULE, in your time zone), every N minutes, when an event happens (GitHub PR/CI/issue, Feishu message, webhook), or once (at a time and/or when an event arrives; link `item` to note on that item when the wait ends). Choose where it runs (runsIn) and where results go (resultsTo). Call bot.trigger_options first. Runs as your owner; that turn cannot write memory.',
+      inputSchema: obj({ name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo, ...extra }, ['name', 'prompt', 'trigger'])
     },
-    { name: 'bot.automation.edit', version: 1, scope: 'bot', perMinute: 10, description: 'Change an automation\'s name, prompt, trigger, runsIn or resultsTo.', inputSchema: obj({ id, name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo }, ['id']) },
+    { name: 'bot.automation.edit', version: 1, scope: 'bot', perMinute: 10, description: 'Change an automation\'s name, prompt, trigger, runsIn, resultsTo or letBotReact.', inputSchema: obj({ id, name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo, ...extra }, ['id']) },
     { name: 'bot.automation.list', version: 1, scope: 'bot', perMinute: 30, description: 'List your automations with their last runs.', inputSchema: obj({}) },
     { name: 'bot.automation.pause', version: 1, scope: 'bot', perMinute: 10, description: 'Pause an automation.', inputSchema: obj({ id }, ['id']) },
     { name: 'bot.automation.resume', version: 1, scope: 'bot', perMinute: 10, description: 'Resume a paused automation. Owner turns only.', inputSchema: obj({ id }, ['id']) },

@@ -43,6 +43,8 @@ export interface BotSettings {
   readonly notifications: BotNotifications;
   readonly lookAround: BotRoutineSetting;
   readonly tidyUp: BotRoutineSetting;
+  /** IANA 时区：墙钟定时、例行时段按它算；不填 = Asia/Shanghai。 */
+  readonly timeZone?: string;
 }
 
 export const DEFAULT_BOT_SETTINGS: BotSettings = {
