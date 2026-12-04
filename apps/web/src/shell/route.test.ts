@@ -23,6 +23,7 @@ test('各种路由 format → parse 往返一致', () => {
     { page: 'project', projectId: 'p 中文', view: 'focus', sessionId: 's/1' },
     { page: 'project', projectId: 'p 中文', view: 'focus', sessionId: 's/1', target: 'messages' },
     { page: 'project', projectId: 'p1', view: 'focus', sessionId: 's1', target: 'timeline' },
+    { page: 'project', projectId: 'p 中文', view: 'focus', sessionId: null, draftTaskId: 't/1' },
     { page: 'observe', source: null, id: null },
     { page: 'observe', source: 'connector', id: 'run/1' },
     { page: 'machines', workerId: null, tab: null },

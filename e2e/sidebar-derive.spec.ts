@@ -12,6 +12,8 @@ test.afterAll(() => stopFakeWorker());
 
 test('任务侧栏和画布打开同一开始会话流程，手机可直接创建', async ({ page, baseURL }) => {
   test.setTimeout(180_000);
+  // 设计 04 后任务行默认进草稿会话页（draft-session.spec 覆盖）；这里用迁移开关测旧弹框路径。
+  await page.addInitScript(() => localStorage.setItem('agent-hub.launchDialog', '1'));
   await loginByApi(page);
   // 留下一台同 agent 的离线机器，确保多机器列表下不会依赖唯一机器的自动选择。
   const oldWorkerId = await ensureFakeWorker(page, baseURL!, AGENT);

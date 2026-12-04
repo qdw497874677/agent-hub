@@ -309,7 +309,15 @@ export const deriveSessionRequest = z.object({
   /** 任务内短名（peer:<handle>）；小写字母开头，a-z 0-9 -，2–32 个字符。 */
   handle: z.string().min(2).max(32).optional(),
   /** 建好后和这些会话（同项目）连线，连上就能互发消息。 */
-  linkWith: z.array(z.string().min(1)).max(8).optional()
+  linkWith: z.array(z.string().min(1)).max(8).optional(),
+  /**
+   * 草稿会话（设计 04）：会话建好后在同一个请求里把这条作为第一条消息记下并排进送达队列，
+   * 免得「会话建了、第一句没发出去」。只收文字；不给 = 旧行为。
+   */
+  firstPrompt: z.object({
+    text: z.string().max(100_000).refine((text) => text.trim() !== '', '第一条消息不能为空'),
+    clientMessageId: z.string().min(1).max(200).optional()
+  }).optional()
 });
 
 /** 新建工作空间：持久的（新建托管目录 / 关联已有目录）或临时的（为某个任务开 worktree / 临时目录）。 */

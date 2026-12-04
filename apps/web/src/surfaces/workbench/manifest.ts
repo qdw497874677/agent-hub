@@ -16,6 +16,7 @@ const VIEWS: readonly View[] = ['canvas', 'list', 'focus', 'workdir'];
 export function parseWorkbenchRoute(parts: readonly string[]): Route | null {
   if (parts[0] === 'home') return { page: 'home' };
   if (parts[0] !== 'p' || !parts[1]) return null;
+  if (parts[2] === 'focus' && parts[3] === 'draft' && parts[4]) return { page: 'project', projectId: parts[1], view: 'focus', sessionId: null, draftTaskId: parts[4] };
   const view = VIEWS.find((candidate) => candidate === parts[2]) ?? 'list';
   const sessionId = parts[3] ?? null;
   // 专注对话一定要知道是谁；没有会话 id 的 focus 退回列表。
@@ -26,6 +27,7 @@ export function parseWorkbenchRoute(parts: readonly string[]): Route | null {
 export function formatWorkbenchRoute(route: Route): string | null {
   if (route.page === 'home') return '#/home';
   if (route.page !== 'project') return null;
+  if (route.view === 'focus' && route.draftTaskId) return `#/p/${encodeURIComponent(route.projectId)}/focus/draft/${encodeURIComponent(route.draftTaskId)}`;
   const tail = route.sessionId ? `/${encodeURIComponent(route.sessionId)}` : '';
   return `#/p/${encodeURIComponent(route.projectId)}/${route.view}${tail}${route.view === 'focus' && route.sessionId && route.target ? `/${route.target}` : ''}`;
 }
