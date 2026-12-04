@@ -216,7 +216,7 @@ test('P7 模板建 Bot（带暂停的自动化）+ 时区 / 工作日 / 提醒�
     await page.getByTestId('bot-create-runtime').selectOption('fakeacp');
     await page.screenshot({ path: `${SHOTS}/p7-template-1280.png`, fullPage: true });
     await page.getByTestId('bot-create-submit').click();
-    await expect(page).toHaveURL(/#\/b\/[^/]+$/);
+    await page.waitForURL((u) => /#\/b\/[^/]+$/.test(u.hash) && !u.hash.endsWith('/new'));
     const botId = decodeURIComponent(/#\/b\/([^/]+)$/.exec(page.url())![1]!);
     const autos = await json<Auto[]>(page.request.get(`/api/v2/bots/${botId}/automations`));
     expect(autos.map((a) => a.name).sort()).toEqual(['每周回顾', '每日小结']);
