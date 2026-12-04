@@ -6,9 +6,9 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
 const dir = dirname(fileURLToPath(import.meta.url));
-const root = join(dir, 'runtime');
-const archiveHash = 'fb4b696d0671b23385d1fe3814e1465764460543dd83ad72ec15fa1de301056c';
-const manifestHash = '6a5e18c64053271c0a1443cd62c8d9c00b81605d462bb3eb8a651da249e5a1ab';
+const root = join(dir, 'runtime-c0d430bb6db317c4');
+const archiveHash = 'cb7c0041f7df9243093a0e70ee951f3e3d98eeb5841f83e8c0e7c4b3a403940e';
+const manifestHash = 'c0d430bb6db317c4b4f8d28642cc9b34de9a59459271f3116b317dac2bb2a3f3';
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 if (await realpath(dir) !== dir) throw new Error('Host directory must not traverse symlinks');
 const archivePath = join(dir, 'packaged-runtime.json.gz');

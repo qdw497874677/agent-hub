@@ -1,5 +1,5 @@
 import type { WebSocket } from 'ws';
-import type { ServerToWorker, WorkerToServer } from '@agent-hub/contract';
+import type { DevelopmentBrowserCommand, DevelopmentBrowserEvent, ServerToWorker, WorkerToServer } from '@agent-hub/contract';
 import type { ManagedRuntimeAssetState } from '@agent-hub/contract';
 import { canInvoke, capabilityDenied } from '@agent-hub/domain';
 import type { WorkerCapability } from '@agent-hub/domain';
@@ -26,6 +26,11 @@ import type { HarnessRegistry } from '../harness-registry.ts';
 import type { TurnOutbox } from './turn-outbox.ts';
 
 export interface WorkerLinkOptions {
+  readonly developmentBrowser?: {
+    connected(send: (event: DevelopmentBrowserEvent) => boolean): void;
+    command(command: DevelopmentBrowserCommand): void;
+    disconnected(): void;
+  };
   readonly turnReceiptDir?: string;
   readonly url: string;
   readonly token: string;
@@ -183,7 +188,7 @@ export interface WorkerLinkOptions {
 /** 默认会话指令：长连接上所有「对某条会话做事」的帧。其余（welcome / rpc / 更新 / 安装 …）各有专门通路。 */
 export type SessionCommand = Exclude<
   ServerToWorker,
-  { kind: 'update' | 'update_commit' | 'update_abort' | 'rpc' | 'enrolled' | 'welcome' | 'turn_receipt_ack_v1' | 'probe' | 'runtime_job' | 'credential_rotate' | 'terminal_input' | 'workdir_terminal_input_v1' | 'workdir_terminal_detach_v1' | 'agent_config' }
+  { kind: 'update' | 'update_commit' | 'update_abort' | 'rpc' | 'enrolled' | 'welcome' | 'turn_receipt_ack_v1' | 'probe' | 'runtime_job' | 'credential_rotate' | 'terminal_input' | 'workdir_terminal_input_v1' | 'workdir_terminal_detach_v1' | 'agent_config' | 'development_browser_v1' }
 >;
 
 /** transport 把解码后的非会话帧交给门面装配好的处理器，避免模块间运行时循环依赖。 */

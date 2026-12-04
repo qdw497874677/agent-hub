@@ -66,10 +66,11 @@ test('Hub opens only the child-reported private socket; creator cookie never lea
       assert.equal(query.get('interactive'), 'false'); assert.equal(query.get('tabId'), 't'); assert.equal(query.get('threadId'), 'r');
       peer.send('witness');
     });
-    const client = host.connect({ interactive: false, query: new URLSearchParams('maxWidth=200') });
+    const signal = new AbortController().signal;
+    const client = await host.connect({ interactive: false, query: new URLSearchParams('maxWidth=200'), signal });
     const [frame] = await once(client, 'message'); assert.equal(frame.toString(), 'witness');
     const closed = once(client, 'close'); client.close(); await closed;
-    host.close(); assert.throws(() => host.connect({ interactive: true, query: new URLSearchParams() }));
+    host.close(); assert.throws(() => host.connect({ interactive: true, query: new URLSearchParams(), signal }));
     assert.deepEqual(a.sent.at(-1), { type: 'browser.close', tabId: 't' });
   } finally {
     ws.close(); server.close(); await rm(root, { recursive: true, force: true });

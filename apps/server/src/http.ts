@@ -238,6 +238,7 @@ import { installDisabledWorktreePlanRoutes, installWorktreePlanRoutes } from './
 import type { createWorktreePlans } from './worktree-plans.ts';
 
 export interface AppOptions {
+  readonly browserOriginHost?: string;
   readonly developmentServices?: DevelopmentServicesRoutes;
   readonly installDevelopmentBrowser?: (app: Hono) => void;
   readonly terminalBridge?: Pick<TerminalBridge, 'available'>;
@@ -421,7 +422,8 @@ export function createApp(options: AppOptions): Hono {
   // 经 hub 中转的模型请求：不在 /api 下，凭句柄 + 令牌认（worker 发的请求不带 Origin）。
   if (options.providers) {
     const providers = options.providers;
-    app.all(`${RELAY_PATH}/:handle/*`, (c) => providers.relay(c));
+    app.all(`${RELAY_PATH}/:handle/*`, (c) =>
+      options.browserOriginHost && c.req.header('host')?.toLowerCase() === options.browserOriginHost ? c.notFound() : providers.relay(c));
   }
 
   // token 只在绑非 loopback 时才是必需的；main.ts 保证那种情况下一旦没配就不启动。

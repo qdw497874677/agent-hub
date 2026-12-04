@@ -5,6 +5,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mkdir, readFile } from 'node:fs/promises';
 import { createEmbeddedBrowserPort } from './embedded-browser-port.ts';
+import { browserGrants, BROWSER_STREAM_WORKER_PATH, createRemoteDevelopmentBrowserPort } from './remote-development-browser-port.ts';
+import { createDevelopmentBrowserIngress } from './development-browser-ingress.ts';
 import { createDevelopmentBrowserBridge } from './development-browser-bridge.ts';
 import { installDevelopmentBrowserRoutes } from './development-browser-routes.ts';
 
@@ -16,7 +18,7 @@ import { createServerGateway } from '@agent-hub/node-gateway';
 import { createAssetReader } from '@agent-hub/adapter-assets';
 import { createSecretVault, createSqliteAgentObserve, createSqliteApiTokens, createSqliteComponents, createSqliteExactTurn, createSqliteMachineObserve, createSqliteMessageObserve, createSqliteModelResumes, createSqlitePlannedWorktrees, createSqliteProviders, createSqliteWorkObserve, createSqliteWorkspaceSweeps, createTaskArchiveBlockers, loadSecretKey, openSqliteStore } from '@agent-hub/storage-sqlite';
 import type { AssetReviewDeps, Deps, EnrollmentDeps, EnvironmentPlanner, ProjectId, RuntimeJob, ServiceGateway, SessionId, SessionStartReadiness, TaskId, ToolGateway, UserId, WorkerMetrics, WorkspaceGroupGit } from '@agent-hub/domain';
-import { authenticateWorker, withToolAccess,
+import { authenticateWorker, canInvoke, withToolAccess,
   createBotUseCase,
   getBotUseCase,
   listBotsUseCase,
@@ -232,6 +234,7 @@ let serverGateway: ServerGateway | null = null;
 let terminalBridge: TerminalBridge | null = null;
 let workdirTerminals: ReturnType<typeof createWorkdirTerminalService> | null = null;
 let developmentBrowser: ReturnType<typeof createDevelopmentBrowserBridge> | null = null;
+let remoteBrowser: ReturnType<typeof createRemoteDevelopmentBrowserPort> | null = null;
 let sessionEnvironment: EnvironmentPlanner | null = null;
 const optionWaiters = createOptionWaiters();
 const preparingStarts = new Map<SessionId, symbol>();
@@ -275,6 +278,11 @@ const workdirTerminalsEnabled = readEnv('HUB_WORKDIR_TERMINALS') === '1';
 const workdirLegacyGrants = readEnv('HUB_WORKDIR_SHELL_GRANTS');
 const workdirAdminRequested = readEnv('HUB_WORKDIR_TERMINAL_ADMIN_ORIGIN');
 const workdirProxyProof = readEnv('HUB_WORKDIR_TERMINAL_PROXY_PROOF');
+const browserOrigin = readEnv('HUB_DEVELOPMENT_BROWSER_ORIGIN');
+const browserIngress = createDevelopmentBrowserIngress({ bind: host, hubPort: port, origin: browserOrigin,
+  proxyProof: readEnv('HUB_DEVELOPMENT_BROWSER_PROXY_PROOF'), previewPrefix: readEnv('HUB_PREVIEW_PREFIX') });
+const remoteBrowserEnabled = !!browserIngress.remoteOrigin && guard.hostAllowed(new URL(browserIngress.remoteOrigin).host) && readEnv('HUB_T3_BROWSER') !== '0';
+const grantedBrowser = browserGrants(readEnv('HUB_DEVELOPMENT_BROWSER_GRANTS') ?? null);
 const workdirOrigin = workdirTerminalAdminOrigin({ origin: workdirAdminRequested, bind: host, uid: process.geteuid?.(), spawnWorker, previewPrefix: readEnv('HUB_PREVIEW_PREFIX'), proxyProof: workdirProxyProof });
 const workdirIngress = workdirOrigin && workdirProxyProof && !workdirTerminalsEnabled && !workdirLegacyGrants && guard.hostAllowed(workdirOrigin.host)
   ? createWorkdirTerminalIngress(workdirOrigin, workdirProxyProof, Date.now) : null;
@@ -1200,6 +1208,8 @@ const agentHandoff = createAgentHandoffService({
 
 serverGateway = createServerGateway({
   token,
+  onDevelopmentBrowserEvent: (workerId, generation, event) => remoteBrowser?.event(workerId, generation, event),
+  onDevelopmentBrowserDisconnected: (workerId, generation) => remoteBrowser?.disconnected(workerId, generation),
   authenticate: (hello) => authenticateWorker(enrollmentDeps, hello),
   ...(machineObserve ? {
     onConnectionObservation: (observation) => machineObserve.append(observation),
@@ -1462,7 +1472,8 @@ serverGateway = createServerGateway({
     }).catch((error: unknown) => log(`标记服务失联失败（${workerId}/${serviceId}）：${String(error)}`));
   },
   onLog: log
-}, { workspaceMutationSafetyRequired: workdirSafetyRequired, ...(workdirManagedLogin ? { workdirManaged: workdirIngress?.worker ?? (() => false) } : {}) });
+}, { workspaceMutationSafetyRequired: workdirSafetyRequired, ...(remoteBrowserEnabled ? { developmentBrowserTransport: browserIngress.workerTransport, developmentBrowserAssigned: grantedBrowser.assigned } : {}),
+  ...(workdirManagedLogin ? { workdirManaged: workdirIngress?.worker ?? (() => false) } : {}) });
 
 // 会话终端（docs/design/terminal.md）：浏览器 WS 的鉴权沿用 cookie + session.prompt
 // （能往 PTY 里打字等于能以会话身份执行命令，viewer 不该有，issue #213）；
@@ -1520,18 +1531,32 @@ const developmentRange = developmentPreviewRange({ raw: readEnv('HUB_DEVELOPMENT
 let developmentPreview: ReturnType<typeof createDevelopmentPreview> | null = null;
 // Loopback-only capability probe. Static viewer absence or unverified runtime leaves existing
 // external service links intact; never silently run a browser on an unrelated machine.
-const pilotConfigured = process.platform === 'linux' && host === '127.0.0.1' && spawnWorker === '1'
+const pilotConfigured = !browserOrigin && process.platform === 'linux' && host === '127.0.0.1' && spawnWorker === '1'
   && (process.getuid?.() ?? 0) !== 0 && (process.geteuid?.() ?? 0) !== 0
   && readEnv('HUB_T3_BROWSER') !== '0';
-const viewerAsset = pilotConfigured
+const viewerAsset = pilotConfigured || remoteBrowserEnabled
   ? await readFile(join(repoRoot, 'integrations/t3-browser/viewer/module.js')).catch(() => null)
   : null;
-const embeddedBrowser = viewerAsset?.length && viewerAsset.length < 4 * 1024 * 1024
-  ? createEmbeddedBrowserPort(viewerAsset, (workerId) => developmentBrowser?.onWorkerGone(workerId))
+const usableViewer = viewerAsset && viewerAsset.length > 0 && viewerAsset.length < 4 * 1024 * 1024 ? viewerAsset : null;
+const embeddedBrowser = pilotConfigured && usableViewer
+  ? createEmbeddedBrowserPort(usableViewer, (workerId) => developmentBrowser?.onWorkerGone(workerId))
   : null;
-const developmentDirectory = createDevelopmentServices({ deps, canOpen: (workerId) => developmentPreview?.canOpen(workerId) === true, canOpenBrowser: (workerId) => embeddedBrowser?.ready(workerId) === true });
-const developmentBrowserOptions = embeddedBrowser ? {
-  port: embeddedBrowser.port, directory: { selectOpen: developmentDirectory.selectBrowserOpen }, hubPort: port,
+if (remoteBrowserEnabled && usableViewer) remoteBrowser = createRemoteDevelopmentBrowserPort(usableViewer, {
+  generation: (id) => serverGateway?.developmentBrowserConnection(id) ?? null,
+  send: (id, generation, command) => serverGateway?.sendDevelopmentBrowser(id, generation, command) === true,
+  trusted: browserIngress.workerTransport,
+});
+const developmentDirectory = createDevelopmentServices({ deps, canOpen: (workerId) => developmentPreview?.canOpen(workerId) === true,
+  canOpenBrowser: (workerId) => embeddedBrowser?.ready(workerId) === true || !!(remoteBrowser && serverGateway?.developmentBrowserConnection(workerId)),
+  ...(remoteBrowser ? { async browserGranted(actor, workerId) {
+    if (!grantedBrowser.allows(actor.user.id, workerId)) return false;
+    const c = await enrollmentDeps.enrollment.credentialFor(workerId);
+    return !!c && c.revokedAt === null && canInvoke(c.capabilities, 'files.read') && canInvoke(c.capabilities, 'service');
+  } } : {}),
+});
+const browserPort = remoteBrowser?.port ?? embeddedBrowser?.port;
+const developmentBrowserOptions = browserPort ? {
+  port: browserPort, directory: { selectOpen: developmentDirectory.selectBrowserOpen }, hubPort: port, ingress: browserIngress,
   authenticate: async (login: string) => withAccess(store.access, await authenticate(accounts, login), accounts.now()),
 } : null;
 if (developmentBrowserOptions) developmentBrowser = createDevelopmentBrowserBridge(developmentBrowserOptions);
@@ -1646,7 +1671,8 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
   botWork,
   modelFavorites: createSqliteModelFavorites(store.db),
   terminalBridge,
-  developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port, browser: developmentBrowser },
+  developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port, browser: developmentBrowser, ingress: browserIngress },
+  ...(browserIngress.remoteOrigin ? { browserOriginHost: new URL(browserIngress.remoteOrigin).host } : {}),
   ...(developmentBrowser && developmentBrowserOptions ? { installDevelopmentBrowser: (router) =>
     installDevelopmentBrowserRoutes(router, developmentBrowser!, developmentBrowserOptions) } : {}),
   ...(hubCredentials && credentialAdmin ? { hubCredentials: {
@@ -1692,7 +1718,7 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
       })] : [])
     ] : []
   },
-  auth: { accounts, access: store.access, team: { ...accounts, invites: store.invites, projects: store.projects, roles: store.access.roles, agentDefaults: store.agentDefaults }, accessAdmin: { ...store.access, users: store.users, teams: store.teams, audit: store.audit, now: () => Date.now() }, loginRateMax: Number(readEnv('HUB_LOGIN_RATE_MAX') ?? 30), mailRateMax: Number(readEnv('HUB_MAIL_RATE_MAX') ?? 5), mailDelivery: mailSetup.transport !== 'log', ...(credentialAdmin ? { credentialAdmin } : {}), ...(workdirIngress ? { workdirTerminalLogin: workdirIngress } : {}) },
+  auth: { accounts, access: store.access, team: { ...accounts, invites: store.invites, projects: store.projects, roles: store.access.roles, agentDefaults: store.agentDefaults }, accessAdmin: { ...store.access, users: store.users, teams: store.teams, audit: store.audit, now: () => Date.now() }, loginRateMax: Number(readEnv('HUB_LOGIN_RATE_MAX') ?? 30), mailRateMax: Number(readEnv('HUB_MAIL_RATE_MAX') ?? 5), mailDelivery: mailSetup.transport !== 'log', ...(remoteBrowserEnabled ? { browserLogin: browserIngress } : {}), ...(credentialAdmin ? { credentialAdmin } : {}), ...(workdirIngress ? { workdirTerminalLogin: workdirIngress } : {}) },
   workdirTerminalAdmin: {
     store: workdirAdminStore, users: store.users, now: accounts.now,
     protectedTransport: (c) => !!workdirIngress?.token(c),
@@ -1934,6 +1960,11 @@ server.on('upgrade', (request, socket, head) => {
     return;
   }
   // 预览通道：worker 主动连上来（凭据或本机口令在 verifyWorker 里校验）。
+  if (path === BROWSER_STREAM_WORKER_PATH) {
+    if (remoteBrowser) remoteBrowser.attach(request, socket, head);
+    else socket.destroy();
+    return;
+  }
   if (path === PREVIEW_WS_PATH) {
     if (previewChannel !== null) previewChannel.handleUpgrade(request, socket, head);
     else socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
@@ -1973,10 +2004,12 @@ if (spawnWorker === '1') {
   let stopping = false;
   const exits: number[] = [];
   const startLocalWorker = (): ChildProcess => {
+    const childEnv = { ...process.env };
+    delete childEnv.HUB_DEVELOPMENT_BROWSER_PROXY_PROOF;
     const next = spawn(process.execPath, [join(repoRoot, 'apps', 'worker', 'src', 'main.ts')], {
       stdio: embeddedBrowser ? ['inherit', 'inherit', 'inherit', 'ipc'] : 'inherit',
       env: {
-        ...process.env,
+        ...childEnv,
         HUB_URL: `ws://${loopback}:${port}/worker`,
         HUB_TOKEN: token ?? '',
         HUB_LOCAL_SECRET: localSecret,
@@ -2008,6 +2041,7 @@ if (spawnWorker === '1') {
     terminalBridge?.close();
     workdirTerminals?.close();
     developmentBrowser?.close();
+    remoteBrowser?.close();
     void previews.proxy?.close();
     void developmentPreview?.close();
     previews.channel?.close();

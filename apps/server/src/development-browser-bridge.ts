@@ -6,6 +6,7 @@ import { isEmailVerified } from '@agent-hub/domain';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import type { DevelopmentServiceSelection, createDevelopmentServices } from './development-services.ts';
 import { loginTokenOf } from './terminal-bridge.ts';
+import type { DevelopmentBrowserIngress } from './development-browser-ingress.ts';
 
 export interface DevelopmentBrowserPort {
   readonly viewerModule: string | Uint8Array;
@@ -13,7 +14,8 @@ export interface DevelopmentBrowserPort {
   start(input: { threadId: string; tabId: string; selection: DevelopmentServiceSelection; login: string; actor: Principal; signal: AbortSignal }): Promise<DevelopmentBrowserHost>;
 }
 export interface DevelopmentBrowserHost {
-  connect(input: { interactive: boolean; query: URLSearchParams }): WebSocket;
+  connect(input: { interactive: boolean; query: URLSearchParams; signal: AbortSignal }): WebSocket | Promise<WebSocket>;
+  isCurrent?(): boolean;
   close(): void;
 }
 export interface DevelopmentBrowserOptions {
@@ -21,6 +23,7 @@ export interface DevelopmentBrowserOptions {
   readonly directory: Pick<ReturnType<typeof createDevelopmentServices>, 'selectOpen'>;
   readonly authenticate: (token: string) => Promise<Principal | null>;
   readonly hubPort: number;
+  readonly ingress?: DevelopmentBrowserIngress;
   readonly timeoutMs?: number;
   readonly maxTabs?: number;
   readonly maxPerUser?: number;
@@ -77,19 +80,20 @@ export function createDevelopmentBrowserBridge(options: DevelopmentBrowserOption
   };
   async function validity(tab: Tab, login: string): Promise<'ok' | 'owner' | 'viewer'> {
     try {
-      if (tab.closed || stopped || tabs.get(tab.tabId) !== tab || !available(tab.selection)) return 'owner';
+      const current = () => !tab.closed && !stopped && tabs.get(tab.tabId) === tab && available(tab.selection) && (!tab.host?.isCurrent || tab.host.isCurrent());
+      if (!current()) return 'owner';
       const owner = await options.authenticate(tab.login);
       if (!validPrincipal(owner) || owner.user.id !== tab.userId) return 'owner';
       const viewer = login === tab.login ? owner : await options.authenticate(login).catch(() => null);
-      if (tab.closed || stopped || tabs.get(tab.tabId) !== tab || !available(tab.selection)) return 'owner';
+      if (!current()) return 'owner';
       if (!validPrincipal(viewer) || viewer.user.id !== tab.userId) return 'viewer';
       const selection = await options.directory.selectOpen(owner, tab.selection.id);
       if (!selection || !equalSelection(tab.selection, selection)) return 'owner';
       // Reauthenticate after async listener/workspace checks; a revoked login must not release queued data.
       const ownerAgain = await options.authenticate(tab.login);
-      if (tab.closed || stopped || tabs.get(tab.tabId) !== tab || !available(tab.selection) || !validPrincipal(ownerAgain) || ownerAgain.user.id !== tab.userId) return 'owner';
+      if (!current() || !validPrincipal(ownerAgain) || ownerAgain.user.id !== tab.userId) return 'owner';
       const viewerAgain = login === tab.login ? ownerAgain : await options.authenticate(login).catch(() => null);
-      if (tab.closed || stopped || tabs.get(tab.tabId) !== tab || !available(tab.selection)) return 'owner';
+      if (!current()) return 'owner';
       return validPrincipal(viewerAgain) && viewerAgain.user.id === tab.userId ? 'ok' : 'viewer';
     } catch { return 'owner'; }
   }
@@ -249,9 +253,9 @@ export function createDevelopmentBrowserBridge(options: DevelopmentBrowserOption
     const url = new URL(request.url ?? '/', 'http://hub');
     const match = path.exec(url.pathname);
     const host = `127.0.0.1:${options.hubPort}`;
-    if (!match || request.headers.host !== host || request.headers.origin !== `http://${host}` || request.headers['x-forwarded-host'] !== undefined || request.headers['x-forwarded-proto'] !== undefined) return reject(socket);
+    if (!match || (options.ingress ? !options.ingress.socket(request) : request.headers.host !== host || request.headers.origin !== `http://${host}` || request.headers['x-forwarded-host'] !== undefined || request.headers['x-forwarded-proto'] !== undefined)) return reject(socket);
     const tab = tabs.get(match[1]!);
-    const login = loginTokenOf(request.headers.cookie);
+    const login = options.ingress ? options.ingress.token(request.headers.cookie, options.ingress.remoteSocket(request)) : loginTokenOf(request.headers.cookie);
     if (!tab?.host || !tab.ready || !login || url.searchParams.getAll('threadId').length !== 1 || url.searchParams.getAll('tabId').length !== 1 || url.searchParams.get('threadId') !== tab.threadId || url.searchParams.get('tabId') !== tab.tabId) return reject(socket);
     const interactive = login === tab.login && url.searchParams.get('interactive') !== 'false';
     if (tab.peers.size + tab.reservations >= 4 || (interactive && tab.controllerReserved)) return reject(socket);
@@ -265,17 +269,44 @@ export function createDevelopmentBrowserBridge(options: DevelopmentBrowserOption
       const raw = url.searchParams.get(name);
       if (raw && /^\d{1,4}$/.test(raw)) query.set(name, String(Math.max(1, Math.min(4096, Number(raw)))));
     }
-    wss.handleUpgrade(request, socket, head, (client) => {
+    await new Promise<void>((resolve) => wss.handleUpgrade(request, socket, head, (client) => {
+      void (async () => {
       if (tab.closed || !tab.host) { client.close(4404); return; }
+      let result: WebSocket | Promise<WebSocket>;
+      const connectAbort = new AbortController();
+      try { result = tab.host.connect({ interactive, query, signal: connectAbort.signal }); } catch { client.terminate(); return; }
       let upstream: WebSocket;
-      try { upstream = tab.host.connect({ interactive, query }); } catch { client.terminate(); return; }
+      if (result instanceof Promise) {
+        let cancelled = false;
+        let wake!: () => void;
+        const cancelledPromise = new Promise<null>((resolveCancel) => { wake = () => resolveCancel(null); });
+        const cancel = () => { cancelled = true; connectAbort.abort(); wake(); try { client.terminate(); } catch {} };
+        client.once('close', cancel); client.once('error', cancel);
+        client.once('message', cancel);
+        tab.abort.signal.addEventListener('abort', cancel, { once: true });
+        const deadline = setTimeout(cancel, options.timeoutMs ?? 15_000); deadline.unref();
+        try {
+          const connected = await Promise.race([result, cancelledPromise]);
+          if (!connected) { void result.then((late) => { try { late.terminate(); } catch {} }, () => {}); return; }
+          upstream = connected;
+          const access = await Promise.race([validity(tab, login), cancelledPromise]);
+          if (cancelled || tab.closed || client.readyState !== WebSocket.OPEN || access !== 'ok') {
+            try { upstream.terminate(); } catch {} cancel();
+            if (access === 'owner') closeTab(tab, 4401);
+            return;
+          }
+        } catch { cancel(); return; }
+        finally { clearTimeout(deadline); client.off('close', cancel); client.off('error', cancel); client.off('message', cancel); tab.abort.signal.removeEventListener('abort', cancel); }
+      } else upstream = result;
       const peer: Peer = { client, upstream, tab, login, interactive, queue: Promise.resolve(), bytes: 0, closed: false, frameBusy: false, pendingFrame: null, frameTimer: null, awaitingAck: false, nextFrame: 0, inputs: [], inputBatch: [], inputBytes: 0, inputBusy: false, inputTimer: null, inputNext: 0, ingressAt: Date.now(), ingressCount: 0, ingressBytes: 0 };
       tab.peers.add(peer);
       transferred = true;
       client.on('message', (data, binary) => enqueue(peer, data, binary, true));
       upstream.on('message', (data, binary) => enqueue(peer, data, binary, false));
       for (const ws of [client, upstream]) { ws.on('close', () => dropPeer(peer)); ws.on('error', () => dropPeer(peer)); }
-    });
+      if (result instanceof Promise) upstream.resume();
+      })().catch(() => { try { client.terminate(); } catch {} }).finally(resolve);
+    }));
     } finally {
       tab.reservations--;
       if (!transferred && interactive) tab.controllerReserved = false;
