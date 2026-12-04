@@ -5,7 +5,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { ProcessInfo, WorkspaceBrowser } from '@agent-hub/domain';
 import { createRemoteBrowsers } from './remote-workspace-browser.ts';
 import type { ProjectGitBundleImportInput, ProjectGitBundleImportOutcome } from './project-git-bundle-import.ts';
-import type { AgentDto, ManagedRuntimeAssetState, RpcChannel, RpcOutcome, RpcPort, ServerToWorker, SessionAssetRequestWire, WorkerToServer } from '@agent-hub/contract';
+import type { AgentDto, DevelopmentBrowserCommand, DevelopmentBrowserEvent, ManagedRuntimeAssetState, RpcChannel, RpcOutcome, RpcPort, ServerToWorker, SessionAssetRequestWire, WorkerToServer } from '@agent-hub/contract';
 import {
   PROTOCOL_MISMATCH_CLOSE,
   PROTOCOL_VERSION,
@@ -32,6 +32,8 @@ import {
   WORKER_CAPABILITY_WORKDIR_TERMINAL_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1,
   WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
+  WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1,
+  developmentBrowserCommandSchema,
   workdirTerminalInventory, workdirTerminalCreate, workdirTerminalAttach, workdirTerminalResize, workdirTerminalClose,
   serverToWorkerSchema,
   assetsSync,
@@ -142,6 +144,8 @@ export interface SessionStartMetadata {
 }
 
 export interface GatewayHooks {
+  onDevelopmentBrowserEvent?(workerId: string, generation: string, event: DevelopmentBrowserEvent): void;
+  onDevelopmentBrowserDisconnected?(workerId: string, generation: string): void;
   readonly token: string | null;
   /**
    * 只发给 server 自己拉起的那个子进程 worker 的口令。
@@ -245,6 +249,9 @@ export interface GatewayHooks {
 }
 
 export interface GatewayOptions {
+  readonly developmentBrowserTransport?: (request: IncomingMessage) => boolean;
+  /** Only assigned Workers may negotiate browser control; absent or throwing denies. */
+  readonly developmentBrowserAssigned?: (workerId: string) => boolean;
   /** When supplied, managed terminal traffic requires this trusted upgrade path. */
   readonly workdirManaged?: (request: IncomingMessage) => boolean;
   /** Frozen at startup: block affected workspace mutations on unverified or incompatible Workers. */
@@ -361,6 +368,8 @@ interface Registered {
   workdirTerminal: boolean;
   workdirTerminalManaged: boolean;
   workdirTrustedUpgrade: boolean;
+  developmentBrowser: boolean;
+  developmentBrowserReady: boolean;
   workspaceMutationSafety: boolean;
   /** 这条连接做过终端对账没有（重连 / inventory 只做一次）。 */
   terminalReconciled: boolean;
@@ -394,6 +403,8 @@ export interface WorkdirTerminalGateway {
 }
 
 export interface ServerGateway {
+  developmentBrowserConnection(workerId: string): string | null;
+  sendDevelopmentBrowser(workerId: string, generation: string, command: DevelopmentBrowserCommand): boolean;
   workdirTerminals(workerId: string): WorkdirTerminalGateway;
   workdirTerminalReadiness(): { workers: { id: string; label: string }[]; incompatibleOnline: boolean };
   /** Last-known positive negotiation, retained while the registry entry survives disconnect. Not an authorization check. */
@@ -1187,9 +1198,17 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     return sendTo(workerId, toWire(command));
   }
 
+  function invalidateDevelopmentBrowser(entry: Registered): void {
+    const ready = entry.developmentBrowserReady;
+    entry.developmentBrowserReady = false;
+    entry.developmentBrowser = false;
+    if (ready) hooks.onDevelopmentBrowserDisconnected?.(entry.workerId, entry.startConnectionId);
+  }
+
   function markOffline(entry: Registered, socket: WebSocket, reason: string): void {
     // 同一个 workerId 重连时旧连接晚一步关闭：别让它把新连接标成离线。
     if (entry.socket !== socket) return;
+    invalidateDevelopmentBrowser(entry);
     invalidateSocket(socket);
     entry.socket = null;
     entry.terminalReconciled = false;
@@ -1208,6 +1227,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   wss.on('connection', (socket: WebSocket, request?: IncomingMessage) => {
     let workdirTrustedUpgrade = false;
     try { workdirTrustedUpgrade = !!request && options.workdirManaged?.(request) === true; } catch { /* fail closed */ }
+    let developmentBrowserTrusted = false;
+    try { developmentBrowserTrusted = !!request && options.developmentBrowserTransport?.(request) === true; } catch { /* fail closed */ }
     const address = request?.socket.remoteAddress;
     const clientAddress = clientAddressOf(request, hooks.trustProxy === true) ?? null;
     let entry: Registered | null = null;
@@ -1323,6 +1344,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
             return;
           }
           const stale = previous.socket;
+          invalidateDevelopmentBrowser(previous);
           invalidateSocket(stale);
           previous.closeObservation();
           previous.socket = null;
@@ -1336,6 +1358,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           target !== null && build?.commit === target
             ? { state: 'succeeded', message: `已重启到 ${target.slice(0, 7)}`, logTail: previous?.update?.logTail ?? '', at: now() }
             : (previous?.update ?? null);
+        let developmentBrowserAssigned = false;
+        try { developmentBrowserAssigned = options.developmentBrowserAssigned?.(frame.workerId) === true; } catch { /* fail closed */ }
         entry = {
           workerId: frame.workerId,
           startConnectionId: randomUUID(),
@@ -1396,6 +1420,11 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           workdirTerminal: frame.capabilities?.includes(WORKER_CAPABILITY_WORKDIR_TERMINAL_V1) === true,
           workdirTerminalManaged: frame.capabilities?.includes(WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1) === true,
           workdirTrustedUpgrade,
+          developmentBrowser: developmentBrowserTrusted && developmentBrowserAssigned && !provenLocal &&
+            'via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId &&
+            verdict.capabilities?.includes('service') === true && verdict.capabilities.includes('files.read') &&
+            frame.capabilities?.includes(WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1) === true,
+          developmentBrowserReady: false,
           workspaceMutationSafety: frame.capabilities?.includes(WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1) === true,
           terminalReconciled: false,
           serviceReconciled: false,
@@ -1431,6 +1460,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           JSON.stringify({
             kind: 'welcome',
             accepts: [WORKER_CAPABILITY_METRICS, WORKER_CAPABILITY_NATIVE_BRANCH, WORKER_CAPABILITY_SESSION_START_READY,
+              ...(entry.developmentBrowser ? [WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1] : []),
               ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []), ...(entry.turnModel ? [WORKER_CAPABILITY_TURN_MODEL_V1] : [])],
             heartbeat: { intervalMs: policy.intervalMs, missLimit: policy.missLimit, echoMs: policy.echoMs },
             ...(entry.capabilities ? { capabilities: [...entry.capabilities] } : {})
@@ -1474,6 +1504,14 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
 
       if (!entry || entry.socket !== socket || registry.get(entry.workerId) !== entry || socket.readyState !== WebSocket.OPEN) return; // 当前连接以外的帧不算
       entry.lastSeenAt = now();
+
+      if (frame.type === 'development_browser_v1') {
+        if (!entry.developmentBrowser || entry.kicked) return;
+        if (frame.event.op === 'ready') entry.developmentBrowserReady = true;
+        else if (!entry.developmentBrowserReady) return;
+        hooks.onDevelopmentBrowserEvent?.(entry.workerId, entry.startConnectionId, frame.event);
+        return;
+      }
 
       if (frame.type === 'turn_receipt_v1') {
         if (!entry.turnReceipts || !canInvoke(entry.capabilities, 'sessions') || isUnknownOutcomeEnded(frame.event)) return;
@@ -2073,6 +2111,15 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   };
 
   return {
+    developmentBrowserConnection(workerId) {
+      const entry = registry.get(workerId);
+      return entry && entry.developmentBrowser && entry.developmentBrowserReady && !entry.kicked && entry.socket?.readyState === WebSocket.OPEN ? entry.startConnectionId : null;
+    },
+    sendDevelopmentBrowser(workerId, generation, command) {
+      const entry = registry.get(workerId);
+      if (!entry || !entry.developmentBrowser || !entry.developmentBrowserReady || entry.kicked || entry.startConnectionId !== generation || entry.socket?.readyState !== WebSocket.OPEN || !developmentBrowserCommandSchema.safeParse(command).success) return false;
+      try { entry.socket.send(JSON.stringify({ kind: 'development_browser_v1', command } satisfies ServerToWorker)); return true; } catch { return false; }
+    },
     gateway,
     supportsBranchAttempt,
     assets,
@@ -2202,6 +2249,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     disconnect(workerId: string, why: 'admin' | 'revoked' = 'admin'): boolean {
       const kicked = registry.get(workerId);
       if (kicked) kicked.kicked = true;
+      if (kicked) invalidateDevelopmentBrowser(kicked);
       const socket = kicked?.socket;
       if (socket) invalidateSocket(socket);
       if (why === 'revoked') {
@@ -2258,7 +2306,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       clearInterval(heartbeat);
       clearInterval(trials);
       if (echoes) clearInterval(echoes);
-      for (const entry of registry.values()) entry.channel?.close('hub 正在关闭');
+      for (const entry of registry.values()) { invalidateDevelopmentBrowser(entry); entry.channel?.close('hub 正在关闭'); }
       for (const entry of registry.values()) entry.socket?.terminate();
       registry.clear();
       starts.clear();
