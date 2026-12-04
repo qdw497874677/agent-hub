@@ -53,7 +53,7 @@ function ancestry(rows, pid, ancestor) {
 const same = (a, b) => a && b && a.pid === b.pid && a.parent === b.parent && a.start === b.start && a.ns.join(',') === b.ns.join(',');
 const browserChildren = rows => [...rows.values()].filter(row => row.name === 'chromium' && row.ns.length === 2 && rows.get(row.parent)?.name === 'bwrap' && ancestry(rows, row.pid, process.pid));
 
-function verifyGeneration(first, second, info1, info2) {
+function verifyGeneration(first, second, info1, info2, anchor) {
   const browsers1 = browserChildren(first), browsers2 = browserChildren(second);
   if (browsers1.length !== 1 || browsers2.length !== 1 || !same(browsers1[0], browsers2[0])) throw Error('ambiguous browser generation');
   const browser = browsers1[0];
@@ -67,6 +67,8 @@ function verifyGeneration(first, second, info1, info2) {
   const types = info => info.processInfo.filter(x => x.type === 'browser');
   const b1 = types(info1), b2 = types(info2);
   if (b1.length !== 1 || b2.length !== 1 || b1[0].id !== b2[0].id || browser.ns.length !== 2 || browser.ns[1] !== b1[0].id) throw Error('browser pipe identity mismatch');
+  if (anchor.browser && !same(anchor.browser, browser)) throw Error('browser generation changed');
+  anchor.browser ??= browser;
   const renderers1 = info1.processInfo.filter(x => x.type === 'renderer').map(x => x.id).sort((a, b) => a - b);
   const renderers2 = info2.processInfo.filter(x => x.type === 'renderer').map(x => x.id).sort((a, b) => a - b);
   if (!renderers1.length || new Set(renderers1).size !== renderers1.length || renderers1.join(',') !== renderers2.join(',')) throw Error('unstable renderer generation');
@@ -78,6 +80,32 @@ function verifyGeneration(first, second, info1, info2) {
     const beforeChain = ancestry(first, row.pid, process.pid), afterChain = ancestry(second, row.pid, process.pid);
     if (!beforeChain || !afterChain || beforeChain.length !== afterChain.length || beforeChain.some((entry, i) => !same(entry, afterChain[i]))) throw Error('unstable ancestry');
   }
+}
+
+// Full independent pairs only. The browser identity is pinned even when a pair
+// fails solely because a renderer was created or exited during observation.
+export async function attestGeneration(browser, session, readProcesses = processes, timeoutMs = 1000) {
+  const anchor = {};
+  let expired = false;
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => { expired = true; reject(Error('unstable renderer generation')); }, timeoutMs); });
+  try {
+    return await Promise.race([timeout, (async () => {
+      while (!expired) {
+        const info1 = await session.send('SystemInfo.getProcessInfo');
+        const before = await readProcesses();
+        const info2 = await session.send('SystemInfo.getProcessInfo');
+        const after = await readProcesses();
+        if (expired) return;
+        if (!browser.isConnected()) throw Error('browser disconnected');
+        try { verifyGeneration(before, after, info1, info2, anchor); return; }
+        catch (error) {
+          if (error?.message !== 'unstable renderer generation') throw error;
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+      }
+    })()]);
+  } finally { expired = true; clearTimeout(timer); }
 }
 
 export async function launchAttestedChromium(chromium, options = {}) {
@@ -103,16 +131,14 @@ export async function launchAttestedChromium(chromium, options = {}) {
     // This is a browser-internal, request-free policy probe in the temporary
     // diagnostic context. Never visit the real development service here.
     let blocked = false;
-    try { await page.goto('data:text/html,<title>policy-check</title>'); }
-    catch (error) { blocked = String(error).includes('ERR_BLOCKED_BY_ADMINISTRATOR'); }
+    const policyPage = await context.newPage();
+    try {
+      try { await policyPage.goto('data:text/html,<title>policy-check</title>'); }
+      catch (error) { blocked = String(error).includes('ERR_BLOCKED_BY_ADMINISTRATOR'); }
+    } finally { await policyPage.close(); }
     if (!blocked) throw Error('managed navigation policy unavailable');
     session = await browser.newBrowserCDPSession();
-    const info1 = await session.send('SystemInfo.getProcessInfo');
-    const before = await processes();
-    const info2 = await session.send('SystemInfo.getProcessInfo');
-    const after = await processes();
-    if (!browser.isConnected()) throw Error('browser disconnected');
-    verifyGeneration(before, after, info1, info2);
+    await attestGeneration(browser, session);
     await session.detach(); session = undefined;
     await context.close(); context = undefined;
     if (!browser.isConnected()) throw Error('browser disconnected');
