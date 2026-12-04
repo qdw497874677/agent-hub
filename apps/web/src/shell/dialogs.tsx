@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { DialogShell, INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON } from './dialog-shell.tsx';
 import { projectKeys } from './query-keys.ts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, assetsApi, assetSetsApi, providersApi, type CanvasDto, type HubModelsDto, type SessionDto, type TaskDto, type WorkerInfoDto } from './api.ts';
+import { api, assetsApi, assetSetsApi, providersApi, type CanvasDto, type DeriveFirstPromptResult, type HubModelsDto, type SessionDto, type TaskDto, type WorkerInfoDto } from './api.ts';
 import {
   assetNote,
   assetSelectionKey,
@@ -126,6 +126,24 @@ export function withHubModels(
   return extra.length === 0 ? offered : { models: [...offered.models, ...extra], defaultModel: offered.defaultModel };
 }
 
+/** 草稿会话页（设计 04）读的启动状态：底部一行摘要 / 为什么还不能发 / 正在准备什么。 */
+export interface DraftLaunchState {
+  /** 选项齐了，可以发第一句 */
+  readonly ready: boolean;
+  /** 还不能发的原因（缺机器、缺目录、模型不可用…） */
+  readonly hint: string | null;
+  readonly pending: boolean;
+  /** 正在做的事（下载仓库 / 建目录 / 启动 agent） */
+  readonly busy: string | null;
+  readonly error: string | null;
+  readonly place: string;
+  readonly agent: string;
+}
+
+export interface DraftLaunchHandle {
+  start(firstPrompt: { text: string; clientMessageId: string }): void;
+}
+
 export function DeriveDialog({
   canvas,
   taskId,
@@ -133,7 +151,8 @@ export function DeriveDialog({
   initialWorktree = false,
   worktreePlansAvailable,
   onDone,
-  onDerived
+  onDerived,
+  inline
 }: {
   canvas: CanvasDto;
   taskId: string;
@@ -142,7 +161,16 @@ export function DeriveDialog({
   worktreePlansAvailable: boolean;
   onDone: () => void;
   /** 派生成功后调用；不传就和取消一样只关掉。 */
-  onDerived?: (session: SessionDto) => void;
+  onDerived?: (session: SessionDto & { firstPrompt?: DeriveFirstPromptResult }) => void;
+  /**
+   * 草稿会话页（设计 04）里内嵌：不套对话框，选项面板按 open 收起 / 展开；
+   * 状态经 onState 报给页面，第一句由页面经 handle.start 带进同一个 derive 请求。
+   */
+  inline?: {
+    open: boolean;
+    onState: (state: DraftLaunchState) => void;
+    handle: { current: DraftLaunchHandle | null };
+  };
 }) {
   const [agentId, setAgentId] = useState('');
   const [agentTouched, setAgentTouched] = useState(false);
@@ -316,7 +344,7 @@ export function DeriveDialog({
     }
   };
   const derive = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (first?: { text: string; clientMessageId: string }) => {
       // Read the latest query cache synchronously, before any workspace write:
       // a poll can settle after this render but before the click is handled.
       const currentWorkers = queryClient.getQueryData<readonly WorkerInfoDto[]>(['workers']) ?? workers.list;
@@ -430,7 +458,8 @@ export function DeriveDialog({
         ...(workspaceMode === null ? {} : { workspaceMode }),
         ...(assetIds === undefined ? {} : { assetIds }),
         ...(assetSetIds === undefined ? {} : { assetSetIds }),
-        ...(profileId ? { profileId } : {})
+        ...(profileId ? { profileId } : {}),
+        ...(first ? { firstPrompt: first } : {})
       });
     },
     onSettled: () => {
@@ -498,53 +527,31 @@ export function DeriveDialog({
     setAgentFocusSignal((value) => value + 1);
   };
 
-  return (
-    <DialogShell
-      title="开始会话"
-      onClose={onDone}
-      footer={
-        <div className="flex flex-col gap-1.5">
-          {/* 一行说清一件事：正在等什么 → 还缺什么 → 这次会开在哪。
-              进度行按点击那一刻的选项写，不跟着下拉框改口；没用 hover 也能看懂。 */}
-          {derive.isPending && busy !== null ? (
-            <p data-testid="derive-busy" aria-live="polite" className="text-meta text-secondary">
-              {busy.title}
-              <span className="text-tertiary"> · {busy.scope}</span>
-            </p>
-          ) : hint !== null || profileModelUnavailable ? (
-            <p data-testid="derive-start-hint" className="text-meta text-secondary">
-              {hint ?? '预设的模型在当前机器上不可用，换一个模型或预设'}
-            </p>
-          ) : (
-            <div data-testid="derive-review" className="flex flex-col gap-0.5">
-              <p className="truncate text-meta text-secondary" title={`${machineLabel} · ${workspaceSummary}`}>
-                {machineLabel} · {workspaceSummary}
-              </p>
-              <p className="truncate text-meta text-tertiary" title={`${agentLabel} · ${summaryModel}`}>
-                {agentLabel} · {summaryModel}
-              </p>
-            </div>
-          )}
-          <div className="flex justify-end gap-2">
-            <LaunchButton onClick={onDone}>
-              取消
-            </LaunchButton>
-            <LaunchButton primary disabled={hint !== null || manualModelUnavailable || profileModelUnavailable || derive.isPending || groupFailed || worktreeOpen} onClick={() => derive.mutate()}>
-              {derive.isPending ? (phase === 'starting' ? '启动中…' : '准备中…') : derive.error ? '重试' : '开始'}
-            </LaunchButton>
-          </div>
-        </div>
-      }
-    >
-        {/* 手机上抽屉顶端有个拖动条：留 4px，第一行不至于贴着它的边。 */}
+  const startBlocked = hint !== null || manualModelUnavailable || profileModelUnavailable || derive.isPending || groupFailed || worktreeOpen;
+  const launchState: DraftLaunchState = {
+    ready: !startBlocked,
+    hint: derive.isPending ? null : hint ?? (manualModelUnavailable ? '所选模型在当前机器/运行时不可用，请重新选择模型' : profileModelUnavailable ? '预设的模型在当前机器上不可用，换一个模型或预设' : groupFailed ? '组合工作目录还没准备好' : worktreeOpen ? '先完成 worktree 设置' : null),
+    pending: derive.isPending,
+    busy: derive.isPending ? (busy !== null ? `${busy.title} · ${busy.scope}` : phase === 'starting' ? '启动中…' : '准备中…') : null,
+    error: derive.error ? (derive.error as Error).message : null,
+    place: `${machineLabel} · ${workspaceSummary}`,
+    agent: `${agentLabel} · ${summaryModel}`
+  };
+  const launchKey = JSON.stringify(launchState);
+  const onInlineState = inline?.onState;
+  useEffect(() => { onInlineState?.(launchState); }, [launchKey, onInlineState]);
+  if (inline) inline.handle.current = { start: (first) => { if (!startBlocked) derive.mutate(first); } };
+
+  const panel = (
+        /* 手机上抽屉顶端有个拖动条：留 4px，第一行不至于贴着它的边。 */
         <div className="flex flex-col pt-1 md:pt-0">
-        <p className="mb-3 text-head text-primary max-md:hidden">开始会话</p>
+        {inline ? null : <p className="mb-3 text-head text-primary max-md:hidden">开始会话</p>}
         {/* 手机上先给一句「给哪条任务开」：机器、agent、模型在下面的选择区和底部复核行里，不在这里重复 */}
-        <section data-testid="derive-target" className="mb-3 max-md:order-2 md:hidden">
+        {inline ? null : <section data-testid="derive-target" className="mb-3 max-md:order-2 md:hidden">
           <p className="text-meta text-tertiary">为这条任务开一条新会话</p>
           <p className="mt-0.5 line-clamp-2 text-body text-primary">{taskTitle}</p>
           <p className="mt-0.5 truncate text-meta text-tertiary">{canvas.project.name}</p>
-        </section>
+        </section>}
         <div data-testid="derive-workspace-region" className="mb-3 min-w-0 rounded-control border border-hair bg-panel p-3 max-md:order-5 pointer-coarse:[&_button]:min-h-[44px] pointer-coarse:[&_summary]:min-h-[44px] pointer-coarse:[&_select]:min-h-[44px]">
           <h2 className="mb-2 text-sub font-semibold text-primary">工作位置</h2>
           {agentId === '' ? (
@@ -904,6 +911,53 @@ export function DeriveDialog({
         ) : null}
         {profilesOpen ? <AgentProfilesDialog agents={canvas.agents} onClose={() => setProfilesOpen(false)} /> : null}
         </div>
+  );
+  if (inline) {
+    return (
+      <section data-testid="draft-launch-options" aria-label="新会话选项" hidden={!inline.open} className="min-h-0 overflow-y-auto">
+        {panel}
+      </section>
+    );
+  }
+  return (
+    <DialogShell
+      title="开始会话"
+      onClose={onDone}
+      footer={
+        <div className="flex flex-col gap-1.5">
+          {/* 一行说清一件事：正在等什么 → 还缺什么 → 这次会开在哪。
+              进度行按点击那一刻的选项写，不跟着下拉框改口；没用 hover 也能看懂。 */}
+          {derive.isPending && busy !== null ? (
+            <p data-testid="derive-busy" aria-live="polite" className="text-meta text-secondary">
+              {busy.title}
+              <span className="text-tertiary"> · {busy.scope}</span>
+            </p>
+          ) : hint !== null || profileModelUnavailable ? (
+            <p data-testid="derive-start-hint" className="text-meta text-secondary">
+              {hint ?? '预设的模型在当前机器上不可用，换一个模型或预设'}
+            </p>
+          ) : (
+            <div data-testid="derive-review" className="flex flex-col gap-0.5">
+              <p className="truncate text-meta text-secondary" title={`${machineLabel} · ${workspaceSummary}`}>
+                {machineLabel} · {workspaceSummary}
+              </p>
+              <p className="truncate text-meta text-tertiary" title={`${agentLabel} · ${summaryModel}`}>
+                {agentLabel} · {summaryModel}
+              </p>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <LaunchButton onClick={onDone}>
+              取消
+            </LaunchButton>
+            <LaunchButton primary disabled={hint !== null || manualModelUnavailable || profileModelUnavailable || derive.isPending || groupFailed || worktreeOpen} onClick={() => derive.mutate()}>
+              {derive.isPending ? (phase === 'starting' ? '启动中…' : '准备中…') : derive.error ? '重试' : '开始'}
+            </LaunchButton>
+          </div>
+        </div>
+      }
+    >
+      {panel}
     </DialogShell>
   );
 }

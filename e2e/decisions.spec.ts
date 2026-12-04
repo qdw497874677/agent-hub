@@ -36,6 +36,8 @@ for (const width of [1280, 390]) {
         const { project, session, post } = await seed(page, baseURL!, dir, `预选目录 ${width}`);
         expect(session.workspaceId).toBeTruthy();
         const next = await post('/api/tasks', { projectId: project.id, title: '下一件事' }) as { id: string };
+        // 设计 04 后侧栏入口默认进草稿会话页（draft-session.spec 覆盖预选）；这里用迁移开关测弹框。
+        await page.addInitScript(() => localStorage.setItem('agent-hub.launchDialog', '1'));
         await page.goto(`/#/p/${project.id}/canvas`);
         if (width < 600) {
           await page.getByRole('button', { name: '打开侧栏' }).click();

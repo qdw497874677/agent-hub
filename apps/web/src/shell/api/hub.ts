@@ -51,6 +51,8 @@ import type {
 } from './sessions.ts';
 import type { CleanupPolicyDto, CleanupRecordsDto } from './workspaces.ts';
 
+/** derive 带 firstPrompt 时的回执（设计 04）：失败时会话已建好，草稿留给用户接着发。 */
+export type DeriveFirstPromptResult = { ok: true; seq: number; deliveryId: string | null } | { ok: false; message: string };
 export interface WorkdirTerminal { id: string; title: string; state: 'pending' | 'running' | 'closing' | 'ended'; createdAt: number }
 
 import type { BotContainer } from '../bot-container.ts';
@@ -257,7 +259,7 @@ export const api = {
     ),
   appendTaskLog: (taskId: string, input: { body: string }) =>
     post<{ entry: WorkLogEntryDto; task: TaskDto }>(`/api/tasks/${taskId}/log`, input),
-  derive: (input: DeriveSessionRequest) => post<SessionDto>('/api/sessions/derive', input),
+  derive: (input: DeriveSessionRequest) => post<SessionDto & { firstPrompt?: DeriveFirstPromptResult }>('/api/sessions/derive', input),
   agentProfiles: () => call<AgentProfileDto[]>('/api/agent-profiles'),
   createAgentProfile: (input: AgentProfileInput) => post<AgentProfileDto>('/api/agent-profiles', input),
   updateAgentProfile: (id: string, input: AgentProfileInput) =>

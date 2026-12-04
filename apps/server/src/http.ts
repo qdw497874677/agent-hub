@@ -1123,7 +1123,7 @@ export function createApp(options: AppOptions): Hono {
     if (!input.ok) return input.response;
     const actor = subjectOf(c);
     // workspaceMode 是「现建一个临时工作空间」的档位；指定了 workspaceId 就用指定那个。
-    const { workspaceMode, handle, linkWith, repoId, ...derive } = input.value;
+    const { workspaceMode, handle, linkWith, repoId, firstPrompt, ...derive } = input.value;
     const extras = { handle, linkWith };
     const linkIds = await checkStartExtras(deps, options.messaging?.messages, derive.taskId, extras, actor);
     if (!linkIds.ok) return fail(c, linkIds.error);
@@ -1172,6 +1172,22 @@ export function createApp(options: AppOptions): Hono {
       await recordSessionAction(deps, options.activity, c, actor, 'session.start', result.value.id, '');
       await noteProvenance(deps, options.activity, c, actor, result.value, viaOfClient(c));
       await applyStartExtras(deps, options.messaging?.bus, result.value, extras, linkIds.value, principalOf(c)?.user.id ?? null);
+      if (firstPrompt) {
+        // 草稿会话的第一句（设计 04）：和建会话同一个请求，记进 journal + 送达队列后才回 201。
+        // 这一步失败时会话已经建好：回 201 并带上原因，客户端把草稿留在输入框里接着发。
+        const sender = principalOf(c);
+        const sent = await promptSessionUseCase(deps, {
+          sessionId: result.value.id,
+          text: firstPrompt.text,
+          ...authorOf(sender),
+          ...(sender === null ? {} : { promptActor: sender.via ? 'token' : 'account' }),
+          ...(firstPrompt.clientMessageId !== undefined ? { clientMessageId: firstPrompt.clientMessageId } : {})
+        });
+        const first = sent.ok
+          ? { ok: true as const, seq: sent.value.seq, deliveryId: sent.value.deliveryId }
+          : { ok: false as const, message: sent.error.message };
+        return c.json({ ...result.value, firstPrompt: first }, 201);
+      }
     }
     return result.ok ? c.json(result.value, 201) : fail(c, result.error);
   });

@@ -798,6 +798,38 @@ test('Host：空 Host 的普通请求也 403（不泄露页面）；合法 Host 
   assert.equal(ok.status, 200);
 });
 
+test('derive 带 firstPrompt：建会话的同一个请求里记下第一句并排进送达队列；空的 400 且不建会话', async () => {
+  const deliveries = inMemoryDeliveries();
+  const { deps, call } = harness(null, undefined, deliveries);
+  (deps.agents as ReturnType<typeof createLiveCatalog>).upsert('w1', [agentToDto(descriptor)]);
+  const project = await call('/api/projects', { method: 'POST', body: JSON.stringify({ name: 'demo', rootPath: '/tmp/demo' }) });
+  const task = await call('/api/tasks', { method: 'POST', body: JSON.stringify({ projectId: (project.body as { id: string }).id, title: 't' }) });
+  const taskId = (task.body as { id: string }).id;
+  const before = (await deps.sessions.listAll()).length;
+  const empty = await call('/api/sessions/derive', { method: 'POST', body: JSON.stringify({ taskId, agentId: 'fake', model: 'fake-1', firstPrompt: { text: '   ' } }) });
+  assert.equal(empty.status, 400, JSON.stringify(empty.body));
+  assert.equal((await deps.sessions.listAll()).length, before, '校验失败不建会话');
+
+  const derived = await call('/api/sessions/derive', {
+    method: 'POST',
+    body: JSON.stringify({ taskId, agentId: 'fake', model: 'fake-1', firstPrompt: { text: '先把登录页做出来', clientMessageId: 'draft-1' } })
+  });
+  assert.equal(derived.status, 201, JSON.stringify(derived.body));
+  const value = derived.body as { id: string; firstPrompt: { ok: true; seq: number; deliveryId: string } };
+  assert.equal(value.firstPrompt.ok, true);
+  assert.ok(value.firstPrompt.deliveryId);
+  const entries = (await call(`/api/sessions/${value.id}/events`)).body as JournalEntry[];
+  const prompts = entries.filter((entry) => entry.event.kind === 'prompt');
+  assert.equal(prompts.length, 1);
+  assert.ok(prompts[0]!.seq === value.firstPrompt.seq && prompts[0]!.event.kind === 'prompt' && prompts[0]!.event.text === '先把登录页做出来' && prompts[0]!.event.clientMessageId === 'draft-1');
+  assert.equal((await deliveries.byId(value.firstPrompt.deliveryId))?.seq, value.firstPrompt.seq);
+
+  // 不带 firstPrompt：旧行为，不回这个字段
+  const plain = await call('/api/sessions/derive', { method: 'POST', body: JSON.stringify({ taskId, agentId: 'fake', model: 'fake-1' }) });
+  assert.equal(plain.status, 201);
+  assert.equal('firstPrompt' in (plain.body as object), false);
+});
+
 test('排队消息：edit 原位替换、已发出 409；promote 只给队首、要显式 interrupt，并中断当前回合', async () => {
   const deliveries = inMemoryDeliveries();
   const { deps, call, dispatched } = harness(null, undefined, deliveries);
