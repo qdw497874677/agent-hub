@@ -29,6 +29,7 @@ export const WORKER_CAPABILITY_SESSION_START_READY = 'session_start_ready';
 /** Ready reports can carry a native ref from the exact runtime object (not every runtime supplies one). */
 export const WORKER_CAPABILITY_SESSION_START_NATIVE_REF = 'session_start_native_ref';
 export const WORKER_CAPABILITY_MODEL_RESUME_V1 = 'model_resume_v1';
+export const WORKER_CAPABILITY_OPENCODE_RELAY_CATALOG_V1 = 'opencode_relay_catalog_v1';
 export const WORKER_CAPABILITY_MODEL_REVERIFY_V1 = 'model_reverify_v1';
 export const WORKER_CAPABILITY_MODEL_REVERIFY_V2 = 'model_reverify_v2';
 export const WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1 = 'model_live_inspect_v1';
@@ -193,7 +194,8 @@ export const workerOptionReceiptSchema = z.object({
   type: z.literal('option_receipt'), sessionId: id,
   requestId: z.string().min(1).max(128), optionId: z.string().min(1),
   outcome: z.enum(['applied', 'rejected', 'unknown']),
-  options: z.array(runtimeOptionSchema).optional()
+  options: z.array(runtimeOptionSchema).optional(),
+  modelAttestation: z.object({ startAttemptId: z.string().min(1).max(128), agentSessionRef: branchAgentSessionRefSchema, modelCurrent: sessionStartModelCurrentSchema }).optional()
 });
 
 /**
@@ -454,6 +456,15 @@ export const providerModelsSchema = z
   .array(z.object({ id: z.string(), name: z.string().optional(), contextWindow: z.number().optional(), maxTokens: z.number().optional(), extra: z.record(z.string(), z.unknown()).optional() }))
   .max(100);
 
+const relayDescriptorSchema = z.object({
+  slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/),
+  name: z.string().max(80),
+  protocol: z.enum(['openai-chat', 'openai-responses', 'anthropic']),
+  // Catalog metadata is registration-only; arbitrary request extras can hide secrets
+  // and belong to the Hub's per-request authorization and forwarding path.
+  models: z.array(z.object({ id: z.string(), name: z.string().optional(), contextWindow: z.number().optional(), maxTokens: z.number().optional() }).strict()).max(100)
+}).strict();
+
 export const startSessionCommandSchema = z.object({
   kind: z.literal('start_session'),
   sessionId: id,
@@ -501,8 +512,10 @@ export const startSessionCommandSchema = z.object({
       baseUrl: z.string().min(1).max(2000),
       apiKey: z.string().min(1).max(4096),
       models: providerModelsSchema,
-      via: z.enum(['direct', 'hub'])
+      via: z.enum(['direct', 'hub']),
+      relayCatalog: z.array(relayDescriptorSchema).max(100).optional()
     })
+    .refine((p) => p.relayCatalog === undefined || (p.via === 'hub' && /^[a-z0-9][a-z0-9-]{0,30}$/.test(p.slug) && new Set([p.slug, ...p.relayCatalog.map((item) => item.slug)]).size === p.relayCatalog.length + 1))
     .optional()
 });
 

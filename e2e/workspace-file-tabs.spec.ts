@@ -5,6 +5,7 @@ import { expect, test } from '@playwright/test';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
 import { openSessionTool } from './session-tools.ts';
+import { expectDraft } from './composer-draft.ts';
 
 for (const width of [390, 1440]) {
   test.describe(`工作区文件标签 ${width}px`, () => {
@@ -62,7 +63,7 @@ for (const width of [390, 1440]) {
           }
           if (line === 70) await page.screenshot({ path: info.outputPath(`workspace-file-${width}.png`) });
           await back.click();
-          await expect(draft).toHaveValue('只阅读，不发送这条草稿');
+          await expectDraft(draft, '只阅读，不发送这条草稿');
         }
         // Nothing is read on consent denial, and switching away must forget prior consent.
         await log.getByRole('button', { name: '受保护的配置' }).click();
@@ -92,10 +93,10 @@ for (const width of [390, 1440]) {
         const persisted = await page.evaluate(() => Object.entries(localStorage).filter(([k]) => k.startsWith('agent-hub.session-document-tabs:')));
         expect(JSON.stringify(persisted)).not.toContain('src/readme.md');
         await back.click();
-        await expect(draft).toHaveValue('只阅读，不发送这条草稿');
+        await expectDraft(draft, '只阅读，不发送这条草稿');
         // Per-account drafts are deliberately in-memory only, not durable across reload.
         await page.reload();
-        await expect(draft).toHaveValue('');
+        await expectDraft(draft, '');
         await expect(page.getByTestId('session-tab-trigger').filter({ visible: true })).toHaveAccessibleName(/共 1 个/);
         await openSessionTool(page, 'files');
         const treePanel = page.getByTestId('files-panel-files');

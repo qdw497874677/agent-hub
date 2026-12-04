@@ -134,6 +134,7 @@ export function CoordinatorDialog({
             id="coordinator-model"
             className={`mb-3 ${INPUT}`}
             scope={agentId}
+            favoriteAgentId={agent?.id}
             value={model}
             disabled={offered.models.length === 0}
             onChange={setModel}

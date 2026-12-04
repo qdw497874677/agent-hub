@@ -298,7 +298,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         return send({ id: msg.id, result: { stopReason: 'end_turn' } });
       }
       // 门控（e2e #269 排序）：见文件头 --gate-dir 说明。
-      const gated = GATE_DIR ? all.match(/please-(hold|mark):([\w.-]+)/) : null;
+      const gated = GATE_DIR ? all.match(/please-(hold|mark|quiet):([\w.-]+)/) : null;
       if (GATE_DIR && gated) {
         const [, how, key] = gated;
         const sessionId = msg.params.sessionId;
@@ -310,16 +310,17 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           return send({ id: msg.id, result: { stopReason: 'end_turn' } });
         }
         cancelledSessions.delete(sessionId); // 上一轮之前遗留的中断不算这一轮的
-        say(sessionId, `hold:${key} 开始`);
-        const goFile = join(GATE_DIR, `hold-${key}.go`);
+        // quiet lets the browser inspect an admitted turn before its first visible chunk.
+        if (how !== 'quiet') say(sessionId, `hold:${key} 开始`);
+        const goFile = join(GATE_DIR, `${how}-${key}.go`);
         const deadline = Date.now() + 120_000;
         const wait = () => {
           if (cancelledSessions.delete(sessionId)) {
-            say(sessionId, `hold:${key} 已中断`);
+            say(sessionId, `${how}:${key} 已中断`);
             return send({ id: msg.id, result: { stopReason: 'cancelled' } });
           }
           if (existsSync(goFile)) {
-            say(sessionId, `hold:${key} 放行`);
+            say(sessionId, `${how}:${key} 放行`);
             return send({ id: msg.id, result: { stopReason: 'end_turn' } });
           }
           if (Date.now() > deadline) {

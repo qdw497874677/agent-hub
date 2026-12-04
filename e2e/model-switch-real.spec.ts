@@ -11,6 +11,8 @@ test('real Hub and Worker change OpenCode model sources only after exact resume 
   const root = mkdtempSync(join(tmpdir(), 'ah-model-resume-'));
   const gate = join(root, 'resume');
   const ref = 'same-native-opencode';
+  const providerIds: string[] = [];
+  let headers: { origin: string; 'x-hub-csrf': string } | undefined;
   const readLines = (name: string) => {
     const path = `${gate}.${name}`;
     return existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n') : [];
@@ -20,7 +22,7 @@ test('real Hub and Worker change OpenCode model sources only after exact resume 
     const origin = baseURL!;
     const workerId = await ensureFakeWorker(page, origin, 'opencode', { agentArgs: ['--session-ref', ref, '--model-resume-gate', gate] });
     const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'hub_csrf')?.value ?? '';
-    const headers = { origin, 'x-hub-csrf': csrf };
+    headers = { origin, 'x-hub-csrf': csrf };
     const request = (url: string, data: unknown) => page.request.post(url, { data, headers });
     const post = async <T>(url: string, data: unknown): Promise<T> => {
       const response = await request(url, data);
@@ -35,10 +37,11 @@ test('real Hub and Worker change OpenCode model sources only after exact resume 
     const slug = `test-${randomUUID().slice(0, 8)}`;
     const hubModel = `hub-${slug}/model`;
     const nativeModel = 'fake/m2';
-    await post('/api/providers', {
+    const provider = await post<{ id: string }>('/api/providers', {
       slug, name: 'Isolated model source', scope: 'hub', protocol: 'openai-chat',
       baseUrl: 'http://127.0.0.1:1/v1', models: [{ id: 'model' }], routing: 'hub', apiKey: 'fixture-key'
     });
+    providerIds.push(provider.id);
     const project = await post<{ id: string }>('/api/projects', { name: slug, rootPath: root, workerId });
     const task = await post<{ id: string }>('/api/tasks', { projectId: project.id, title: slug });
     const { id } = await post<{ id: string }>('/api/sessions/derive', { taskId: task.id, agentId: 'opencode', model: hubModel });
@@ -86,15 +89,31 @@ test('real Hub and Worker change OpenCode model sources only after exact resume 
     };
     await transition(1, hubModel, nativeModel, [], { model: nativeModel });
     await effective(nativeModel, [hubModel]);
-    await transition(2, nativeModel, hubModel, [hubModel], { model: hubModel });
+    // A strict restart into a Hub provider also starts a real new catalog generation.
+    // Only its independent modern ready evidence can enable a subsequent relay hot switch.
+    const peer = `hub-peer-${slug}/model`;
+    const secondary = await post<{ id: string }>('/api/providers', {
+      slug: `peer-${slug}`, name: 'Second isolated model source', scope: 'hub', protocol: 'openai-chat',
+      baseUrl: 'http://127.0.0.1:1/v1', models: [{ id: 'model' }], routing: 'hub', apiKey: 'second-fixture-key'
+    });
+    providerIds.push(secondary.id);
+    await transition(2, nativeModel, hubModel, [hubModel, peer], { model: hubModel });
+    await expect.poll(state).toMatchObject({ state: 'available', hotSource: hubModel, hotModels: expect.arrayContaining([peer]) });
     await transition(3, hubModel, nativeModel, [], { model: nativeModel }, true);
     expect((await request(`${session}/prompt`, { text: 'must not enqueue while unknown' })).ok()).toBe(false);
-    await transition(4, hubModel, hubModel, [hubModel], { restore: true });
+    await transition(4, hubModel, hubModel, [hubModel, peer], { restore: true });
     await effective(hubModel, [hubModel, nativeModel]);
     expect((await read<{ sessions: Row[] }>(`/api/projects/${project.id}/canvas`)).sessions.map((row) => row.id)).toEqual([id]);
     expect(readLines('requested')).toEqual([nativeModel, hubModel, nativeModel, hubModel]);
   } finally {
-    stopFakeWorker();
-    rmSync(root, { recursive: true, force: true });
+    try {
+      for (const providerId of providerIds) {
+        const response = await page.request.delete(`/api/providers/${encodeURIComponent(providerId)}`, { headers });
+        expect(response.ok(), `provider cleanup: ${response.status()} ${await response.text()}`).toBe(true);
+      }
+    } finally {
+      stopFakeWorker();
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
