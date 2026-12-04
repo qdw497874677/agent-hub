@@ -4,12 +4,13 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { asSessionId, asTaskId } from '@agent-hub/domain';
+import { asSessionId, asTaskId, modelsOf } from '@agent-hub/domain';
 import type { PromptInput, RuntimeSession, SessionEvent, StartSpec } from '@agent-hub/domain';
 import { hermesAcpOptionValue } from './hermes-acp.ts';
 import { createAcpRuntime } from './acp-runtime.ts';
 import type { AcpAgentConfig } from './config.ts';
 import { opencodeCodec } from './codecs/opencode.ts';
+import { opencodeProviderLaunch } from './opencode-provider.ts';
 
 const FAKE = fileURLToPath(new URL('../test-fixtures/fake-agent.mjs', import.meta.url));
 
@@ -208,6 +209,26 @@ test('OpenCode strict model resume requires a fresh exact ACP model response on 
       assert.equal(started.value.nativeSessionRef?.(), 'original');
       assert.equal(started.value.options().find((option) => option.id === 'model')?.current, 'native/new');
     });
+  }
+});
+
+test('opt-in fake reports all injected catalog models and really switches between providers', async (t) => {
+  const workspace = await spec(t);
+  const gate = join(workspace.workspaceRoot, 'resume-gate');
+  const runtime = createAcpRuntime({ id: 'opencode', label: 'Fake OpenCode', command: process.execPath,
+    args: [FAKE, '--model-resume-gate', gate], codec: opencodeCodec,
+    providerLaunch: opencodeProviderLaunch(process.execPath, async () => 'v1') });
+  const started = await runtime.start({ ...workspace, provider: { slug: 'main', name: 'Main', protocol: 'openai-chat',
+    baseUrl: 'http://127.0.0.1:1234/r/fake', token: 'not-a-real-key', models: [{ id: 'same' }, { id: 'other' }],
+    relayCatalog: [{ slug: 'alt', name: 'Alt', protocol: 'anthropic', models: [{ id: 'same' }] }] } });
+  assert.ok(started.ok);
+  t.after(() => started.value.dispose());
+  const model = () => started.value.options().find((option) => option.id === 'model');
+  assert.deepEqual(modelsOf(started.value.options()), ['fake/m1', 'fake/m2', 'hub-main/same', 'hub-main/other', 'hub-alt/same']);
+  for (const target of ['hub-main/same', 'hub-alt/same', 'fake/m2']) {
+    const changed = await started.value.changeOption('model', target);
+    assert.ok(changed.ok);
+    assert.equal(model()?.current, target);
   }
 });
 

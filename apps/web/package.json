@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "prebuild": "cd ../.. && node integrations/t3-browser/viewer/build.mjs && node integrations/t3-browser/host/provision.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json"
@@ -14,6 +15,13 @@
     "@base-ui/react": "1.9.0",
     "@fontsource-variable/inter": "^5.3.0",
     "@tanstack/react-query": "^5.90.2",
+    "@tiptap/core": "^3.35.1",
+    "@tiptap/extension-bold": "^3.35.1",
+    "@tiptap/extension-italic": "^3.35.1",
+    "@tiptap/extensions": "^3.35.1",
+    "@tiptap/pm": "^3.35.1",
+    "@tiptap/react": "^3.35.1",
+    "@tiptap/starter-kit": "^3.35.1",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "@xyflow/react": "^12.11.6",

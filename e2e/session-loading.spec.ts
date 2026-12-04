@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { test, expect } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { e2eWorkerPath } from './isolation.ts';
+import { expectDraft } from './composer-draft.ts';
 
 const FAKE = resolve('packages/adapters/acp/test-fixtures/fake-agent.mjs');
 const deferred = () => {
@@ -26,7 +27,7 @@ for (const width of [1280, 390]) {
           super(url, init);
           window.addEventListener('test-stream-pause', this.pause);
           window.addEventListener('test-stream-resume', this.resume);
-          this.addEventListener('open', () => { document.documentElement.dataset.liveStreamOpened = 'true'; });
+          this.addEventListener('open', () => { document.documentElement.dataset.liveStreamOpened = 'true'; document.documentElement.dataset.liveStreamOpens = String(Number(document.documentElement.dataset.liveStreamOpens ?? 0) + 1); });
           this.addEventListener('frame', (message) => {
             if (this.paused) { message.stopImmediatePropagation(); return; }
             const frame = JSON.parse((message as MessageEvent<string>).data) as { event?: { kind: string; text?: string } };
@@ -191,17 +192,17 @@ for (const width of [1280, 390]) {
         await page.getByTestId('shell-panel-more').getByRole('button', { name: '工作台', exact: true }).click();
       } else await page.getByTestId('shell-workbench').click();
       await expect(page).toHaveURL(new RegExp(`#/p/${project.id}/focus/${session.id}$`));
-      await expect(composer).toHaveValue('回执期间写的草稿');
+      await expectDraft(composer, '回执期间写的草稿');
       await expect(page.getByRole('button', { name: /^(发送|排队发送|发送中.*)$/ })).toBeDisabled();
       ackGate.release();
       await expect(history).toContainText('正在读取会话记录');
-      await expect(composer).toHaveValue('回执期间写的草稿');
+      await expectDraft(composer, '回执期间写的草稿');
       historyGate.release();
       await expect(history).toHaveCount(0);
       await expect(log.getByText(oldText, { exact: true })).toHaveCount(1);
       await expect(log.getByText('实时到达的新消息', { exact: true })).toHaveCount(1);
       await expect(page.getByRole('button', { name: /^(发送|排队发送)$/ })).toBeEnabled();
-      await expect(composer).toHaveValue('回执期间写的草稿');
+      await expectDraft(composer, '回执期间写的草稿');
       expect(continuations).toBe(0);
       await expect(page).toHaveURL(new RegExp(`#/p/${project.id}/focus/${session.id}$`));
 
@@ -230,7 +231,7 @@ for (const width of [1280, 390]) {
       await expect(log.getByText(missedText, { exact: true })).toHaveCount(0);
       syncGate.release();
       await expect(sync).toHaveAttribute('data-state', 'stale');
-      await expect(composer).toHaveValue('回执期间写的草稿');
+      await expectDraft(composer, '回执期间写的草稿');
       failSync = false;
       await sync.getByRole('button', { name: '重试' }).click();
       await expect(log.getByText(missedText, { exact: true })).toHaveCount(1);
@@ -259,13 +260,37 @@ for (const width of [1280, 390]) {
         await route.continue();
       });
       await page.evaluate(() => window.dispatchEvent(new Event('test-stream-pause')));
-      await expect(sync).toHaveAttribute('data-state', 'stale');
+      await expect(sync).toHaveCount(0);
+      await expect(page.getByTestId('stream-status')).toHaveCount(0);
       expect(await position()).toEqual(beforeSync);
       await page.evaluate(() => window.dispatchEvent(new Event('test-stream-resume')));
       await expect(sync).toHaveAttribute('data-state', 'syncing');
       expect(await position()).toEqual(beforeSync);
       quietGate.release();
       await expect(sync).toHaveCount(0);
+      expect(await position()).toEqual(beforeSync);
+
+      // 长断流只有一个连接入口；手动重开流后仍需等只读补齐。
+      const manualGate = deferred(); releases.push(manualGate.release);
+      await page.route((url) => url.pathname === `/api/sessions/${session.id}/events` && url.searchParams.has('after'), async (route) => {
+        await manualGate.promise;
+        await route.continue();
+      });
+      const opens = Number(await page.locator('html').getAttribute('data-live-stream-opens'));
+      await page.evaluate(() => window.dispatchEvent(new Event('test-stream-pause')));
+      await expect(page.getByTestId('stream-status')).toHaveCount(0);
+      const streamStatus = page.getByTestId('stream-status');
+      await expect(streamStatus).toContainText('实时连接未就绪');
+      await expect(sync).toHaveCount(0);
+      expect(await position()).toEqual(beforeSync);
+      await streamStatus.getByRole('button', { name: '立即重连' }).click();
+      await expect.poll(async () => Number(await page.locator('html').getAttribute('data-live-stream-opens'))).toBeGreaterThan(opens);
+      await expect(streamStatus).toHaveCount(0);
+      await expect(sync).toHaveAttribute('data-state', 'syncing');
+      await expectDraft(composer, '回执期间写的草稿');
+      manualGate.release();
+      await expect(sync).toHaveCount(0);
+      await expect(log.getByText(missedText, { exact: true })).toHaveCount(1);
       expect(await position()).toEqual(beforeSync);
     } finally {
       for (const release of releases) release();

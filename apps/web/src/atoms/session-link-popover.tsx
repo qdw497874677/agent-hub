@@ -180,7 +180,7 @@ export function SessionLinkChip({
                 // 首帧只用来量高度，量完立刻可见。
                 visibility: pos ? 'visible' : 'hidden'
               }}
-              className="fixed z-50 flex flex-col gap-1.5 overflow-y-auto overscroll-contain rounded-lg border border-border bg-overlay p-3 shadow-overlay"
+              className="fixed z-50 flex flex-col gap-1.5 overflow-y-auto overscroll-contain rounded-lg border border-border glass-overlay pop-in p-3 shadow-overlay"
             >
               <div className="flex items-start gap-1">
                 <p className="min-w-0 flex-1 truncate pt-1 pr-1 text-body text-primary" title={info.name}>

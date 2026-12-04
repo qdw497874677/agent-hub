@@ -5,6 +5,7 @@ import { test, expect } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { boxOf, expectNoHorizontalOverflow, expectNoOverlap, expectTouchTarget } from './hitbox.ts';
+import { expectDraft } from './composer-draft.ts';
 
 /**
  * 首页待办整条正文（含状态标签）是同一个入口。会话保留待答状态和提问卡，
@@ -96,7 +97,7 @@ test('待办状态标签即入口：进入会话回复后不再挂着等回答',
     await composer.evaluate((element) => (element as HTMLTextAreaElement).blur());
     await composer.click();
     await expect(composer).toBeFocused();
-    await expect(composer).toHaveValue('先写一半');
+    await expectDraft(composer, '先写一半');
     expect((await readAttention()).items.some((item) => item.sessionId === ids.answer)).toBe(true);
     await expect(page.getByRole('log', { name: '会话记录' }).getByText('先写一半')).toHaveCount(0);
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/03-composer-focused-390.png` });
@@ -104,7 +105,7 @@ test('待办状态标签即入口：进入会话回复后不再挂着等回答',
     // 真实发送按钮，不用键盘快捷键替身。
     await composer.fill('就用 A，谢谢');
     await page.getByRole('button', { name: '发送', exact: true }).click();
-    await expect(composer).toHaveValue('');
+    await expectDraft(composer, '');
     await expect.poll(async () => (await readAttention()).items.some((item) => item.sessionId === ids.answer), {
       timeout: 60_000
     }).toBe(false);

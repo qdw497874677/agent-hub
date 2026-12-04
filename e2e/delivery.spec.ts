@@ -101,36 +101,42 @@ test('送达状态：离线排队 / 撤回 / 重连后送达', async ({ page, ba
     const third = await say('离线时发的第三句');
     const notes = page.getByTestId('delivery-note');
     await expect(page.getByTestId('session-startup-status')).toHaveAttribute('data-state', 'offline');
-    await expect(notes).toHaveCount(2);
-    await expect(notes.nth(0)).toContainText('已排队 · 等待机器上线');
-    await expect(notes.nth(1)).toContainText('已排队 · 前面还有消息');
-    await expect(notes.getByRole('button', { name: '立即重试' })).toHaveCount(0);
+    // 设计 01：离线排队的消息在输入框上方那一摞里，时间线里不画；原因写在折叠条上。
+    const stack = page.getByTestId('queued-stack');
+    const items = stack.getByTestId('queued-item');
+    await expect(items).toHaveCount(2);
+    await expect(items.nth(0)).toContainText('离线时发的第二句');
+    await expect(items.nth(1)).toContainText('离线时发的第三句');
+    await expect(page.getByTestId('queued-stack-note')).toContainText('等待机器上线');
+    await expect(notes).toHaveCount(0);
+    await expect(log.getByText('离线时发的第二句')).toHaveCount(0);
+    await expect(log.getByText('离线时发的第三句')).toHaveCount(0);
     const pending = await deliveries();
     expect(pending.filter((row) => row.state === 'queued').map((row) => row.attempt)).toEqual([0, 0]);
-    // 排队的消息留在时间线原位（不再有独立排队区），靠状态字认出来
-    await expect(log.getByText('离线时发的第二句')).toBeVisible();
-    await expect(log.getByText('离线时发的第三句')).toBeVisible();
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/delivery-pending-1280.png` });
     await page.setViewportSize({ width: 390, height: 844 });
-    // 每条排队消息都保留自己的撤回入口，桌面和手机一样。
-    await expect(notes.getByRole('button', { name: '撤回' })).toHaveCount(2);
-    await expect(notes.nth(0)).toContainText('已排队 · 等待机器上线');
-    await expect(notes.nth(1)).toContainText('已排队 · 前面还有消息');
+    // 手机上默认收起：展开后每条都有自己的撤回入口
+    await expect(page.getByTestId('queued-stack-toggle')).toContainText('排队中 2 条');
+    if ((await page.getByTestId('queued-stack-toggle').getAttribute('aria-expanded')) !== 'true') await page.getByTestId('queued-stack-toggle').click();
+    await expect(items.getByTestId('queued-remove')).toHaveCount(2);
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/delivery-pending-390.png` });
     await page.setViewportSize({ width: 1280, height: 800 });
 
-    // 撤回第二句：标「已撤回」，第三句顶上来
-    await notes.nth(0).getByRole('button', { name: '撤回' }).click();
-    await expect(notes.nth(0)).toHaveText('已撤回 · 没有发给 agent');
-    await expect(notes.nth(1)).toContainText('已排队 · 等待机器上线');
+    // 撤回第二句：从那一摞里消失（时间线里也没有），第三句顶上来
+    await items.nth(0).getByTestId('queued-remove').click();
+    await expect(items).toHaveCount(1);
+    await expect(items.nth(0)).toContainText('离线时发的第三句');
+    await expect(page.getByTestId('queued-stack-note')).toContainText('等待机器上线');
     await expect.poll(async () => (await deliveries()).find((row) => row.id === second.deliveryId)?.state).toBe('cancelled');
+    await expect(log.getByText('离线时发的第二句')).toHaveCount(0);
 
-    // Worker 回来：第三句送达，气泡下只剩「已撤回」
+    // Worker 回来：第三句送达，作为普通消息出现在时间线；那一摞消失
     worker = start();
     await online(true);
     await waitDelivered(third.deliveryId);
-    await expect(notes).toHaveCount(1, { timeout: 90_000 });
-    await expect(notes.first()).toHaveText('已撤回 · 没有发给 agent');
+    await expect(stack).toHaveCount(0, { timeout: 90_000 });
+    await expect(log.getByText('离线时发的第三句')).toBeVisible();
+    await expect(notes).toHaveCount(0);
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/delivery-done-1280.png` });
   } finally {
     worker?.kill();
@@ -213,13 +219,12 @@ test('排序：A 还在跑时 B 只排队，A 真的结束后 B 才进运行时'
     await page.goto(`/#/p/${project.id}/focus/${session.id}`);
     const log = page.getByRole('log', { name: '会话记录' });
     await expect(log.getByText('hold:a 开始')).toBeVisible({ timeout: 30_000 });
-    await expect(log.getByText('第二轮 B please-mark:b')).toBeVisible();
-    const aNote = log.getByTestId('msg-user').filter({ hasText: '第一轮 A please-hold:a' }).getByTestId('delivery-note');
-    const bNote = log.getByTestId('msg-user').filter({ hasText: '第二轮 B please-mark:b' }).getByTestId('delivery-note');
-    await expect(aNote).toHaveAttribute('data-state', 'sending');
-    await expect(bNote).toHaveAttribute('data-state', 'queued');
-    await expect(bNote).toContainText('已排队 · 前面还有消息');
-    await expect(bNote.getByRole('button', { name: '撤回' })).toBeVisible();
+    // 设计 01：B 在输入框上方那一摞里（时间线里不画），有自己的撤回入口
+    const bItem = page.getByTestId('queued-item').filter({ hasText: '第二轮 B please-mark:b' });
+    await expect(bItem).toBeVisible();
+    await expect(log.getByText('第二轮 B please-mark:b')).toHaveCount(0);
+    await expect(page.getByTestId('queued-stack-note')).toContainText('这一轮结束后按顺序发送');
+    await expect(bItem.getByTestId('queued-remove')).toBeVisible();
 
     // 队列事实：A sending、B queued；B 的 nextAt 还是 null（泵没把它当到期项）。
     type Dto = { id: string; seq: number; state: string; nextAt: number | null };
@@ -237,8 +242,7 @@ test('排序：A 还在跑时 B 只排队，A 真的结束后 B 才进运行时'
     await page.waitForTimeout(3_000);
     expect(starts('mark-b'), 'B 在 A 结束前就进了运行时').toBe(0);
     expect(starts('hold-a'), 'A 被重复派发').toBe(1);
-    await expect(aNote).toHaveAttribute('data-state', 'sending');
-    await expect(bNote).toHaveAttribute('data-state', 'queued');
+    await expect(bItem).toBeVisible();
 
     // 让 A 真的结束：此后 B 才能进入运行时。
     writeFileSync(join(gate, 'hold-a.go'), 'go\n');
@@ -261,6 +265,8 @@ test('排序：A 还在跑时 B 只排队，A 真的结束后 B 才进运行时'
 
     // 两条都送达后气泡下恢复安静。
     await expect(log.getByText('marked:b 开跑')).toBeVisible({ timeout: 30_000 });
+    await expect(log.getByText('第二轮 B please-mark:b')).toBeVisible();
+    await expect(page.getByTestId('queued-stack')).toHaveCount(0);
     await expect(page.getByTestId('delivery-note')).toHaveCount(0, { timeout: 30_000 });
     await expect.poll(async () => {
       const { a: rowA, b: rowB } = mine(await rows());

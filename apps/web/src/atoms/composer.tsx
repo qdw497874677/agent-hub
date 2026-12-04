@@ -1,9 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { AttachmentInputDto, CapabilityDto, SessionDto } from '../shell/api.ts';
 import { api } from '../shell/api.ts';
 import { checkAdd, filterCommands, formatBytes, mentionDraft, toInput, triggerAt, type SlashCommand } from './attachments.ts';
 import { readDraft } from './commands.ts';
-import { growField } from './composer-grow.ts';
+import { ComposerEditor, type ComposerEditorHandle } from './composer-editor.tsx';
 import { OptionControls, OptionFeedbackNotice } from './options.tsx';
 import { useSessionOptions } from './session-options.tsx';
 import { coarsePointer } from '../shell/device.ts';
@@ -11,11 +11,12 @@ import { useOfflineNotice } from '../shell/workers.tsx';
 import { ActionDot, OfflineNotice } from './composer-parts.tsx';
 import { Icon } from './icons.tsx';
 import { composerKeyAction, currentPlatform, sendKeyHint } from './composer-keys.ts';
+import { useDisplaySettings } from './display-preferences.tsx';
 import { useWorkbenchDraft } from './workbench-drafts.tsx';
 import { useModelSwitch } from './model-switch.ts';
+import { useQueryClient } from '@tanstack/react-query';
+import { ComposerInlineContext, deferredModel, setDeferredModel, useDeferredModel, type DeferredModel } from './model-choice.ts';
 
-/** 输入框长到 200px 就停住、自己滚：再高就开始吃对话区了，窄屏尤其明显。 */
-const AREA_MAX = 200;
 
 interface Props {
   readonly session: SessionDto;
@@ -23,7 +24,7 @@ interface Props {
   readonly draft: string;
   readonly onDraftChange: (text: string) => void;
   /** 返回 false 表示没发出去：输入框和附件都原样留着，别让人重写一遍。 */
-  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean>;
+  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>;
   /**
    * 「发送并新建会话」（⌘/Ctrl+Shift+Enter）：草稿先照常走 onSend 发出去，发成功了才调它。
    * 宿主不传就退回普通发送，并在输入框下面说一句——手势只对硬件键盘有意义，不额外出按钮。
@@ -53,6 +54,14 @@ interface Props {
    * 这里负责写回输入框、收起还开着的 `@` 菜单、光标落到末尾。nonce 变了才做一次。
    */
   readonly quote?: { readonly text: string; readonly nonce: number; readonly focus?: boolean } | null;
+  /** 输入框正上方的插槽（排队消息那一摞）。 */
+  readonly above?: ReactNode;
+  /**
+   * 正在改一条排队消息（设计 01）：原文进输入框，主按钮变「保存」，Esc 取消。
+   * 进入时把手上的草稿（文字和附件）先收起来，退出时放回；保存失败（409）时文字留在输入框。
+   * onSave 抛错 = 没保存，错误文案显示在输入框下面。
+   */
+  readonly editing?: { readonly key: string; readonly text: string; readonly onSave: (text: string) => Promise<void>; readonly onCancel: () => void } | null;
 }
 
 /**
@@ -67,7 +76,6 @@ interface Props {
 export function Composer({
   session,
   agentLabel,
-  draft,
   onDraftChange,
   onSend,
   onSendAndNew,
@@ -83,12 +91,15 @@ export function Composer({
   capability,
   commands,
   projectId,
-  quote
+  quote,
+  above,
+  editing = null
 }: Props) {
   // 模型清单要补上 hub 提供商的模型（`session.optionSpec` 里只有 agent 原生模型）。
   const sessionOptions = useSessionOptions(session.optionSpec, projectId, session.workerId, session.agentId);
-  // 输入框不受控，原因见 CardComposer 上的注释：React Flow 节点里受控 textarea 会丢字。
-  const area = useRef<HTMLTextAreaElement>(null);
+  const [{ sendKey }] = useDisplaySettings();
+  // 输入框是富文本编辑器（composer-editor.tsx），不受控：草稿字符串由 store 记账，编辑器只负责显示和输入。
+  const area = useRef<ComposerEditorHandle>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const camera = useRef<HTMLInputElement>(null);
   const { store, entry } = useWorkbenchDraft(session.id);
@@ -104,42 +115,13 @@ export function Composer({
   originRef.current = { store, sessionId: session.id };
   const denied = capability.state === 'denied';
 
-  /**
-   * 让输入框跟着内容长高，到 200px 就自己滚。
-   *
-   * 走的是直接写 `style.height`，不是受控 value：React Flow 节点里受控 textarea 会丢字
-   * （见上面 `area` 的注释），高度也只能绕开 React 自己量。
-   * 先把高度置成 `auto` 再读 `scrollHeight`：盒子停在旧高度时，它自己的 padding 盒会被算成
-   * overflow，读出来的永远是「比原来还高」，于是只长不缩。
-   */
-  function fitArea(): void {
-    const element = area.current;
-    if (!element) return;
-    const floor = large ? 52 : 44; // 和 min-h-[52px] / min-h-[44px] 同一条线
-    element.style.height = 'auto';
-    const { height, overflowY } = growField({ scrollHeight: element.scrollHeight, floor, max: AREA_MAX });
-    element.style.height = `${height}px`;
-    element.style.overflowY = overflowY;
-  }
-
-  // 初次挂载、换草稿（发送后清空、恢复失败的文字）、`large` 变了：都重新量一次。
-  useLayoutEffect(() => {
-    fitArea();
-  }, [draft, large]);
-
-  // 变窄会让同样的字多折一行：宽度变了也要重量（分栏拖动、转屏）。
-  useEffect(() => {
-    const onResize = () => fitArea();
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [large]);
+  // 输入框跟着内容长高、到 200px 就自己滚：交给 CSS（max-h + overflow-y:auto），编辑器不用量高度。
 
   useEffect(() => {
     const element = area.current;
-    if (element && store.getEntry(session.id) === entry && element.value !== entry.text) {
-      element.value = entry.text;
+    if (element && store.getEntry(session.id) === entry && element.text() !== entry.text && !element.composing()) {
+      element.setText(entry.text);
       setFilled(entry.text.trim() !== '');
-      fitArea();
     }
   }, [entry.text, session.id]);
 
@@ -156,13 +138,63 @@ export function Composer({
     const element = area.current;
     if (!element || quoted === undefined || quoteNonce === null || appliedQuote.current === quoteNonce) return;
     appliedQuote.current = quoteNonce;
-    element.value = quoted;
-    element.selectionStart = element.selectionEnd = quoted.length;
+    element.setText(quoted, focusQuote);
     setFilled(quoted.trim() !== '');
     setTrigger(null);
-    fitArea();
-    if (focusQuote) element.focus();
   }, [quoteNonce, quoted, focusQuote]);
+
+  // 改排队消息：进来时收起手上的草稿，换上原文；退出（保存 / 取消）时放回去。
+  // 只有「保存成功」和「取消」会把 keepEditText 置假；宿主自己撤掉编辑（那条已经发出去了、保存 409）时，
+  // 改到一半的字留在输入框，收起的草稿接在后面。
+  const editKey = editing?.key ?? null;
+  const editText = editing?.text ?? '';
+  const stash = useRef<{ text: string; items: typeof items } | null>(null);
+  const keepEditText = useRef(true);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    const element = area.current;
+    if (!element) return;
+    if (editKey !== null) {
+      const current = store.getEntry(session.id);
+      if (stash.current === null) stash.current = { text: current.text, items: current.items };
+      keepEditText.current = true;
+      store.setItems(session.id, () => []);
+      element.setText(editText, !coarsePointer());
+      store.setText(session.id, editText);
+      onDraftChange(editText);
+      setFilled(editText.trim() !== '');
+      setTrigger(null);
+      return;
+    }
+    const saved = stash.current;
+    if (saved === null) return;
+    stash.current = null;
+    const kept = keepEditText.current ? element.text() : '';
+    if (keepEditText.current && notice === null) setNotice('这条已经发出去了，改的字留在输入框里');
+    keepEditText.current = true;
+    const text = kept.trim() === '' ? saved.text : saved.text.trim() === '' ? kept : `${kept}\n\n${saved.text}`;
+    element.setText(text, false);
+    store.setText(session.id, text);
+    onDraftChange(text);
+    store.setItems(session.id, () => saved.items);
+    setFilled(text.trim() !== '');
+  }, [editKey]);
+
+  async function saveEdit(): Promise<void> {
+    if (!editing || saving) return;
+    const text = (area.current?.text() ?? '').trim();
+    setSaving(true);
+    setNotice(null);
+    try {
+      keepEditText.current = false;
+      await editing.onSave(text);
+    } catch (failure) {
+      keepEditText.current = true;
+      setNotice((failure as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
 
   // `@` 选择器：每次查询变了就去问服务端；慢的旧回答不能盖掉新的。
   const mentionQuery = trigger?.kind === '@' ? trigger.query : null;
@@ -201,27 +233,61 @@ export function Composer({
 
   const offline = useOfflineNotice(session.workerId);
   const modelSwitch = useModelSwitch(session.id, session.agentId, projectId);
+  const queryClient = useQueryClient();
+  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
+  const deferred = useDeferredModel(session.id);
+  const inline = useMemo(() => ({ slot, running: awaiting }), [slot, awaiting]);
+
+  // 本轮还在跑时选的同来源模型：这一轮结束就切，下一条消息用新模型。
+  useEffect(() => {
+    if (awaiting || deferred?.kind !== 'option') return;
+    setDeferredModel(session.id, null);
+    void Promise.resolve(onChangeOption(deferred.optionId, deferred.model)).catch(() => undefined);
+  }, [awaiting, deferred, session.id]);
+
+  /** 跨来源的待切换：先切（重启运行时），等运行时报告新模型，再发送。没切成就不发，草稿留着。 */
+  async function applyRestart(choice: Extract<DeferredModel, { kind: 'restart' }>): Promise<boolean> {
+    setDeferredModel(session.id, { ...choice, applying: true });
+    await modelSwitch.change({ model: choice.model }, choice.original);
+    const key = ['model-switch', session.id];
+    const read = () => queryClient.getQueryData<{ state?: string; writing?: boolean }>(key);
+    for (let i = 0; i < 240; i++) {
+      const state = read();
+      if (state?.state === 'available' && !state.writing) break;
+      if (state && state.state !== 'restarting' && !state.writing) break;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+    if (deferredModel(session.id)?.model === choice.model) setDeferredModel(session.id, null);
+    // 只有运行时真的报告了新模型才算切好；否则不发，原因看输入框上方的切换状态。
+    const fresh = queryClient.getQueryData<SessionDto>(['session', session.id]);
+    const observed = fresh?.optionSpec.find((option) => option.category === 'model')?.current;
+    const ok = read()?.state === 'available' && fresh?.model === choice.model && observed === choice.model;
+    if (!ok) setNotice('模型没有切换成功，消息未发送');
+    return ok;
+  }
   const canSend = (filled || items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked && (allowOfflineSend || offline === null);
 
+  /**
+   * `@` / `/` 只看光标所在这一段里光标前的字（和原来 textarea 的「光标前」同一条规则）；
+   * `/` 命令还要求是整段草稿的第一段。trigger.start 记成编辑器坐标，替换时直接用。
+   */
   function refreshTrigger(): void {
     const element = area.current;
     if (!element) return;
-    const next = triggerAt(element.value, element.selectionStart);
-    setTrigger(next);
+    const context = element.context();
+    const local = context ? triggerAt(context.before, context.before.length) : null;
+    const next = local && context && (local.kind === '@' || context.first) ? { ...local, start: context.blockStart + local.start } : null;
+    setTrigger((current) => (current?.kind === next?.kind && current?.query === next?.query && current?.start === next?.start ? current : next));
     setActive(0);
   }
 
   function replaceTrigger(insert: string): void {
     const element = area.current;
     if (!element || trigger === null) return;
-    const caret = element.selectionStart;
-    element.value = element.value.slice(0, trigger.start) + insert + element.value.slice(caret);
-    element.selectionStart = element.selectionEnd = trigger.start + insert.length;
-    setFilled(element.value.trim() !== '');
-    store.setText(session.id, element.value);
-    onDraftChange(element.value);
+    const caret = element.context()?.caret ?? trigger.start;
+    // replace 会走编辑器的 onUpdate → 记草稿、通知宿主，和打字是同一条路
+    element.replace(trigger.start, Math.max(trigger.start, caret), insert);
     setTrigger(null);
-    fitArea();
     element.focus();
   }
 
@@ -265,7 +331,18 @@ export function Composer({
     if (originRef.current.store === store && originRef.current.sessionId === origin) setNotice(problem);
   }
 
+  function cancelEdit(): void {
+    if (!editing) return;
+    keepEditText.current = false;
+    setNotice(null);
+    editing.onCancel();
+  }
+
   async function send(): Promise<void> {
+    if (editing) {
+      await saveEdit();
+      return;
+    }
     await dispatch(onSend);
   }
 
@@ -289,32 +366,79 @@ export function Composer({
   }
 
   /** 发出去的那一下：清空输入框与附件；没发出去就原样还回去。 */
-  async function dispatch(action: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean>): Promise<boolean> {
+  async function dispatch(action: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>): Promise<boolean> {
     if (busy || modelSwitch.blocked || (!allowOfflineSend && offline !== null)) return false;
+    const pendingModel = deferredModel(session.id);
+    if (pendingModel?.kind === 'restart') {
+      if (pendingModel.applying || !(filled || items.length > 0)) return false;
+      if (!(await applyRestart(pendingModel))) return false;
+    }
     const claim = store.claim(session.id);
     if (!claim) return false;
-    if (area.current) area.current.value = '';
+    area.current?.setText('');
     setFilled(false);
-    fitArea();
     setTrigger(null);
     let sent = false;
+    let consumed = false;
     try {
-      sent = await action(claim.text.trim(), claim.items.map(toInput));
+      const result = await action(claim.text.trim(), claim.items.map(toInput));
+      if (result === 'unknown') {
+        consumed = true;
+        return false;
+      }
+      sent = result;
       if (sent) setNotice(null);
       return sent;
     } catch (failure) {
       setNotice((failure as Error).message);
       return false;
     } finally {
-      store.finish(claim, sent);
+      store.finish(claim, sent || consumed);
     }
   }
 
-  function onPaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
-    const pasted = [...event.clipboardData.files];
-    if (pasted.length === 0) return;
-    event.preventDefault();
+  function onPasteFiles(pasted: File[]): boolean {
+    if (pasted.length === 0) return false;
     void addFiles(pasted);
+    return true;
+  }
+
+  /** 编辑器里按下的键：发送 / 发送并新建 / 命令面板导航。返回 true 表示吃掉了这一下。 */
+  function onEditorKey(event: KeyboardEvent): boolean {
+    const action = composerKeyAction(event, sendKey, coarsePointer());
+    // 发送并新建排在命令面板前面：这是明确要发消息的手势，不该被弹出列表吃掉
+    if (action === 'send-and-new') {
+      if (editing) {
+        void saveEdit();
+        return true;
+      }
+      void sendAndNew();
+      return true;
+    }
+    if (options.length > 0) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        setActive((index) => (index + step + options.length) % options.length);
+        return true;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        options[Math.min(active, options.length - 1)]?.pick();
+        return true;
+      }
+      if (event.key === 'Escape') {
+        setTrigger(null);
+        return true;
+      }
+    }
+    if (action === 'send') {
+      void send();
+      return true;
+    }
+    if (editing && event.key === 'Escape' && !event.isComposing) {
+      cancelEdit();
+      return true;
+    }
+    return false;
   }
 
   function onDrop(event: DragEvent<HTMLDivElement>): void {
@@ -330,16 +454,22 @@ export function Composer({
       : '添加图片或文件（也可以粘贴、拖进来）';
 
   return (
+    <ComposerInlineContext.Provider value={inline}>
     <div className="relative" data-model-picker-focus-scope>
       {error ? <p className="mb-1 text-meta text-rust">{error}</p> : null}
       {entry.recovery.length > 0 ? <p className="mb-1 text-meta text-rust">发送失败的草稿已保留。请先清空当前草稿，<button type="button" className="underline" onClick={() => store.recover(session.id)}>恢复旧草稿</button>（{entry.recovery.length}）</p> : null}
-      <OfflineNotice text={allowOfflineSend ? null : offline} />
+      <OfflineNotice text={offline} />
       <OptionFeedbackNotice sessionId={session.id} options={session.optionSpec} savedModel={session.model} agentId={session.agentId} projectId={projectId} />
+      {deferred ? <DeferredModelBar choice={deferred}
+        onUndo={() => { setDeferredModel(session.id, null); area.current?.focus(); }}
+        onNow={deferred.kind === 'restart' && !deferred.applying ? () => { void applyRestart(deferred); } : undefined} /> : null}
+      <div ref={setSlot} data-testid="composer-inline" />
+      {above}
       {options.length > 0 ? (
         <ul
           role="listbox"
           aria-label={trigger?.kind === '/' ? '命令' : '项目文件'}
-          className="absolute bottom-full left-0 z-20 mb-1 max-h-60 w-full overflow-y-auto rounded-lg border border-border bg-overlay py-1 shadow-overlay"
+          className="absolute bottom-full left-0 z-20 mb-1 max-h-60 w-full overflow-y-auto rounded-lg border border-border glass-overlay pop-in py-1 shadow-overlay"
         >
           <li role="presentation" className="px-3 pt-1 pb-1 text-[11px] text-tertiary">{trigger?.kind === '/' ? '命令' : '文件'}</li>
           {options.map((option, index) => (
@@ -364,7 +494,7 @@ export function Composer({
       ) : null}
       <div
         data-testid="composer-surface"
-        className={`rounded-[var(--radius-composer)] border bg-surface-2 py-2 focus-within:border-fg/20 motion-safe:transition-[border-color] motion-safe:duration-[var(--dur-fast)] ${large ? 'px-3 pt-3 shadow-composer' : 'px-2.5'} ${
+        className={`rounded-[var(--radius-composer)] border glass-surface py-2 focus-within:border-fg/20 motion-safe:transition-[border-color] motion-safe:duration-[var(--dur-fast)] ${large ? 'px-3 pt-3 shadow-composer' : 'px-2.5'} ${
           dragging ? 'border-ring' : 'border-input'
         }`}
         onDragOver={(event) => {
@@ -403,62 +533,26 @@ export function Composer({
             ))}
           </ul>
         ) : null}
-        <textarea
-          data-model-picker-focus-fallback
-          aria-label="发送消息"
-          aria-autocomplete="list"
-          aria-keyshortcuts={
+        <ComposerEditor
+          ref={area}
+          initial={initial}
+          keyShortcuts={
             onSendAndNew === undefined
               ? 'Meta+Enter Control+Enter'
               : 'Meta+Enter Control+Enter Meta+Shift+Enter Control+Shift+Enter'
           }
-          className={`w-full resize-none overflow-y-hidden bg-transparent text-primary outline-none placeholder:text-tertiary ${large ? 'text-chat' : 'text-body'} ${
-            large ? 'min-h-[52px]' : 'min-h-[44px]'
-          }`}
-          placeholder={coarsePointer() ? '接着说…（@ 引用文件，/ 命令）' : `接着说…（@ 引用文件，/ 命令，${sendKeyHint(currentPlatform())}）`}
-          ref={area}
-          defaultValue={initial}
-          onChange={(event) => {
-            setFilled(event.target.value.trim() !== '');
-            store.setText(session.id, event.target.value);
-            onDraftChange(event.target.value);
+          className={`w-full max-h-[200px] overflow-y-auto bg-transparent text-primary outline-none ${large ? 'text-chat min-h-[52px]' : 'text-body min-h-[44px]'}`}
+          placeholder={editing ? '改这条排队消息…' : coarsePointer() ? '接着说…（@ 引用文件，/ 命令）' : `接着说…（@ 引用文件，/ 命令，${sendKeyHint(currentPlatform(), sendKey)}）`}
+          onText={(text) => {
+            setFilled(text.trim() !== '');
+            store.setText(session.id, text);
+            onDraftChange(text);
             refreshTrigger();
-            fitArea();
           }}
-          onClick={refreshTrigger}
+          onCaret={refreshTrigger}
           onBlur={() => setTrigger(null)}
-          onPaste={onPaste}
-          onKeyDown={(event) => {
-            const action = composerKeyAction(event);
-            // 发送并新建排在命令面板前面：这是明确要发消息的手势，不该被弹出列表吃掉
-            if (action === 'send-and-new') {
-              event.preventDefault();
-              void sendAndNew();
-              return;
-            }
-            if (options.length > 0) {
-              if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-                event.preventDefault();
-                const step = event.key === 'ArrowDown' ? 1 : -1;
-                setActive((index) => (index + step + options.length) % options.length);
-                return;
-              }
-              if (event.key === 'Enter' || event.key === 'Tab') {
-                event.preventDefault();
-                options[Math.min(active, options.length - 1)]?.pick();
-                return;
-              }
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                setTrigger(null);
-                return;
-              }
-            }
-            if (action === 'send') {
-              event.preventDefault();
-              void send();
-            }
-          }}
+          onKeyDown={onEditorKey}
+          onPasteFiles={onPasteFiles}
         />
         {notice ? <p className="mt-1 text-meta text-rust">{notice}</p> : null}
         <div data-testid="composer-controls" className="mt-2 flex items-center justify-between gap-2 pt-1">
@@ -520,16 +614,43 @@ export function Composer({
               mobileLayout
             />
           </div>
-          <ActionDot
+          {editing ? (
+            <span className="flex shrink-0 items-center gap-1.5">
+              <button type="button" data-testid="composer-edit-cancel" aria-keyshortcuts="Escape" className="inline-flex min-h-[44px] items-center px-2 text-meta text-tertiary hover:text-primary md:min-h-7" onClick={cancelEdit}>
+                {coarsePointer() ? '取消' : 'Esc 取消'}
+              </button>
+              <button type="button" data-testid="composer-save" disabled={saving || (!filled && editText.trim() === '')} className="inline-flex min-h-[44px] items-center rounded-control bg-brand px-3 text-meta font-medium text-brand-fg hover:bg-brand/90 disabled:opacity-50 md:min-h-7" onClick={() => void saveEdit()}>
+                {saving ? '保存中…' : '保存'}
+              </button>
+            </span>
+          ) : <ActionDot
             running={awaiting}
             canInterrupt={canInterrupt}
             canSend={canSend}
+            offline={allowOfflineSend && offline !== null}
             onSend={() => void send()}
             onInterrupt={onInterrupt}
             size={large ? 'md' : 'sm'}
-          />
+          />}
         </div>
       </div>
     </div>
+    </ComposerInlineContext.Provider>
   );
 }
+
+/** 输入框上方一行：还没生效的模型选择。撤销随时可点；跨来源的可以「现在切换」。 */
+function DeferredModelBar({ choice, onUndo, onNow }: { readonly choice: DeferredModel; readonly onUndo: () => void; readonly onNow?: () => void }) {
+  const applying = choice.kind === 'restart' && choice.applying === true;
+  const text = applying ? `正在切换到 ${choice.label}…`
+    : choice.kind === 'restart' ? `发送时切换到 ${choice.label}，会重启运行时`
+    : `本轮结束后切换到 ${choice.label}`;
+  const link = 'min-h-[44px] shrink-0 text-link hover:underline md:min-h-0 focus-visible:outline-2 focus-visible:outline-ring';
+  return <div role="status" data-testid="model-switch-deferred" data-kind={choice.kind} data-applying={applying || undefined}
+    className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 rounded-lg border border-hair glass-surface pop-in px-3 py-1.5 text-meta text-secondary">
+    <span className="min-w-0 flex-1 truncate" title={text}>{text}</span>
+    {onNow ? <button type="button" className={link} onClick={onNow}>现在切换</button> : null}
+    {applying ? null : <button type="button" className={link} onClick={onUndo}>撤销</button>}
+  </div>;
+}
+

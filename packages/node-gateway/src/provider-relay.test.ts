@@ -6,6 +6,44 @@ import { safeSubpath } from './provider-proxy.ts';
 
 const SECRET = 'sk-upstream-secret';
 
+test('catalog isolates routes and credentials, preserves model bodies and revokes replaced session', async () => {
+  const seen: { url: string; headers: IncomingHttpHeaders; body: string }[] = [];
+  const upstream = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => { seen.push({ url: req.url ?? '', headers: req.headers, body: Buffer.concat(chunks).toString() }); res.writeHead(302, { location: 'http://example.invalid/leak' }); res.end(); });
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const port = (upstream.address() as { port: number }).port;
+  const relay = createProviderRelay();
+  const catalog = [
+    { slug: 'main', name: 'Main', protocol: 'openai-chat' as const, models: [{ id: 'same', extra: { temperature: 1 } }] },
+    { slug: 'other', name: 'Other', protocol: 'anthropic' as const, models: [{ id: 'same', extra: { temperature: 2 } }] }
+  ];
+  try {
+    const upstreamGrant = { baseUrl: `http://127.0.0.1:${port}/provider-relay/abcdefghijklmnop/`, apiKey: SECRET, protocol: 'openai-chat' as const };
+    const session = await relay.open('s', upstreamGrant, catalog);
+    const post = (path: string, token = session.token) => fetch(session.baseUrl + path, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', cookie: 'private=1' }, body: '{"model":"same"}', redirect: 'manual' });
+    for (const slug of ['main', 'other']) {
+      const response = await post(`/catalog/${slug}/v1/messages?x=1`);
+      assert.equal(response.status, 302);
+      assert.equal(response.headers.get('location'), null);
+      assert.equal(seen.at(-1)?.url, `/provider-relay/abcdefghijklmnop/catalog/${slug}/v1/messages?x=1`);
+      assert.equal(seen.at(-1)?.body, '{"model":"same"}');
+      assert.equal(seen.at(-1)?.headers.cookie, undefined);
+      assert.equal(slug === 'other' ? seen.at(-1)?.headers['x-api-key'] : seen.at(-1)?.headers.authorization, slug === 'other' ? SECRET : `Bearer ${SECRET}`);
+    }
+    for (const path of ['/catalog/missing/messages', '/messages', '/catalog/%2e%2e/messages', '/catalog/main/%2fsecret']) assert.notEqual((await post(path)).status, 302);
+    assert.equal((await post('/catalog/main/messages', 'wrong')).status, 401);
+    assert.equal(seen.length, 2);
+    await assert.rejects(relay.open('s', { ...upstreamGrant, baseUrl: `http://127.0.0.1:${port}/provider-relay/abcdefghijklmnop?x=y` }, catalog));
+    const replacement = await relay.open('s', upstreamGrant, catalog);
+    assert.equal((await post('/catalog/main/messages')).status, 404);
+    relay.close('s');
+    assert.equal((await fetch(`${replacement.baseUrl}/catalog/main/messages`, { headers: { authorization: `Bearer ${replacement.token}` } })).status, 404);
+  } finally { await relay.stop(); upstream.closeAllConnections(); upstream.close(); }
+});
+
 test('本机中继：令牌、剥凭据头、注入真 key、SSE、413、关掉后 404', async () => {
   const seen: IncomingHttpHeaders[] = [];
   const upstream = createServer((request, response) => {

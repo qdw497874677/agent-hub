@@ -14,12 +14,14 @@ function setup() {
   let online = true;
   let calls = 0;
   let channel = true;
+  let browser = false;
   let resolveRoots: (paths: readonly string[]) => readonly (string | null)[] = (paths) => paths.map((path) => path.replace(/\/+$/, '') || '/');
   let rootCalls = 0;
   let beforeScan: (() => void) | undefined;
   let onLinks: ((id: string) => void) | undefined;
   const options = {
     canOpen: () => channel,
+    canOpenBrowser: (id: string) => browser && id === 'machine',
     deps: {
       gateway: { status: async () => [{ workerId: 'machine', label: 'Machine', origin: 'remote', state: online ? 'online' : 'offline' }], processes: async () => { calls++; beforeScan?.(); return { ok: true, value: processes }; }, developmentRoots: async (_id: string, paths: readonly string[]) => { rootCalls++; return { ok: true, value: resolveRoots(paths) }; } },
       workspaces: { onMachine: async (id: string | null) => rows.filter((w) => w.workerId === id), byId: async (id: string) => rows.find((w) => w.id === id) ?? null, linksOf: async (id: string) => { onLinks?.(id); const w = rows.find((r) => r.id === id); return w ? [{ projectId: w.projectId }] : []; } },
@@ -28,8 +30,31 @@ function setup() {
       access: { context: async () => ({ hubTeamId: 'team', settings: {} }), worker: async () => ({ kind: 'worker', id: 'machine', teamId: 'team' }) }
     }
   } as unknown as DevelopmentServicesOptions;
-  return { service: createDevelopmentServices(options), setRows: (value: Workspace[]) => { rows = value; }, setProcesses: (value: ProcessInfo[]) => { processes = value; }, setOnline: (value: boolean) => { online = value; }, setChannel: (value: boolean) => { channel = value; }, setBeforeScan: (fn: () => void) => { beforeScan = fn; }, setOnLinks: (fn: ((id: string) => void) | undefined) => { onLinks = fn; }, setRoots: (fn: typeof resolveRoots) => { resolveRoots = fn; }, disableRoots: () => { delete (options.deps.gateway as { developmentRoots?: unknown }).developmentRoots; }, get calls() { return calls; }, get rootCalls() { return rootCalls; } };
+  return { service: createDevelopmentServices(options), setRows: (value: Workspace[]) => { rows = value; }, setProcesses: (value: ProcessInfo[]) => { processes = value; }, setOnline: (value: boolean) => { online = value; }, setChannel: (value: boolean) => { channel = value; }, setBrowser: (value: boolean) => { browser = value; }, setBeforeScan: (fn: () => void) => { beforeScan = fn; }, setOnLinks: (fn: ((id: string) => void) | undefined) => { onLinks = fn; }, setRoots: (fn: typeof resolveRoots) => { resolveRoots = fn; }, disableRoots: () => { delete (options.deps.gateway as { developmentRoots?: unknown }).developmentRoots; }, get calls() { return calls; }, get rootCalls() { return rootCalls; } };
 }
+
+test('embedded selection is independent of external preview but requires fresh worker, listener and workspace authorization', async () => {
+  const h = setup();
+  h.setChannel(false); h.setBrowser(true);
+  const id = (await h.service.worker(actor, 'machine'))!.groups[0]!.services[0]!.id!;
+  const before = h.calls;
+  const selected = await h.service.service(actor, id);
+  assert.equal(h.calls - before, 1);
+  assert.equal(selected?.openable, false);
+  assert.equal(selected?.browserOpenable, true);
+  assert.equal(await h.service.selectOpen(actor, id), null);
+  assert.equal((await h.service.selectBrowserOpen(actor, id))?.openable, true);
+  assert.equal((await h.service.service(viewer, id))?.browserOpenable, false);
+  assert.equal(await h.service.selectBrowserOpen(viewer, id), null);
+  h.setBrowser(false);
+  assert.equal(await h.service.selectBrowserOpen(actor, id), null);
+  h.setBrowser(true);
+  h.setProcesses([proc('/repo/app', 3000, 'b'.repeat(64))]);
+  assert.equal(await h.service.selectBrowserOpen(actor, id), null);
+  h.setProcesses([proc('/repo/app', 3000, 'a'.repeat(64))]);
+  h.setRows([ws('outer', '/repo'), ws('hidden', '/repo/app', 'hidden')]);
+  assert.equal(await h.service.selectBrowserOpen(actor, id), null);
+});
 
 test('visible grouping hides raw process details and avoids discovery for summary', async () => {
   const h = setup();

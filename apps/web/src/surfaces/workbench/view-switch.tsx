@@ -1,6 +1,5 @@
 import type { ReactNode } from 'react';
 import type { ProjectDto } from '../../shell/api.ts';
-import type { StreamState } from '../../atoms/live.ts';
 import type { View } from '../../shell/route.ts';
 import { Icon, type IconName } from '../../atoms/icons.tsx';
 
@@ -52,13 +51,11 @@ export function ViewSwitch({
 export function ProjectBar({
   project,
   view,
-  stream,
   onView,
   projectNav
 }: {
   project: ProjectDto;
   view: View;
-  stream: StreamState;
   onView: (view: View) => void;
   projectNav?: ReactNode;
 }) {
@@ -68,12 +65,6 @@ export function ProjectBar({
       <p className="min-w-0 truncate text-sub text-tertiary">
         <span className="text-secondary">{project.name}</span>
       </p>
-      {stream === 'reconnecting' ? (
-        <span role="status" className="flex items-center gap-1 text-meta text-warning">
-          <Icon name="warning" size={12} />
-          重连中
-        </span>
-      ) : null}
       <div className="ml-auto">
         <ViewSwitch view={view} onView={onView} />
       </div>

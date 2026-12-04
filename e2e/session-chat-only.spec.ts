@@ -6,6 +6,7 @@ import { test, expect, type Locator, type Page } from '@playwright/test';
 import { currentRun } from './run-id.ts';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
+import { expectDraft } from './composer-draft.ts';
 
 /**
  * 不下载仓库与会话所在目录是两个独立选择。
@@ -165,7 +166,7 @@ test('不下载仓库：空的临时目录，会话照常聊天（桌面 + 手�
     const composer = card.getByLabel(/说一句/);
     await composer.fill('只回这段文字，不要用工具：OK');
     await composer.press('Control+Enter');
-    await expect(composer).toHaveValue('');
+    await expectDraft(composer, '');
     await expect(card.getByTestId('session-card-log').getByText('OK', { exact: true })).toBeVisible({ timeout: 60_000 });
     await expect(card.getByTestId('card-status')).toHaveText('已完成');
   });

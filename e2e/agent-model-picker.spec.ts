@@ -5,6 +5,7 @@ import { test, expect, type Locator, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { hideSessionOptions, showSessionAgent, showSessionOptions } from './session-composer-controls.ts';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
+import { expectDraft } from './composer-draft.ts';
 
 test.afterAll(() => stopFakeWorker());
 
@@ -210,7 +211,8 @@ for (const width of [1280, 390]) {
         await search.press('ArrowDown');
         await expect(row('local/b')).toHaveAttribute('data-highlighted', '');
         await expect(row('local/b')).not.toHaveAttribute('data-current');
-        await expect(row('local/a')).toHaveAttribute('data-current', 'true');
+        await expect(row('local/a')).not.toHaveAttribute('data-current');
+        await expect(row('local/a')).toContainText('最近报告');
         await search.evaluate((input) => {
           input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
           for (const key of ['Enter', 'Escape']) input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, isComposing: true }));
@@ -259,7 +261,7 @@ for (const width of [1280, 390]) {
         await held.finish();
         await expect(dialog).toBeHidden();
         if (!compact) await page.goto(focusUrl);
-        await expect(draft).toHaveValue('保留草稿');
+        await expectDraft(draft, '保留草稿');
         await expect(picker).toHaveAttribute('aria-expanded', 'false');
         expect(writes).toEqual([]);
 
@@ -278,7 +280,7 @@ for (const width of [1280, 390]) {
           await expect(picker).toContainText('未载入');
           await expect(picker).toHaveAttribute('aria-expanded', 'false');
           await expect(picker).toBeFocused();
-          await expect(draft).toHaveValue('保留草稿');
+          await expectDraft(draft, '保留草稿');
           await expect(dialog).toBeHidden();
           expect(writes).toEqual([]);
 
@@ -296,9 +298,39 @@ for (const width of [1280, 390]) {
       if (!compact) {
         await picker.press('Enter');
         await expect(search).toBeFocused();
+        const firstStar = dialog.getByRole('button', { name: /^(取消收藏|收藏) .+/ }).first();
+        await expect(firstStar).toBeEnabled();
+        const focusPath: string[] = [];
+        const recordFocus = async () => focusPath.push(await page.evaluate(() => {
+          const el = document.activeElement;
+          return `${el?.tagName ?? 'none'} ${el?.getAttribute('aria-label') ?? ''}`.trim();
+        }));
+        await recordFocus();
         await search.press('Tab');
+        await expect(firstStar).toBeFocused();
+        await recordFocus();
+        // Each model has its own star. Tab through them rather than assuming
+        // the search input is the last focusable element in the popover.
+        const effortControl = page.getByRole('combobox', { name: '思考强度' });
+        const maxTabs = await dialog.getByRole('button', { name: /^(取消收藏|收藏) .+/ }).count() + 2;
+        // The exit animation keeps the panel visible after keyboard focus has
+        // already reached the next composer control. Do not Tab past it.
+        for (let i = 0; i < maxTabs && await page.evaluate(() => !!document.activeElement?.closest('[data-testid="session-model-picker"]')); i++) {
+          await page.keyboard.press('Tab');
+          await recordFocus();
+        }
+        await testInfo.attach('model-picker-tab-focus', { body: focusPath.join('\n'), contentType: 'text/plain' });
         await expect(dialog).toBeHidden();
-        await expect(page.getByRole('combobox', { name: '思考强度' })).toBeFocused();
+        await expect(effortControl, focusPath.join(' → ')).toBeFocused();
+        expect(writes).toEqual([]);
+        await picker.press('Enter');
+        await expect(search).toBeFocused();
+        await page.keyboard.press('Tab');
+        await expect(firstStar).toBeFocused();
+        await page.keyboard.press('Escape');
+        await expect(dialog).toBeHidden();
+        await expect(picker).toBeFocused();
+        expect(writes).toEqual([]);
       }
       await picker.click();
       await row('local/a').click();
@@ -307,7 +339,7 @@ for (const width of [1280, 390]) {
       await page.keyboard.press('Escape');
       await expect(picker).toBeFocused();
       expect(writes).toEqual([]);
-      await expect(draft).toHaveValue('保留草稿');
+      await expectDraft(draft, '保留草稿');
       await picker.click();
       if (width < 640) await expect(search).not.toBeFocused();
       else await expect(search).toBeFocused();
@@ -317,10 +349,11 @@ for (const width of [1280, 390]) {
       const notice = page.getByTestId('option-feedback').filter({ hasText: '模型：' });
       await expect(notice).toHaveAttribute('data-state', 'pending');
       await expect(picker).toContainText('a');
-      await expect(draft).toHaveValue('保留草稿');
+      await expectDraft(draft, '保留草稿');
       await picker.click();
       await expect(dialog.getByTestId('session-model-current')).toContainText('local/a');
-      await expect(dialog.getByTestId('session-model-status')).toContainText('等待切换回执：local/b');
+      await expect(dialog.getByTestId('session-model-next')).toContainText('等待切换回执：local/b');
+      await expect(row('local/a')).not.toHaveAttribute('data-current');
       await expect(row('local/b')).toBeDisabled();
       await expect.poll(countWholeRows).toBeGreaterThanOrEqual(2);
       await settled(dialog);
@@ -328,7 +361,7 @@ for (const width of [1280, 390]) {
       await page.keyboard.press('Escape');
       holdRead = true;
       release?.();
-      await expect(notice).toHaveAttribute('data-state', 'confirmed');
+      await expect(notice).toHaveCount(0);
       await expect(picker).toContainText('b');
       await expect.poll(() => releaseRead !== undefined).toBe(true);
       await showOptions();
@@ -344,7 +377,7 @@ for (const width of [1280, 390]) {
       await expect(notice).toHaveAttribute('data-state', 'saved');
       await expect(notice).toContainText('供下次启动使用');
       await expect(picker).toContainText('b');
-      await expect(page.getByTestId('model-observation')).toContainText('当前运行时报告：local/b；保存的启动模型：local/a');
+      await expect(page.getByTestId('model-observation')).toContainText('最近报告的模型：local/b；保存的启动模型：local/a');
       current = 'local/a';
       revision += 1000;
       await showOptions();
@@ -355,7 +388,7 @@ for (const width of [1280, 390]) {
       await page.goto(`/#/p/${project.id}/canvas`);
       await page.goto(`/#/p/${project.id}/focus/${session.id}`);
       await expect(picker).toContainText('a');
-      await expect(draft).toHaveValue('保留草稿');
+      await expectDraft(draft, '保留草稿');
       current = 'local/b';
       revision += 1000;
       await page.goto(`/#/p/${project.id}/canvas`);
@@ -375,7 +408,7 @@ for (const width of [1280, 390]) {
       await page.goto(`/#/p/${project.id}/focus/${session.id}`);
       await expect(picker).toContainText('b');
       release?.();
-      await expect(notice).toHaveAttribute('data-state', 'confirmed');
+      await expect(notice).toHaveCount(0);
       await expect(picker).toContainText('b');
       await showOptions();
       await expect(page.getByRole('combobox', { name: '思考强度' })).toHaveValue('high');
@@ -386,7 +419,8 @@ for (const width of [1280, 390]) {
       await expect(notice).toHaveAttribute('data-state', 'unconfirmed');
       await picker.click();
       await expect(dialog.getByTestId('session-model-current')).toContainText('local/b');
-      await expect(dialog.getByTestId('session-model-status')).toContainText('切换未确认：local/a');
+      await expect(dialog.getByTestId('session-model-next')).toContainText('切换未确认：local/a');
+      await expect(row('local/b')).not.toHaveAttribute('data-current');
       await expect(row('local/a')).toBeDisabled();
       await showSessionAgent(page, 'another-acp');
       await expect(picker.locator(openCodeMark)).toBeVisible();
@@ -402,7 +436,7 @@ for (const width of [1280, 390]) {
       await expect.poll(() => reads).toBeGreaterThan(beforeReads);
       expect(posts).toBe(beforePosts);
       await expect(notice).toContainText('最近读取到');
-      await expect(draft).toHaveValue('保留草稿');
+      await expectDraft(draft, '保留草稿');
       await page.goto(`/#/p/${project.id}/canvas`);
       await expect(page.getByTestId('option-feedback').first()).toHaveAttribute('data-state', 'unconfirmed');
       const cardPicker = page.getByTestId('session-model-trigger').first();
@@ -491,7 +525,7 @@ for (const width of [1280, 390]) {
         await expect(dialog.getByText('没有可选模型')).toBeVisible();
         await settled(dialog);
         await page.screenshot({ path: testInfo.outputPath('390-dark-focus-catalog-failure.png') });
-        await expect(draft).toHaveValue('目录失败时保留草稿');
+        await expectDraft(draft, '目录失败时保留草稿');
       }
     } finally {
       chunk?.release(false);
@@ -554,7 +588,7 @@ for (const width of [1280, 390]) {
       await expect(confirmation).toContainText('原会话和草稿会保留');
       await confirmation.getByRole('button', { name: '取消', exact: true }).click();
       await expect(page.getByTestId('session-model-trigger')).toBeFocused();
-      await expect(page.getByLabel('发送消息')).toHaveValue('原会话草稿');
+      await expectDraft(page.getByLabel('发送消息'), '原会话草稿');
       expect(writes).toEqual([]);
       await openConfirmation();
       await expect(confirmation.getByRole('button', { name: '新建会话', exact: true })).toBeEnabled();
@@ -570,7 +604,7 @@ for (const width of [1280, 390]) {
       const events = await (await page.request.get(`/api/sessions/${targetId}/events`)).json() as Array<{ event: { kind: string } }>;
       expect(events.some(({ event }) => event.kind === 'prompt')).toBe(false);
       await page.goto(`/#/p/${project.id}/focus/${source.id}`);
-      await expect(page.getByLabel('发送消息')).toHaveValue('原会话草稿');
+      await expectDraft(page.getByLabel('发送消息'), '原会话草稿');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

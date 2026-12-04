@@ -1,0 +1,40 @@
+#!/usr/bin/python3
+"""Outer guard: fixed inner filesystem, never mount private UDS into Chromium."""
+import os
+import re
+import socket
+import stat
+import sys
+
+args = sys.argv[1:]
+if os.getuid() == 0 or os.geteuid() == 0:
+    sys.exit('root forbidden')
+if any(arg.split('=')[0] in ('--no-sandbox', '--disable-setuid-sandbox', '--disable-seccomp-filter-sandbox', '--disable-namespace-sandbox', '--disable-gpu-sandbox', '--single-process', '--in-process-gpu', '--no-zygote', '--remote-debugging-port') for arg in args):
+    sys.exit('unsafe chromium argument')
+if '--remote-debugging-pipe' not in args:
+    sys.exit('private pipe required')
+profiles = [arg.split('=', 1)[1] for arg in args if arg.startswith('--user-data-dir=')]
+if len(profiles) != 1 or not re.fullmatch(r'/tmp/playwright_chromiumdev_profile-[A-Za-z0-9]+', profiles[0]):
+    sys.exit('invalid profile')
+profile = profiles[0]
+info = os.lstat(profile)
+if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or os.path.realpath(profile) != profile:
+    sys.exit('profile not private')
+for marker in ('/control/host.sock', '/bridge/target.sock'):
+    if not stat.S_ISSOCK(os.lstat(marker).st_mode):
+        sys.exit('outer marker absent')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+        connection.settimeout(2)
+        connection.connect(marker)
+outer_mnt = os.readlink('/proc/self/ns/mnt')
+outer_pid = os.readlink('/proc/self/ns/pid')
+os.execv('/usr/bin/bwrap', ['/usr/bin/bwrap', '--unshare-user', '--uid', '1000', '--gid', '1000', '--unshare-pid', '--die-with-parent',
+    '--ro-bind', '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib', '--symlink', 'usr/lib64', '/lib64',
+    '--dir', '/etc', '--ro-bind-try', '/etc/fonts', '/etc/fonts', '--ro-bind-try', '/etc/ssl', '/etc/ssl',
+    '--dir', '/etc/chromium', '--dir', '/etc/chromium/policies', '--dir', '/etc/chromium/policies/managed',
+    '--ro-bind', '/runtime/chromium-policy.json', '/etc/chromium/policies/managed/agent-hub.json',
+    '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--bind', profile, profile,
+    '--dir', '/runtime', '--ro-bind', '/runtime/chromium-witness.py', '/runtime/chromium-witness.py',
+    '--clearenv', '--setenv', 'HOME', profile, '--setenv', 'TMPDIR', profile,
+    '--setenv', 'XDG_CONFIG_HOME', profile + '/config', '--setenv', 'XDG_CACHE_HOME', profile + '/cache',
+    '--', '/usr/bin/python3', '/runtime/chromium-witness.py', outer_mnt, outer_pid, profile, *args])

@@ -5,6 +5,7 @@ import { test, expect } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
 import { showSessionAgent } from './session-composer-controls.ts';
+import { expectDraft } from './composer-draft.ts';
 
 test.afterAll(() => stopFakeWorker());
 
@@ -94,7 +95,9 @@ for (const width of [1280, 390]) {
       } else {
         await expect(search).toBeFocused();
       }
-      await expect(pickerDialog.getByRole('option', { name: /Lumen R2.*本机 · native.*native\/a.*当前/ })).toBeVisible();
+      const reported = pickerDialog.getByRole('option', { name: /Lumen R2.*本机 · native.*native\/a.*最近报告/ });
+      await expect(reported).toBeVisible();
+      await expect(reported).not.toHaveAttribute('data-current');
       await expect(pickerDialog.getByRole('option', { name: /Lumen R2.*Hub · hub-nova.*hub-nova\/lumen-2/ })).toBeVisible();
       await search.fill('hub · hub-nova');
       await expect(pickerDialog.getByRole('option')).toHaveCount(1);
@@ -156,7 +159,7 @@ for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 844 });
       expect(creates).toHaveLength(0);
       expect(firsts).toHaveLength(0);
-      await expect(draft).toHaveValue('原会话草稿');
+      await expectDraft(draft, '原会话草稿');
       await openPicker();
       await model.click();
       await expect(page.getByTestId('handoff-confirm')).toContainText('同一台机器、同一工作区');
@@ -166,7 +169,7 @@ for (const width of [1280, 390]) {
       await page.getByTestId('handoff-confirm').getByRole('button', { name: '取消' }).click();
       await expect(trigger).toBeFocused();
       expect(creates).toHaveLength(0);
-      await expect(draft).toHaveValue('原会话草稿');
+      await expectDraft(draft, '原会话草稿');
       await openPicker();
       await model.click();
       // Keep polling from changing the rendered offer before confirmation starts.
@@ -259,7 +262,7 @@ for (const width of [1280, 390]) {
       await expect(gate).not.toContainText('启动结果未知');
       await gate.getByRole('link', { name: '返回来源会话' }).click();
       // Reload intentionally resets the app's in-memory drafts; navigation alone does not.
-      await expect(draft).toHaveValue('');
+      await expectDraft(draft, '');
       // The same gate guards canvas cards, including loading, available history and failed/unknown startup.
       accepted = false;
       completed = false;

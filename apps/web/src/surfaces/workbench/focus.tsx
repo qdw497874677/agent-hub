@@ -1,4 +1,5 @@
 import { DeliveryContext, useDeliveries } from '../../atoms/delivery-note.tsx';
+import { ApprovalBar } from '../../atoms/approval-jump.tsx';
 import { ProvenanceRow } from '../../atoms/provenance-row.tsx';
 import { COORDINATOR_TITLE, UNASSIGNED_TITLE } from '../../atoms/session-groups.ts';
 import { useCoordinators } from '../../shell/coordinators.ts';
@@ -27,14 +28,15 @@ import { ScrollToEnd } from '../../atoms/scroll-to-end.tsx';
 import { backgroundActivityText } from '../../atoms/background-activity.ts';
 import { useBackgroundActivity } from '../../atoms/use-background-activity.ts';
 import { useTurnProgress } from '../../atoms/use-turn-progress.ts';
-import { turnHint, uncertainTurnDeliveryIds, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { queuedDeliveryText, turnHint, turnHintPlacement, uncertainTurnDeliveryIds, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { TurnActivity } from '../../atoms/turn-activity.tsx';
 import { useWorkers, resolveWorker } from '../../shell/workers.tsx';
 import { UncertainTurnNotice } from '../../atoms/uncertain-turn-notice.tsx';
 import { sessionCommands } from '../../atoms/commands.ts';
 import { useIsFetching, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FILES_QUERY, shown } from '../../atoms/files-core.ts';
 import { filesInvalidationKeys, filesKeys, gitKeys, sessionKeys, taskKeys } from '../../shell/query-keys.ts';
-import { filesApi } from '../../shell/api.ts';
+import { deliveryApi, filesApi } from '../../shell/api.ts';
 import { FilesBrowser, type ChangesJump, type Reveal } from '../../atoms/files-browser.tsx';
 import { appendRef } from '../../atoms/diff-selection.ts';
 import { GitDialog, PullRequestChips } from './git-dialog.tsx';
@@ -43,6 +45,7 @@ import { useAddRepository } from './use-add-repository.ts';
 import { WorkspaceSheet } from './workspace-sheet.tsx';
 import { gitApi } from '../../shell/api.ts';
 import { FileLinksContext, type FileLinks } from '../../atoms/file-links.tsx';
+import { useOpenWorkspaceResource } from '../../atoms/workspace-resource-context.ts';
 import { SESSION_TABS, readStoredTab, sessionTabLabel, storeTab, type SessionTab } from '../../atoms/session-tabs.ts';
 import { DevelopmentServicesButton, useDevelopmentServices } from './development-services.tsx';
 import { RewindDialog } from '../../atoms/rewind-dialog.tsx';
@@ -63,7 +66,9 @@ import { DELETE_HINT, FORK_HINT, normalizeSessionTitle, pinHint, settleGate } fr
 import { useSessionActions } from '../../atoms/use-session-actions.ts';
 import { environmentNotice } from '../../atoms/environment-notice.ts';
 import type { PendingPrompt } from '../../atoms/pending-prompt.ts';
-import { heldPromptSeqs, markQueued } from '../../atoms/prompt-delivery.ts';
+import { heldPromptSeqs, markQueued, placeAfterTurns, queuedStack, withoutPrompts } from '../../atoms/prompt-delivery.ts';
+import { QueuedStack, queuedStackNote, type QueuedItem } from '../../atoms/queued-stack.tsx';
+import { RequestFailed } from '../../shell/api/http.ts';
 import { PendingPrompts, usePromptDelivery } from '../../atoms/prompt-delivery.tsx';
 import { WorktreeStatusLine } from './worktree-status.tsx';
 import { SessionGroupLine } from './session-group.tsx';
@@ -217,7 +222,11 @@ export function FocusView({
     setFindOpen(false);
   }, [session.id]);
   const queries = useQueryClient();
-  const [tab, setTab] = useState<SessionTab>(() => initialTarget === 'messages' ? 'details' : initialTarget === 'timeline' ? 'chat' : readStoredTab(documentHost ? `${documentHost}:${session.id}` : session.id) ?? 'chat');
+  // 窄屏上工具页签会盖住整页对话：重进会话（含刷新、切回）总是先看到对话（2026-12-03 决定，参照 t3code）；
+  // 宽屏工具在旁边并排，仍记住上次的页签。工作目录页的标签另算，不受影响。
+  const [tab, setTab] = useState<SessionTab>(() => initialTarget === 'messages' ? 'details' : initialTarget === 'timeline' ? 'chat'
+    : (!documentHost || documentHost === 'focus') && window.innerWidth < 768 ? 'chat'
+    : readStoredTab(documentHost ? `${documentHost}:${session.id}` : session.id) ?? 'chat');
   const [expandedChanges, setExpandedChanges] = useState(false);
   const tabStorageKey = documentHost ? `${documentHost}:${session.id}` : session.id;
   const [viewWidth, setViewWidth] = useState(0);
@@ -276,6 +285,63 @@ export function FocusView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [tab]);
   /**
+   * 参照 t3code 的会话快捷键（只认这条会话视图里的，画布上开着几条时只有焦点所在的那条响应）：
+   * - ⌘/Ctrl+D：开 / 关「改动」（t3 的 diff.toggle）。在输入框里也能用，除了别的 input。
+   * - ⌘/Ctrl+Shift+M：打开 Agent 与模型选择器（t3 的 modelPicker.toggle）。
+   */
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent): void {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.defaultPrevented) return;
+      const key = event.key.toLowerCase();
+      const diff = key === 'd' && !event.shiftKey;
+      const model = key === 'm' && event.shiftKey;
+      if (!diff && !model) return;
+      const host = viewRef.current;
+      if (host === null || host.closest('[inert]') || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const composer = target?.closest('[data-testid="composer-editor"]') !== null && target !== null;
+      if (isTypingTarget(event.target) && !composer) return;
+      const owner = event.target instanceof Node ? event.target : document.activeElement;
+      const inside = owner !== null && host.contains(owner);
+      const idle = document.activeElement === null || document.activeElement === document.body;
+      const alone = idle && document.querySelectorAll('[data-focus-view]').length === 1;
+      if (!inside && !alone) return;
+      if (diff) {
+        event.preventDefault();
+        setExpandedChanges(false);
+        setTab((current) => current === 'changes' ? 'chat' : 'changes');
+        return;
+      }
+      const trigger = host.querySelector<HTMLButtonElement>('[data-testid="session-model-trigger"]:not(:disabled)');
+      if (!trigger || tab !== 'chat' && !splitChanges) return;
+      event.preventDefault();
+      trigger.focus({ preventScroll: true });
+      trigger.click();
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [tab, splitChanges]);
+  /**
+   * 进入会话时把光标放进输入框（t3 的 useFocusComposerOnThreadOpen）：只在精确指针的宽屏上做，
+   * 触屏不主动弹键盘；焦点已经在别处（比如刚点了侧栏里的重命名框）就不抢。
+   */
+  useEffect(() => {
+    if (tab !== 'chat' || window.matchMedia('(any-pointer: coarse)').matches || window.innerWidth < 768) return;
+    // 输入框可能还在等会话 / 记录加载：最多等 3 秒，期间用户自己点了别处就放弃。
+    let tries = 0;
+    const timer = window.setInterval(() => {
+      tries += 1;
+      const idle = document.activeElement === null || document.activeElement === document.body;
+      if (!idle || tries > 30) { window.clearInterval(timer); return; }
+      if (document.querySelector('[role="dialog"]')) return;
+      const editor = viewRef.current?.querySelector<HTMLElement>('[data-testid="composer-editor"][contenteditable="true"]');
+      if (!editor) return;
+      editor.focus({ preventScroll: true });
+      window.clearInterval(timer);
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [session.id, tab]);
+  /**
    * diff 里选了段代码要引用到对话：草稿在宿主这层拼（输入框不受控，只能拼好再推回去），
    * nonce 让 Composer 知道「这是新引用，去同步一次」。切回对话页，人接着写问题。
    */
@@ -323,6 +389,16 @@ export function FocusView({
     quoteSeq.current += 1;
     setQuote({ text, nonce: quoteSeq.current, focus: !window.matchMedia('(any-pointer: coarse)').matches });
   };
+  // 撤回的排队消息放回输入框：草稿里已有字就接在后面，不覆盖。
+  const restoreToChat = (message: string) => {
+    const base = draftRef.current;
+    const text = base.trim() === '' ? message : base + (base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n') + message;
+    draftRef.current = text;
+    onDraftChange(text);
+    setTab('chat');
+    quoteSeq.current += 1;
+    setQuote({ text, nonce: quoteSeq.current, focus: !window.matchMedia('(any-pointer: coarse)').matches });
+  };
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || tab === 'chat' || event.defaultPrevented || !viewRef.current?.contains(document.activeElement) || document.querySelector('[role="dialog"]')) return;
@@ -337,14 +413,23 @@ export function FocusView({
   }, [session.id]);
   // 工具参数里的路径可点：只认这条会话工作目录里的（老会话没有工作目录就只认相对路径）
   const workspaceRoot = canvas.workspaces.find((w) => w.id === session.workspaceId)?.path ?? null;
+  const openWorkspaceResource = useOpenWorkspaceResource();
   const fileLinks = useMemo<FileLinks>(() => ({
     root: workspaceRoot,
     open: (target) => {
+      // Chat tool paths have no member identity in a multi-repository session.
+      if (openWorkspaceResource && groupId === null && session.workspaceId && workspaceRoot) {
+        openWorkspaceResource({ kind: 'file', sessionId: session.id, workspaceId: session.workspaceId, member: null, ...target });
+        return;
+      }
       setReveal((prev) => ({ ...target, nonce: (prev?.nonce ?? 0) + 1 }));
       setTab('files');
     },
+    ...(openWorkspaceResource && groupId === null && session.workspaceId && workspaceRoot ? {
+      openDocument: (target: import('../../atoms/tool-format.ts').FileTarget) => openWorkspaceResource({ kind: 'file', sessionId: session.id, workspaceId: session.workspaceId!, member: null, ...target })
+    } : {}),
     openChanges: () => showChanges(null)
-  }), [workspaceRoot, showChanges]);
+  }), [workspaceRoot, showChanges, openWorkspaceResource, groupId, session.id, session.workspaceId]);
   useEffect(() => {
     const opened = tab;
     setVisited((current) => current.has(opened) ? current : new Set([...current, opened]));
@@ -660,7 +745,11 @@ export function FocusView({
   const uncertainTurn = uncertainDeliveryIds.length > 0;
   const canInterrupt = turnRunning && !uncertainTurn && startupState !== 'offline' && !explicitlyOffline;
   const uncertainSeqs = new Set([...deliveriesBySeq.values()].filter((item) => uncertainDeliveryIds.includes(item.id)).map((item) => item.seq));
-  const timelineBlocks = markQueued(neutralizeUncertainStops(blocks, uncertainSeqs, held), held);
+  // 设计 01：还没发出去的排队消息放在输入框上方，时间线里不画；送达后才作为普通消息出现。
+  const stack = queuedStack(deliveriesBySeq.values(), blocks);
+  const placedBlocks = placeAfterTurns(blocks, deliveriesBySeq.values(), live?.endedSeqs);
+  const timelineBlocks = markQueued(neutralizeUncertainStops(withoutPrompts(placedBlocks, stack.hidden), uncertainSeqs, held), held);
+  const approvalBlocks = useMemo(() => timelineBlocks.filter((block): block is Extract<typeof block, { kind: 'approval' }> => block.kind === 'approval'), [timelineBlocks]);
   // 显式要求显示的内容、需要回答的问题与失败工具都留在摘要外。
   const timelineItems = useMemo(
     () => groupTimeline(timelineBlocks, {
@@ -672,6 +761,77 @@ export function FocusView({
     [timelineBlocks, settings.tools, settings.thinking, turnRunning]
   );
   const promptSeqs = timelineBlocks.filter((b) => b.kind === 'prompt').map((b) => b.seq);
+  /** 正在改的那条排队消息（只记 id；原文在进入时交给输入框）。 */
+  const [editingQueued, setEditingQueued] = useState<{ id: string; text: string } | null>(null);
+  useEffect(() => setEditingQueued(null), [session.id]);
+  // 改着改着那条已经发出去了：退出编辑，改到一半的字留在输入框（Composer 负责）
+  const editingGone = editingQueued !== null && deliveriesBySeq.size > 0 && !stack.items.some((item) => item.id === editingQueued.id);
+  useEffect(() => { if (editingGone) setEditingQueued(null); }, [editingGone]);
+  const refreshDeliveries = () => queries.invalidateQueries({ queryKey: ['deliveries', session.id] });
+  const startEditQueued = (item: QueuedItem) => {
+    setTab('chat');
+    setEditingQueued({ id: item.id, text: item.text });
+  };
+  const saveQueued = async (text: string) => {
+    const target = editingQueued;
+    if (!target) return;
+    try {
+      await deliveryApi.edit(session.id, target.id, text);
+      setEditingQueued(null);
+    } catch (failure) {
+      if (failure instanceof RequestFailed && (failure.status === 409 || failure.status === 404)) {
+        setEditingQueued(null);
+        throw new Error('已经发出去了，改的字留在输入框里');
+      }
+      throw failure;
+    } finally {
+      void refreshDeliveries();
+    }
+  };
+  const removeQueued = async (item: QueuedItem) => {
+    try {
+      await deliveryApi.cancel(session.id, item.id);
+      if (editingQueued?.id === item.id) setEditingQueued(null);
+    } finally {
+      void refreshDeliveries();
+    }
+  };
+  const retryQueued = async (item: QueuedItem) => {
+    try {
+      await deliveryApi.retry(session.id, item.id);
+    } finally {
+      void refreshDeliveries();
+      void queries.invalidateQueries({ queryKey: ['session-startup', session.id] });
+    }
+  };
+  const promoteQueued = async (item: QueuedItem) => {
+    try {
+      await deliveryApi.promote(session.id, item.id);
+    } finally {
+      void refreshDeliveries();
+    }
+  };
+  /**
+   * Alt+↑（t3code 的「编辑排队消息」）：在输入框里按，改最后一条还没发出去的排队消息。
+   * 没有可改的、或已经在改，就不拦，按键照常。
+   */
+  const withdrawLatest = useRef<(() => boolean) | null>(null);
+  withdrawLatest.current = () => {
+    const latest = stack.items[stack.items.length - 1];
+    if (!latest || editingQueued !== null) return false;
+    startEditQueued(latest);
+    return true;
+  };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'ArrowUp' || !event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.defaultPrevented || event.isComposing) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (!target?.closest('[data-testid="composer-editor"]') || !viewRef.current?.contains(target)) return;
+      if (withdrawLatest.current?.()) event.preventDefault();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
   /** 问话 seq 之前那一轮（上一句问话开头的那轮）。 */
   const badgeBefore = (seq: number) => {
     const i = promptSeqs.indexOf(seq);
@@ -697,12 +857,14 @@ export function FocusView({
   // 记录不完整时，隐藏运行时提示不应让气泡重新冒出被动的「发送中」。
   // 不确定送达仍须可见；失败和需要操作的排队状态由 DeliveryNote 自己保留。
   const lastDelivery = lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt);
-  const quietLastPrompt = delivery.pending.length === 0 && (visibleHint !== null || (
-    Boolean(syncState) && !(lastDelivery && uncertainDeliveryIds.includes(lastDelivery.id))
-  ));
   // 批准卡仍然保留原有回合和停止行为；只让动画为尚未处理的批准让位。
   const currentTurn = lastPrompt === undefined ? blocks : blocks.filter((block) => block.seq > lastPrompt);
   const hasPendingApproval = currentTurn.some((block) => block.kind === 'approval' && block.resolved === null);
+  const hintPlacement = turnHintPlacement(visibleHint, hasPendingApproval,
+    lastDelivery?.state === 'sending' && (newestPending === undefined || newestPending.seq === lastPrompt));
+  const quietLastPrompt = delivery.pending.length === 0 && (hintPlacement !== null || (
+    Boolean(syncState) && !(lastDelivery && uncertainDeliveryIds.includes(lastDelivery.id))
+  ));
   // 输入框上方保留上下文用量和桌面分支；窄屏通过工作区入口查看分支。
   const showStatusRow = Boolean(live?.contextUsage || (!narrow && (gitState?.isGit || repo.isCombo)));
   const openTurn = (turn: number) => showChanges({ base: `turn:${turn}` });
@@ -806,20 +968,20 @@ export function FocusView({
    * 先把用户的气泡放上去，再等服务端把 prompt 写进 journal。慢的是 ensureHosted，不该让输入框空着等。
    * 回执只说明「已接收」；真正让气泡消失的是 journal 里出现同一个 clientMessageId。
    */
-  async function sendMessage(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean> {
+  async function sendMessage(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean | 'unknown'> {
     setBusy(true);
     setError(null);
     try {
       const pending = delivery.deliver(text, attachments);
       // 立即恢复跟随，乐观气泡提交后由观察器贴底；之后的读者手势仍可打断。
       scrollToEnd(false);
-      await pending;
+      const ack = await pending;
       // 新回合已经交出去：让待办/角标尽快按新事件重算，别还挂着刚才那条「等回答」。
       void queries.invalidateQueries({ queryKey: ['attention'] });
       void queries.invalidateQueries({ queryKey: ['deliveries', session.id] });
       void queries.invalidateQueries({ queryKey: ['session-startup', session.id] });
       onChanged();
-      return true;
+      return ack ? true : 'unknown';
     } catch (failure) {
       setError((failure as Error).message);
       return false;
@@ -919,7 +1081,6 @@ export function FocusView({
           attention={status === 'done' && answerItem ? { possible: answerItem.possible } : null}
           compact={tightHeader}
         />
-        {streamState === 'reconnecting' ? <span role="status" className="shrink-0 text-meta text-tertiary">重新连接中…</span> : null}
         {documentTabs ?? (narrow && !independentWorkdir ? <SessionSwitcher canvas={canvas} session={session} compact status={status} lastSeq={live?.lastSeq ?? session.lastSeq} onOpen={onOpenSession} /> : null)}
         {!veryNarrow ? <div role="toolbar" aria-label="会话工具" data-testid="session-tabs" className="flex min-w-7 shrink items-center gap-0.5 overflow-x-auto">
           {tabs.map((t) => <button key={t} type="button" id={`session-tab-${t}`} data-testid={`session-tab-${t}`} aria-pressed={tab === t} aria-label={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} onClick={() => { setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} className={`min-h-[44px] rounded-sm text-meta ${narrow ? 'min-w-7 px-1' : 'px-2'} ${tab === t ? 'border-b-2 border-sage text-primary' : 'text-tertiary hover:text-primary'}`}>{narrow ? <span aria-hidden>{t === 'files' ? '▤' : t === 'changes' ? '◫' : 'ⓘ'}</span> : sessionTabLabel(t, t === 'changes' ? changeCount : undefined)}</button>)}
@@ -1260,20 +1421,20 @@ export function FocusView({
                 <span className="h-px flex-1 border-t border-dashed border-sage" />
               </div>
             ) : null}
-            {/* 有记录时保留状态行；空会话加载完成后不留空栏。 */}
-            {hasMessages || historyState !== 'loaded' || syncState ? <div className="min-h-11">
+            {/* 保留状态行的位置，断线与补齐不会挪动阅读内容。 */}
+            <div className="min-h-11">
               {historyState !== 'loaded' ? (
                 <div data-testid="session-history-state" role={historyState === 'error' ? 'alert' : 'status'} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-tertiary">
                   <span>{historyState === 'error' ? '会话记录读取失败' : '正在读取会话记录…'}</span>
                   {historyState === 'error' ? <button type="button" onClick={onRetryHistory} className="min-h-11 text-sage underline underline-offset-2">重试</button> : null}
                 </div>
-              ) : syncState ? (
+              ) : syncState && (streamState === undefined || streamState === 'open') ? (
                 <div data-testid="session-sync-state" data-state={syncState} role={syncState === 'stale' ? 'alert' : 'status'} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-tertiary">
                   <span>{syncState === 'syncing' ? '正在补齐会话记录…' : '会话记录未同步'}</span>
                   {syncState === 'stale' && onRetrySync ? <button type="button" onClick={onRetrySync} className="min-h-11 text-sage underline underline-offset-2">重试</button> : null}
                 </div>
               ) : null}
-            </div> : null}
+            </div>
             <div
               data-testid="session-startup-status"
               data-state={startupState}
@@ -1292,9 +1453,9 @@ export function FocusView({
               <p className="text-meta text-tertiary">这条会话还没有说话。在下面写一句，交给 {agentLabel}。</p>
             ) : null : (
               <FileLinksContext.Provider value={fileLinks}>
-                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds }}>
+                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds, endedDeliveryIds: live?.endedDeliveryIds, onWithdrawn: restoreToChat }}>
                   {timelineItems.map((item) => {
-                    const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false) => (
+                    const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false, onRewind: (() => void) | null = null) => (
                       <ChatBlock
                         key={index}
                         block={block}
@@ -1309,28 +1470,30 @@ export function FocusView({
                         recovered={recovered}
                         searchOpen={findOpen}
                         onQuoteMessage={quoteMessageToChat}
+                        onRewind={onRewind}
                       />
                     );
                     if (item.type === 'work') {
                       return (
                         <WorkGroup key={`${session.id}:${item.key}`} summary={item.summary} defaultOpen={item.open} live={item.live} stale={Boolean(syncState)} forceOpen={findOpen}>
                           {(open, mounted) => item.items.map((entry) => (
-                            <div key={entry.index} data-testid="work-group-entry" hidden={!open}>{mounted ? renderBlock(entry, true) : null}</div>
+                            <div key={entry.index} data-testid="work-group-entry" className="step-in" hidden={!open}>{mounted ? renderBlock(entry, true) : null}</div>
                           ))}
                         </WorkGroup>
                       );
                     }
                     const { block, index } = item;
                     return (
-                      <TurnFrag key={index} badge={block.kind === 'prompt' ? badgeBefore(block.seq) : null} onOpen={openTurn}
-                        onRewind={block.kind === 'prompt' && block.seq > 0 ? () => setRewindAt(block.seq) : null}>
-                        {renderBlock(item)}
+                      <TurnFrag key={index} badge={block.kind === 'prompt' ? badgeBefore(block.seq) : null} onOpen={openTurn}>
+                        {renderBlock(item, false, block.kind === 'prompt' && block.seq > 0 ? () => setRewindAt(block.seq) : null)}
+                        {block.kind === 'prompt' && block.seq === lastPrompt && hintPlacement === 'after-prompt' && visibleHint ? <TurnActivity hint={visibleHint} /> : null}
                       </TurnFrag>
                     );
                   })}
                   {lastBadge ? <TurnBadge turn={lastBadge} onOpen={openTurn} /> : null}
                   {/* 还没写进对话的消息：就是列表末尾的普通气泡，和 journal 用的是同一套外壳 */}
                   <PendingPrompts
+                    onCheck={async (pending) => { const found = await delivery.check(pending); if (found) onChanged(); return found; }}
                     pending={delivery.pending}
                     onRetry={(pending) => void retryPending(pending)}
                     onDiscard={delivery.discard}
@@ -1350,36 +1513,14 @@ export function FocusView({
                         running={false}
                         showAuthor={showAuthor}
                         queued={pending.state === 'queued'}
+                        onQuoteMessage={quoteMessageToChat}
                       />
                     )}
                   />
                   {reason && !uncertainTurn && !['error', 'stopped'].includes(timelineBlocks[timelineBlocks.length - 1]?.kind ?? '') ? (
                     <p role="alert" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">{reason}</p>
                   ) : null}
-                  {/* 两端都只在对话末尾显示当前进度；空槽保留位置，避免同步时挪动原有消息。 */}
-                  <div className="min-h-8">
-                    {visibleHint ? (
-                      <p
-                        className="flex min-h-8 min-w-0 items-center gap-2 self-start text-meta text-tertiary"
-                        data-testid="turn-hint"
-                        data-stage={visibleHint.stage}
-                        data-phase={visibleHint.phase}
-                        title={visibleHint.detail}
-                        aria-label={visibleHint.detail}
-                        role="status"
-                      >
-                        {visibleHint.text === '暂未确认这一轮的结果' || hasPendingApproval || syncState ? null : (
-                          <span data-testid="turn-active-spinner" aria-hidden="true" className="relative size-[15px] shrink-0">
-                            <span className="absolute inset-0 animate-spin rounded-full border-[1.5px] border-current/25 border-t-current motion-reduce:hidden" />
-                            <svg viewBox="0 0 16 16" fill="none" className="hidden size-full motion-reduce:block" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M4 2h8M4 14h8M5 2c0 3 1 4 3 6-2 2-3 3-3 6m6-12c0 3-1 4-3 6 2 2 3 3 3 6" />
-                            </svg>
-                          </span>
-                        )}
-                        <span className="min-w-0 break-words">{visibleHint.text}</span>
-                      </p>
-                    ) : null}
-                  </div>
+                  {visibleHint && (hintPlacement === 'end' || (hintPlacement === 'after-prompt' && lastPrompt === undefined)) ? <TurnActivity hint={visibleHint} /> : null}
                 </DeliveryContext.Provider>
               </FileLinksContext.Provider>
             )}
@@ -1459,6 +1600,7 @@ export function FocusView({
               <span className="min-w-0">{envNotice.text}</span>
             </p>
           ) : null}
+          <ApprovalBar host={viewRef} blocks={approvalBlocks} sessionId={session.id} accountId={account?.id ?? null} />
           {directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
             large
             allowOfflineSend
@@ -1483,6 +1625,18 @@ export function FocusView({
             commands={sessionCommands(session, runtimeCommands, forkHint, canInterrupt)}
             projectId={canvas.project.id}
             quote={quote}
+            above={<QueuedStack
+              items={stack.items}
+              editingId={editingQueued?.id ?? null}
+              running={turnRunning}
+              note={queuedStackNote(stack.items[0] ? queuedDeliveryText(stack.items[0].seq, deliveriesBySeq.values(), uncertainDeliveryIds, queueReason) : '', turnRunning)}
+              narrow={narrow}
+              onEdit={startEditQueued}
+              onRemove={removeQueued}
+              onPromote={promoteQueued}
+              onRetry={startupState === 'failed' ? retryQueued : undefined}
+            />}
+            editing={editingQueued ? { key: editingQueued.id, text: editingQueued.text, onSave: saveQueued, onCancel: () => setEditingQueued(null) } : null}
           /></HandoffGate>}
           {/* 环境信息留在输入面板下方，和可编辑内容区分开。 */}
           {showStatusRow ? (
@@ -1597,38 +1751,12 @@ function TurnBadge({ turn, onOpen }: { turn: TurnRow; onOpen: (turn: number) => 
     </button>
   );
 }
-function TurnFrag({ badge, onOpen, onRewind, children }: { badge: TurnRow | null; onOpen: (turn: number) => void; onRewind: (() => void) | null; children: ReactNode }) {
+function TurnFrag({ badge, onOpen, children }: { badge: TurnRow | null; onOpen: (turn: number) => void; children: ReactNode }) {
+  // 「从这里重来」已经并进消息下方的操作行（MessageActions：图标 + ⋯ 菜单），这里只管轮次徽标。
   return (
     <>
       {badge ? <TurnBadge turn={badge} onOpen={onOpen} /> : null}
-      {onRewind ? (
-        <div className="group/msg relative flex flex-col">
-          {children}
-          <MessageMenu onRewind={onRewind} />
-        </div>
-      ) : children}
+      {children}
     </>
-  );
-}
-
-/** 用户消息下面的「⋯」：目前只有「从这里重来」。 */
-function MessageMenu({ onRewind }: { onRewind: () => void }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="relative -mt-0.5 flex justify-end">
-      <button type="button" aria-label="消息操作" aria-expanded={open} data-testid="msg-menu"
-        className="flex min-h-9 min-w-9 items-center justify-center rounded-sm px-1.5 text-meta leading-5 text-tertiary hover:bg-hair/40 hover:text-primary"
-        onClick={() => setOpen((v) => !v)}>
-        ⋯
-      </button>
-      {open ? (
-        <div role="menu" className="absolute right-0 top-6 z-20 min-w-[132px] rounded-lg border border-border bg-overlay py-1 shadow-overlay" onMouseLeave={() => setOpen(false)}>
-          <button type="button" role="menuitem" data-testid="msg-rewind" className="block w-full px-3 py-1.5 text-left text-sub text-primary hover:bg-hair/40"
-            onClick={() => { setOpen(false); onRewind(); }}>
-            从这里重来
-          </button>
-        </div>
-      ) : null}
-    </div>
   );
 }

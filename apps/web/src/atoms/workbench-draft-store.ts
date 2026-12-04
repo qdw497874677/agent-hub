@@ -1,4 +1,5 @@
 import { checkAdd, type Draft } from './attachments.ts';
+import type { PendingPrompt } from './pending-prompt.ts';
 
 export interface DraftEntry {
   readonly text: string;
@@ -13,6 +14,30 @@ const empty: DraftEntry = { text: '', items: [], revision: 0, pending: false, re
 
 /** Account-scoped, synchronous transactions; callers must not retain this across accounts. */
 export class WorkbenchDraftStore {
+  private promptEntries: Record<string, readonly PendingPrompt[]> = {};
+  private readonly storageKey: string | null;
+  constructor(accountId?: string) {
+    this.storageKey = accountId ? `agent-hub:pending-prompts:${accountId}` : null;
+    try {
+      const saved = this.storageKey ? JSON.parse(sessionStorage.getItem(this.storageKey) ?? '[]') : [];
+      if (Array.isArray(saved)) for (const row of saved) {
+        if (typeof row.sessionId !== 'string' || typeof row.id !== 'string') continue;
+        const prompt: PendingPrompt = { id: row.id, text: '刷新前发送的消息（内容未保存）', attachments: [], state: 'unknown', sentAt: 0, recovered: true };
+        this.promptEntries[row.sessionId] = [...(this.promptEntries[row.sessionId] ?? []), prompt];
+      }
+    } catch { /* Storage is optional. */ }
+  }
+  getPrompts = (id: string): readonly PendingPrompt[] => this.promptEntries[id] ?? emptyPrompts;
+  setPrompts(id: string, update: (current: readonly PendingPrompt[]) => readonly PendingPrompt[]): void {
+    const current = this.getPrompts(id);
+    const next = update(current);
+    if (next === current) return;
+    this.promptEntries = { ...this.promptEntries, [id]: next };
+    try {
+      if (this.storageKey) sessionStorage.setItem(this.storageKey, JSON.stringify(Object.entries(this.promptEntries).flatMap(([sessionId, prompts]) => prompts.map((prompt) => ({ sessionId, id: prompt.id })))));
+    } catch { /* Storage is optional. */ }
+    this.listeners.forEach((listener) => listener());
+  }
   private entries: Record<string, DraftEntry> = {};
   private texts: Record<string, string> = {};
   private locks = new Map<string, object>();
@@ -73,3 +98,4 @@ export class WorkbenchDraftStore {
     return true;
   }
 }
+const emptyPrompts: readonly PendingPrompt[] = [];

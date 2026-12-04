@@ -4,6 +4,9 @@ import { AuthorTag } from './author.tsx';
 import { ProvenanceView } from './message-provenance-view.tsx';
 import { projectMessage } from './message-provenance.ts';
 import { MessageActions } from './message-actions.tsx';
+import { messageTime } from './message-times.ts';
+import { useApprovalAnswer } from './approval-answer.ts';
+import { useAccount } from '../shell/account-context.ts';
 
 /**
  * agent 明确用提问工具问的那一句。只认工具名和输入里的字段，不从回复语气、
@@ -62,10 +65,11 @@ function AgentQuestion({ block }: { block: Extract<Block, { kind: 'tool' }> }) {
 }
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
-import { api, attachmentUrl } from '../shell/api.ts';
+import { attachmentUrl } from '../shell/api.ts';
 import {
   toolOpenByDefault,
   type ContrastDisplay,
+  type SendKey,
   type DisplaySettings,
   type ThinkingDisplay,
   type ToolDisplay
@@ -159,7 +163,7 @@ export function Dropdown({
         {icon}
       </button>
       {open ? (
-        <div role="menu" className={`absolute right-0 z-30 mt-1 ${width} rounded-lg border border-border bg-overlay py-1 shadow-overlay ${menuClassName}`}>
+        <div role="menu" className={`absolute right-0 z-30 mt-1 ${width} rounded-lg border border-border glass-overlay pop-in py-1 shadow-overlay ${menuClassName}`}>
           {children(() => setOpen(false))}
         </div>
       ) : null}
@@ -277,6 +281,16 @@ export function DisplaySettingsPanel({ settings, onChange, showTheme = true }: {
         onChange={(thinking) => onChange({ thinking })}
       />
       <Toggle label="紧凑" hint="收紧行距，一屏多看几条" checked={settings.compact} onChange={(compact) => onChange({ compact })} />
+      <Segmented<SendKey>
+        label="发送"
+        hint={settings.sendKey === 'enter' ? 'Shift+↵ 换行' : '↵ 换行'}
+        value={settings.sendKey}
+        options={[
+          ['mod-enter', 'Ctrl/⌘+↵'],
+          ['enter', '↵']
+        ]}
+        onChange={(sendKey) => onChange({ sendKey })}
+      />
       <Segmented<ContrastDisplay>
         label="增强对比"
         hint="提高次要文字与分隔线的对比度"
@@ -940,7 +954,6 @@ export function HandoffBar({ handoff }: { handoff: HandoffDto }) {
   );
 }
 
-const messageActionReserve = 'pr-[48px] pointer-fine:pr-[50px] [@media(any-pointer:coarse)]:!pr-[48px]';
 
 export function ChatBlock({
   block,
@@ -954,7 +967,8 @@ export function ChatBlock({
   recovered = false,
   stale = false,
   searchOpen = false,
-  onQuoteMessage
+  onQuoteMessage,
+  onRewind
 }: {
   block: Block;
   sessionId: string;
@@ -974,6 +988,8 @@ export function ChatBlock({
   /** 搜索时开放工具输出，退出后恢复用户的展开状态。 */
   searchOpen?: boolean;
   onQuoteMessage?: (text: string) => void;
+  /** 用户消息：「从这里重来」（分叉到这条之前）。 */
+  onRewind?: (() => void) | null;
 }) {
   if (block.kind === 'subagent') {
     const label = block.agent ?? '子代理';
@@ -1026,9 +1042,14 @@ export function ChatBlock({
     const images = block.attachments.filter((item) => item.kind === 'image');
     const others = block.attachments.filter((item) => item.kind !== 'image');
     const provenance = projectMessage(block);
-    const actions = onQuoteMessage && !queued && provenance.kind === 'ordinary' && block.text.trim() ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} /> : null;
+    // 排队中的消息还不能引用，但这一行照样占着高度：状态切换时气泡和下面那一行都不动。
+    const quotable = onQuoteMessage !== undefined && provenance.kind === 'ordinary' && block.text.trim() !== '';
+    const canQuote = quotable && !queued;
+    const actions = canQuote || onRewind ? (
+      <MessageActions key={sessionId} text={canQuote ? block.text : ''} onQuote={canQuote ? onQuoteMessage : undefined} onRewind={onRewind} at={messageTime(sessionId, block.seq)} align="end" className="min-w-0 max-w-full" />
+    ) : null;
     return (
-      <div className={`group/message relative flex min-w-0 flex-col items-end gap-1.5 ${actions ? messageActionReserve : ''}`} data-testid="msg-user">
+      <div className="group/message flex min-w-0 flex-col items-end gap-1.5" data-testid="msg-user">
         {block.handoff ? <HandoffBar handoff={block.handoff} /> : null}
         {showAuthor && provenance.kind === 'ordinary' ? <AuthorTag author={block.author} /> : null}
         {images.length > 0 ? (
@@ -1061,8 +1082,12 @@ export function ChatBlock({
             <UserPromptWithServices text={block.text} sessionId={sessionId} />
           </div>
         ) : null}
-        {actions}
-        <DeliveryNote seq={block.seq} />
+        {/* 气泡单独一行；下面只有这一行：左边是投递状态（已排队 · 撤回），右边是时间 + 操作（桌面悬停显示，手机常驻）。
+            这一行的高度固定（细指针 28px、触屏 44px），气泡本身不受影响，所以发送中 / 已排队 / 已送达之间都不跳位。 */}
+        <div data-testid="msg-meta" className={`relative flex w-full min-w-0 flex-wrap items-center justify-end gap-x-2 ${quotable || onRewind ? 'min-h-7 [@media(any-pointer:coarse)]:min-h-11' : ''}`}>
+          <DeliveryNote seq={block.seq} text={provenance.kind === 'ordinary' ? block.text : undefined} />
+          {actions}
+        </div>
       </div>
     );
   }
@@ -1094,9 +1119,9 @@ export function ChatBlock({
   }
   if (block.kind === 'thinking') return <ThinkingBlock text={block.text} settings={settings} live={last && running && !stale} />;
   if (block.kind === 'text') {
-    const actions = onQuoteMessage && block.text.trim() ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} /> : null;
+    const actions = onQuoteMessage && block.text.trim() ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} at={messageTime(sessionId, block.seq)} live={last && running && !stale} /> : null;
     return (
-      <div data-testid="msg-assistant" className={`group/message relative min-w-0 ${actions ? messageActionReserve : ''}`}>
+      <div data-testid="msg-assistant" className="group/message relative flex min-w-0 flex-col gap-0.5">
         <LogMarkdown body={block.text} className="text-chat text-primary/90" />
         {actions}
       </div>
@@ -1126,44 +1151,39 @@ export function ChatBlock({
  * 倒计时到 0 只收起按钮，显示等待结果；超时本身不是拒绝，等 journal 里的结论。
  */
 function ApprovalCard({ block, sessionId }: { block: Extract<Block, { kind: 'approval' }>; sessionId: string }) {
+  const account = useAccount();
+  if (!account) return null;
+  return <ScopedApprovalCard key={JSON.stringify([account.id, sessionId, block.id])} accountId={account.id} block={block} sessionId={sessionId} />;
+}
+
+function ScopedApprovalCard({ block, sessionId, accountId }: { block: Extract<Block, { kind: 'approval' }>; sessionId: string; accountId: string }) {
+  // 提交状态在 approval-store 里按 (账号, 会话, 审批 id) 共享：输入框上方的审批条读写同一份。
+  const { busy, submitted, error, uncertain, checking, accessDenied, checkedResolution, answer, check } = useApprovalAnswer(accountId, sessionId, block.id);
   const [now, setNow] = useState(() => Date.now());
-  const [busy, setBusy] = useState<'allow' | 'deny' | null>(null);
-  const [submitted, setSubmitted] = useState<'allow' | 'deny' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const resolved = block.resolved ?? checkedResolution;
   const left = block.expiresAt === null ? null : Math.max(0, Math.ceil((block.expiresAt - now) / 1000));
-  const open = block.resolved === null && submitted === null && (left === null || left > 0);
+  const open = resolved === null && submitted === null && !uncertain && (left === null || left > 0);
   useEffect(() => {
-    if (!open || block.expiresAt === null) return;
+    if (resolved !== null || block.expiresAt === null) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [open, block.expiresAt]);
-  const answer = async (decision: 'allow' | 'deny') => {
-    setBusy(decision);
-    setError(null);
-    try {
-      await api.respondApproval(sessionId, block.id, decision);
-      // 202 只表示请求已被接单，不是允许/拒绝的结论。先收起按钮，等 journal 的 resolved。
-      setSubmitted(decision);
-    } catch (cause) {
-      setError((cause as Error).message);
-      setBusy(null);
-    }
-  };
-  const verdict = block.resolved
-    ? block.resolved.decision === 'allow'
-      ? `已允许${block.resolved.author ? `（${block.resolved.author.name}）` : ''}`
-      : block.resolved.by === 'timeout'
+  }, [resolved, block.expiresAt]);
+  const verdict = resolved
+    ? resolved.decision === 'allow'
+      ? `已允许${resolved.author ? `（${resolved.author.name}）` : ''}`
+      : resolved.by === 'timeout'
         ? '超时，已拒绝'
-        : block.resolved.by === 'runtime'
+        : resolved.by === 'runtime'
           ? '运行时已不再等待'
-          : `已拒绝${block.resolved.author ? `（${block.resolved.author.name}）` : ''}`
+          : `已拒绝${resolved.author ? `（${resolved.author.name}）` : ''}`
     : submitted !== null
       ? null
       : open
         ? null
         : '倒计时已结束，等待结果确认';
+  if (accessDenied) return <div role="alert" data-testid="msg-approval" data-approval-id={block.id} data-state="auth" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">没有权限读取或处理审批，请检查登录状态或权限。<button type="button" data-testid="approval-check" className="ml-2 min-h-11 text-link underline disabled:opacity-50" disabled={checking} onClick={() => void check()}>{checking ? '正在核对…' : '重新读取'}</button></div>;
   return (
-    <div role="group" aria-label="需要你批准" className="flex flex-col gap-2 rounded-sm border-l-2 border-ochre bg-ochre/10 px-3 py-2 text-meta text-primary" data-testid="msg-approval" data-state={block.resolved?.decision ?? (submitted !== null ? 'submitted' : open ? 'open' : 'expired')}>
+    <div role="group" aria-label="需要你批准" className="flex flex-col gap-2 rounded-sm border-l-2 border-ochre bg-ochre/10 px-3 py-2 text-meta text-primary" data-testid="msg-approval" data-approval-id={block.id} data-state={resolved?.decision ?? (submitted !== null ? 'submitted' : left === 0 ? 'expired' : uncertain ? 'unknown' : 'open')}>
       <p className="font-medium text-ochre">需要你批准</p>
       <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-secondary">{block.title || '（运行时没说要做什么）'}</pre>
       {block.detail ? <p className="whitespace-pre-wrap text-secondary">{block.detail}</p> : null}
@@ -1179,12 +1199,14 @@ function ApprovalCard({ block, sessionId }: { block: Extract<Block, { kind: 'app
           </div>
           {left !== null ? <p className="text-tertiary" data-testid="approval-countdown">{left} 秒内不回答就当拒绝</p> : null}
         </>
-      ) : submitted !== null && block.resolved === null ? (
+      ) : submitted !== null && resolved === null ? (
         <p className="text-secondary" data-testid="approval-submitted" role="status">已提交，等待结果确认</p>
+      ) : uncertain && resolved === null ? (
+        <><p className="text-secondary" role="status">{left === 0 ? '倒计时已结束，等待结果确认' : '提交结果待确认'}</p><button type="button" data-testid="approval-check" className="min-h-11 self-start text-link underline underline-offset-2 disabled:opacity-50" disabled={checking} onClick={() => void check()}>{checking ? '正在核对…' : '核对会话记录'}</button></>
       ) : verdict !== null ? (
         <p className="text-secondary" data-testid="approval-verdict">{verdict}</p>
       ) : null}
-      {error ? <p role="alert" className="text-rust">{error}</p> : null}
+      {error && resolved === null ? <p role="alert" className="text-rust">{error}</p> : null}
     </div>
   );
 }

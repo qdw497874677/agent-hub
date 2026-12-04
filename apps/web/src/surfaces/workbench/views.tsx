@@ -755,6 +755,16 @@ export function SearchPalette({
 
   useEffect(() => {
     input.current?.focus();
+    // 刚关掉的浮层（比如模型选择器）会在退场动画结束后把焦点还给它的按钮。
+    // 面板刚打开的这一小会儿里，焦点被挪到面板外就拉回搜索框；之后用户自己点别处不再干预。
+    const pull = (event: FocusEvent) => {
+      const box = input.current;
+      const dialog = box?.closest('[role="dialog"]');
+      if (box && dialog && event.target instanceof Node && !dialog.contains(event.target)) box.focus({ preventScroll: true });
+    };
+    document.addEventListener('focusin', pull);
+    const timer = window.setTimeout(() => document.removeEventListener('focusin', pull), 600);
+    return () => { window.clearTimeout(timer); document.removeEventListener('focusin', pull); };
   }, []);
 
   const results = useQuery({
@@ -794,11 +804,11 @@ export function SearchPalette({
   let lastGroup = '';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 px-3 pt-16 md:pt-24" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center glass-backdrop px-3 pt-16 md:pt-24" onClick={onClose}>
       <div
         role="dialog"
         aria-label="命令面板"
-        className="flex max-h-[70vh] w-full max-w-[600px] flex-col overflow-hidden rounded-overlay border border-border bg-overlay shadow-overlay"
+        className="flex max-h-[70vh] w-full max-w-[600px] flex-col overflow-hidden rounded-overlay border border-border glass-dialog shadow-overlay"
         onClick={(event) => event.stopPropagation()}
       >
         <div className="flex items-center gap-2 border-b border-hair px-3">

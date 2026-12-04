@@ -152,6 +152,7 @@ export interface ProcessInfo {
 }
 
 export interface NodeGateway {
+  supportsOpenCodeRelayCatalog?(workerId: string): boolean;
   supportsTurnReceipt?(sessionId: SessionId, workerId: string, startAttemptId: string): boolean;
   /** Opaque identity of the current eligible connection, or null if unavailable. */
   sessionStartConnection?(workerId: string): string | null;

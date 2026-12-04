@@ -16,6 +16,7 @@ export interface DevelopmentServicesRoutes {
   readonly directory: ReturnType<typeof createDevelopmentServices>;
   readonly preview: ReturnType<typeof createDevelopmentPreview> | null;
   readonly hubPort: number;
+  readonly browser?: { available(selection: DevelopmentServiceSelection): boolean } | null;
 }
 
 export function installDevelopmentServicesRoutes(app: Hono, options: DevelopmentServicesRoutes | undefined, principalOf: (c: Context) => Principal | null): void {
@@ -43,14 +44,16 @@ export function installDevelopmentServicesRoutes(app: Hono, options: Development
     const result = await options.directory.worker(actor, c.req.param('id'));
     // Keep discovery available over remote entrances; only loopback may advertise opening.
     const local = c.req.header('host') === `127.0.0.1:${options.hubPort}` && new URL(c.req.url).protocol === 'http:' && c.req.header('x-forwarded-proto') === undefined && c.req.header('x-forwarded-host') === undefined;
-    return result ? c.json({ ...result, manualAvailable: local && options.preview !== null, groups: result.groups.map((group) => ({ ...group, services: group.services.map((item) => ({ ...item, openable: local && item.openable })) })) }) : notAvailable(c);
+    return result ? c.json({ ...result, manualAvailable: local && options.preview !== null, groups: result.groups.map((group) => ({ ...group, services: group.services.map((item) => ({ ...item, openable: local && options.preview !== null && item.openable })) })) }) : notAvailable(c);
   });
   app.get(`${prefix}/services/:id`, async (c) => {
     const actor = actorOf(c);
     if (!options || !actor) return notAvailable(c);
     const selected = await options.directory.service(actor, c.req.param('id'));
-    const local = c.req.header('host') === `127.0.0.1:${options.hubPort}` && new URL(c.req.url).protocol === 'http:' && c.req.header('x-forwarded-proto') === undefined && c.req.header('x-forwarded-host') === undefined;
-    return selected ? c.json({ service: { ...project(selected), openable: local && selected.openable } }) : notAvailable(c);
+    const host = `127.0.0.1:${options.hubPort}`;
+    const local = c.req.header('host') === host && new URL(c.req.url).protocol === 'http:' && c.req.header('x-forwarded-proto') === undefined && c.req.header('x-forwarded-host') === undefined;
+    const origin = c.req.header('origin');
+    return selected ? c.json({ service: { ...project(selected), openable: local && options.preview !== null && selected.openable, ...(local && (!origin || origin === `http://${host}`) && selected.browserOpenable && options.browser?.available({ ...selected, openable: true }) ? { browserAvailable: true } : {}) } }) : notAvailable(c);
   });
   app.post(`${prefix}/open`, bounded, async (c) => {
     const actor = actorOf(c);

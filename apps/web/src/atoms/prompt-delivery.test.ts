@@ -5,7 +5,10 @@ import {
   heldPromptSeqs,
   markQueued,
   nextAckDelay,
-  pendingBubbles
+  pendingBubbles,
+  placeAfterTurns,
+  queuedStack,
+  withoutPrompts
 } from './prompt-delivery.ts';
 import { ACK_TIMEOUT_MS, type PendingPrompt } from './pending-prompt.ts';
 
@@ -89,4 +92,45 @@ test('下次超时取最近的一条；已回执 / 已未送达的不再计时',
 
 test('宽限是正的：定时器不会比超时点更早醒', () => {
   assert.ok(ACK_GRACE_MS > 0);
+});
+
+test('排队那一摞：只收 queued 且 attempt=0，按 createdAt、seq 排；摞里的和从摞里撤掉的不画在时间线', () => {
+  const d = (id: string, seq: number, state: string, attempt = 0, createdAt = 1) => ({ id, seq, state, attempt, createdAt });
+  const blocks = [
+    { kind: 'prompt', seq: 1, text: 'A', attachments: [] },
+    { kind: 'text', seq: 2 },
+    { kind: 'prompt', seq: 3, text: 'B', attachments: [{}, {}] },
+    { kind: 'prompt', seq: 4, text: 'C', attachments: [] },
+    { kind: 'prompt', seq: 5, text: '撤回的', attachments: [] },
+    { kind: 'prompt', seq: 6, text: '重试后撤回', attachments: [] },
+    { kind: 'prompt', seq: 7, text: '重试中', attachments: [] }
+  ];
+  const { items, hidden } = queuedStack([
+    d('a', 1, 'sending'), d('c', 4, 'queued', 0, 1), d('b', 3, 'queued', 0, 1), d('x', 5, 'cancelled'),
+    d('y', 6, 'cancelled', 2), d('z', 7, 'queued', 1), d('late', 9, 'queued', 0, 2)
+  ], blocks);
+  assert.deepEqual(items, [
+    { id: 'b', seq: 3, text: 'B', attachments: 2 },
+    { id: 'c', seq: 4, text: 'C', attachments: 0 }
+  ]);
+  assert.deepEqual([...hidden].sort((x, y) => x - y), [3, 4, 5]);
+  assert.deepEqual(withoutPrompts(blocks, hidden).map((b) => b.seq), [1, 2, 6, 7]);
+  assert.equal(withoutPrompts(blocks, new Set()), blocks);
+});
+
+test('排队消息送达后摆到上一轮精确 ended 之后；没发出去的、没有 ended 的不动', () => {
+  const d = (id: string, seq: number, state: string, createdAt: number) => ({ id, seq, state, attempt: 1, createdAt });
+  // 1 hold 问 · 2 回答 · 3 排队第一句 · 4 排队第二句 · 5 hold 停止 · 6 第一句的回答 · 7 第一句 ended（无块）· 8 第二句的回答
+  const blocks = [
+    { kind: 'prompt', seq: 1 }, { kind: 'text', seq: 2 }, { kind: 'prompt', seq: 3 }, { kind: 'prompt', seq: 4 },
+    { kind: 'stopped', seq: 5 }, { kind: 'text', seq: 6 }, { kind: 'text', seq: 8 }
+  ];
+  const ended = { h: 5, a: 7 };
+  const placed = placeAfterTurns(blocks, [d('h', 1, 'delivered', 1), d('a', 3, 'delivered', 2), d('b', 4, 'sending', 3)], ended);
+  assert.deepEqual(placed.map((b) => `${b.kind}:${b.seq}`), ['prompt:1', 'text:2', 'stopped:5', 'prompt:3', 'text:6', 'prompt:4', 'text:8']);
+  // 第二句还在排队（未发出）：不动；被撤回的不参与顺序
+  const waiting = placeAfterTurns(blocks, [d('h', 1, 'delivered', 1), d('x', 2, 'cancelled', 2), d('a', 3, 'delivered', 2), d('b', 4, 'queued', 3)], ended);
+  assert.deepEqual(waiting.map((b) => b.seq), [1, 2, 4, 5, 3, 6, 8]);
+  assert.equal(placeAfterTurns(blocks, [d('h', 1, 'delivered', 1), d('a', 3, 'delivered', 2)], {}), blocks, '没有精确 ended：原样');
+  assert.equal(placeAfterTurns(blocks, [], undefined), blocks);
 });

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { FAKE_AGENT_ID, ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
+import { expectDraft } from './composer-draft.ts';
 
 for (const width of [1280, 390]) {
   test(`运行时初始化期间可以排队，失败后明确重试 (${width}px)`, async ({ page, baseURL }) => {
@@ -36,21 +37,25 @@ for (const width of [1280, 390]) {
       for (const key of ['a', 'b', 'withdraw']) {
         await composer.fill(`please-mark:${key}`);
         await page.getByRole('button', { name: /^(发送|排队发送)$/ }).click();
-        await expect(composer).toHaveValue('');
+        await expectDraft(composer, '');
       }
       await expect.poll(states).toEqual(['queued:0', 'queued:0', 'queued:0']);
       for (const key of ['a', 'b', 'withdraw']) expect(count(key)).toBe(0);
-      const notes = page.getByTestId('delivery-note');
-      await expect(notes).toHaveCount(3);
-      await expect(notes.first()).toContainText('已排队 · 等待运行时就绪');
-      await expect(notes.nth(1)).toContainText('已排队 · 前面还有消息');
-      await expect(notes.getByRole('button', { name: '撤回' })).toHaveCount(3);
+      // 设计 01：排队的消息在输入框上方那一摞里（手机上先展开），原因写在折叠条上
+      const toggle = page.getByTestId('queued-stack-toggle');
+      await expect(toggle).toContainText('排队中 3 条');
+      if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+      const items = page.getByTestId('queued-item');
+      await expect(items).toHaveCount(3);
+      await expect(page.getByTestId('queued-stack-note')).toContainText('等待运行时就绪');
+      await expect(items.getByTestId('queued-remove')).toHaveCount(3);
+      await expect(page.getByTestId('delivery-note')).toHaveCount(0);
 
       writeFileSync(`${gate}.fail`, 'fail\n');
       await expect(startup).toHaveAttribute('data-state', 'failed');
       await expect.poll(states).toEqual(['queued:0', 'queued:0', 'queued:0']);
       await expect(page.getByRole('button', { name: '立即重试' })).toHaveCount(1);
-      const withdrawals = page.getByTestId('delivery-note').getByRole('button', { name: '撤回' });
+      const withdrawals = items.getByTestId('queued-remove');
       await expect(withdrawals).toHaveCount(3);
       await withdrawals.last().click();
       await expect.poll(states).toEqual(['queued:0', 'queued:0', 'cancelled:0']);

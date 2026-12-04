@@ -215,11 +215,12 @@ test.describe('手机 390', () => {
     expect(pendingBox!.y, '新任务滚进了视口').toBeLessThan(844);
     await expect(page.getByTestId('list-unstarted')).toContainText('2 个任务');
 
-    // 回执上的「开始会话」直接打开派生面板；环境仍然要人明确选，不替用户猜机器。
+    // 回执上的「开始会话」直接打开派生面板；2026-12-03 起预选上次用的工作目录（workspaces.md §9.3），
+    // 这个项目之前开过会话，所以机器和目录已经选好、可以直接开始。
     await page.getByTestId('task-created-start').click();
     const run = page.getByRole('dialog', { name: '开始会话' });
     await expect(run).toBeVisible();
     await expect(run.getByText('为这条任务开一条新会话')).toBeVisible();
-    await expect(run.getByRole('button', { name: '开始', exact: true })).toBeDisabled();
+    await expect(run.getByRole('radiogroup', { name: '选择工作目录' }).locator('[role="radio"][aria-checked="true"]')).toHaveCount(1);
   });
 });

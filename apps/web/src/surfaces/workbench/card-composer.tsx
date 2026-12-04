@@ -3,6 +3,7 @@ import type { AttachmentInputDto, SessionDto } from '../../shell/api.ts';
 import { useOfflineNotice } from '../../shell/workers.tsx';
 import { ActionDot, OfflineNotice } from '../../atoms/composer-parts.tsx';
 import { composerKeyAction, currentPlatform, sendKeyHint } from '../../atoms/composer-keys.ts';
+import { useDisplaySettings } from '../../atoms/display-preferences.tsx';
 import { coarsePointer } from '../../shell/device.ts';
 import { useWorkbenchDraft } from '../../atoms/workbench-drafts.tsx';
 import { toInput } from '../../atoms/attachments.ts';
@@ -32,7 +33,7 @@ export function CardComposer({
   readonly projectId: string;
   readonly draft: string;
   readonly onDraftChange: (text: string) => void;
-  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean>;
+  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>;
   /**
    * ⌘/Ctrl+Shift+Enter：这一句照样发，发成功后宿主在同一张画布上再开一张卡。
    * 不传就退回普通发送（和专注对话那边同一条规矩）。
@@ -77,10 +78,11 @@ export function CardComposer({
   const running = awaiting;
   const offline = useOfflineNotice(session.workerId);
   const modelSwitch = useModelSwitch(session.id, session.agentId, projectId);
-  const canSend = (filled || entry.items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked && offline === null;
+  const [{ sendKey }] = useDisplaySettings();
+  const canSend = (filled || entry.items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked;
 
   async function send(derive = false): Promise<void> {
-    if (busy || modelSwitch.blocked || offline !== null) return;
+    if (busy || modelSwitch.blocked) return;
     const originHash = window.location.hash;
     const originRouteVersion = routeVersion.current;
     const claim = store.claim(session.id);
@@ -88,10 +90,13 @@ export function CardComposer({
     if (area.current) area.current.value = '';
     setFilled(false);
     let sent = false;
+    let consumed = false;
     try {
-      sent = await onSend(claim.text.trim(), claim.items.map(toInput));
+      const result = await onSend(claim.text.trim(), claim.items.map(toInput));
+      sent = result === true;
+      consumed = result === 'unknown';
     } finally {
-      store.finish(claim, sent);
+      store.finish(claim, sent || consumed);
     }
     // Even returning to the same hash must not revive a continuation from an old route.
     if (sent && derive && originLife.current === originToken &&
@@ -121,7 +126,7 @@ export function CardComposer({
           }
           rows={1}
           className="max-h-24 min-h-[20px] w-full resize-none bg-transparent text-sub text-primary outline-none placeholder:text-tertiary"
-          placeholder={running ? '在跑…（■ 停下）' : coarsePointer() ? '说一句…' : `说一句…（${sendKeyHint(currentPlatform())}）`}
+          placeholder={running ? '在跑…（■ 停下）' : coarsePointer() ? '说一句…' : `说一句…（${sendKeyHint(currentPlatform(), sendKey)}）`}
           ref={area}
           defaultValue={initial}
           onChange={(event) => {
@@ -131,7 +136,8 @@ export function CardComposer({
           onKeyDown={(event) => {
             // 卡片上的双击是「打开专注对话」，在输入框里双击只是选词。
             event.stopPropagation();
-            const action = composerKeyAction(event);
+            // 输入法还在组字时的回车是选字，不是发送
+            const action = event.nativeEvent.isComposing || event.keyCode === 229 ? null : composerKeyAction(event, sendKey, coarsePointer());
             if (action === 'send-and-new') {
               event.preventDefault();
               void send(true);
@@ -144,7 +150,7 @@ export function CardComposer({
           }}
           onDoubleClick={(event) => event.stopPropagation()}
         />
-        <ActionDot running={running} canInterrupt={canInterrupt} canSend={canSend} onSend={() => void send()} onInterrupt={onInterrupt} size="sm" />
+        <ActionDot running={running} canInterrupt={canInterrupt} canSend={canSend} offline={offline !== null} onSend={() => void send()} onInterrupt={onInterrupt} size="sm" />
       </div>
     </div>
   );

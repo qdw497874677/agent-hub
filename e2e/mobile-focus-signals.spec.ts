@@ -55,7 +55,9 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
   const state = mkdtempSync(join(tmpdir(), 'hub-e2e-mobile-'));
   const gate = join(state, 'gate');
   mkdirSync(gate, { recursive: true });
-  const agents = [{ id: 'fakeacp', label: '假 ACP', command: process.execPath, args: [FAKE, '--gate-dir', gate], listModelsArgs: [FAKE, '--models'] }];
+  // Use the OpenCode adapter with the local fake ACP process: this worker really
+  // advertises the configured provider protocol (a generic ACP worker does not).
+  const agents = [{ id: 'opencode', label: '假 ACP', command: process.execPath, args: [FAKE, '--gate-dir', gate], listModelsArgs: [FAKE, '--models'] }];
   const worker: ChildProcess = spawn(process.execPath, ['apps/worker/src/main.ts'], {
     env: {
       PATH, HOME: state, HUB_URL: hubUrl, HUB_WORKER_CREDENTIAL: credential, WORKER_ID: workerId, WORKER_ORIGIN: 'remote', WORKER_LABEL: label,
@@ -92,7 +94,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     });
     expect(patched.ok(), await patched.text()).toBe(true);
     const task = (await (await page.request.post('/api/tasks', { data: { projectId: project.id, title: '手机进度' }, headers })).json()) as { id: string };
-    const derived = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId: 'fakeacp', model: '' }, headers });
+    const derived = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId: 'opencode', model: '', workerId }, headers });
     expect(derived.ok(), await derived.text()).toBe(true);
     const session = (await derived.json()) as { id: string };
 
@@ -102,13 +104,19 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     await page.getByTestId('session-model-trigger').click();
     const picker = page.getByTestId('session-model-picker');
     await expect(picker).toBeVisible();
-    await expect(picker.getByTestId('new-session-with-model')).toHaveCount(0);
+    for (const model of ['a', 'b']) {
+      const nativeRow = picker.locator(`[data-model-id="${model}"]`);
+      await expect(nativeRow).toHaveCount(1);
+      await expect(nativeRow).not.toContainText('新建会话');
+      await expect(nativeRow).toHaveAttribute('data-testid', 'session-model-row');
+    }
     await page.keyboard.press('Escape');
 
     // Hub 模型与本机模型并存时，在选择器预告要另建，会话后果由确认层说明。
+    const providerSlug = `e2e-scope-${Date.now().toString(36)}`;
     const seeded = await page.request.post('/api/providers', {
       data: {
-        slug: `e2e-scope-${Date.now().toString(36)}`,
+        slug: providerSlug,
         name: 'E2E 范围提醒',
         protocol: 'openai-chat',
         baseUrl: 'http://127.0.0.1:9/v1',
@@ -165,7 +173,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 800 });
       await expect(page.getByTestId('pending-unknown')).toContainText('未收到回执');
-      await expect(page.getByTestId('pending-unknown')).toContainText('重试会沿用同一消息');
+      await expect(page.getByTestId('pending-unknown')).toContainText('沿用同一消息 ID');
       await expect(page.getByTestId('pending-unknown')).toContainText('不会取消消息');
       await expect(hint).toHaveCount(0);
     }
@@ -178,18 +186,28 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     // —— 进了运行时：只说运行时的事实（假 agent 进门控后先吐一句再等放行），
     // 不再挂着「发送中…」，也不再宣称「正在启动」（启动是从没块推断出来的）。
     await expect(hint).toHaveAttribute('data-stage', 'runtime', { timeout: 30_000 });
-    await expect(hint).toHaveText('正在输出…');
+    await expect(hint).toHaveText('正在工作…');
+    await expect(hint).toHaveAttribute('data-phase', 'writing');
     await expect(hint).toHaveAttribute('role', 'status');
-    const spinner = hint.getByTestId('turn-active-spinner');
-    await expect(spinner).toBeVisible();
-    await expect(spinner).toHaveAttribute('aria-hidden', 'true');
+    await expect(hint.getByTestId('turn-active-spinner')).toHaveCount(0);
+    await expect(hint.locator('.animate-spin')).toHaveCount(0);
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    await expect(spinner.locator('.animate-spin')).toBeHidden();
-    await expect(spinner.locator('svg')).toBeVisible();
+    await expect(hint).toBeVisible();
+    await expect(hint.locator('.animate-spin')).toHaveCount(0);
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await expect(log.getByText('please-hold:h1')).toBeVisible();
-    // 进度合并不移除消息菜单；「从这里重来」仍从这里进入。
-    await expect(log.getByTestId('msg-menu').last()).toBeVisible();
+    const currentPrompt = log.getByTestId('msg-user').filter({ hasText: 'please-hold:h1' });
+    const response = log.getByTestId('msg-assistant').first();
+    await expect(currentPrompt).toHaveCount(1);
+    await expect(response).toBeVisible();
+    expect(await currentPrompt.evaluate((node, activity) => node.nextElementSibling === activity, await hint.elementHandle())).toBe(true);
+    expect(await currentPrompt.evaluate((node, activity) =>
+      Boolean(node.compareDocumentPosition(activity!) & Node.DOCUMENT_POSITION_FOLLOWING), await hint.elementHandle())).toBe(true);
+    expect(await hint.evaluate((node, body) =>
+      Boolean(node.compareDocumentPosition(body!) & Node.DOCUMENT_POSITION_FOLLOWING), await response.elementHandle())).toBe(true);
+    // 进度合并不移除消息操作；「从这里重来」仍在气泡下面那唯一的一处操作里。
+    await expect(log.getByTestId('msg-user').last().getByTestId('message-actions')).toBeVisible();
+    await expect(log.getByTestId('msg-menu')).toHaveCount(0);
     if (SHOTS) await page.screenshot({ path: join(SHOTS, 'mobile-signal-waiting.png') });
 
     // 同一轮已有输出，只是暂时失去实时连接；不要在旧气泡下重新插入「发送中…」。
@@ -204,11 +222,14 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
       const before = await box();
       await page.evaluate(() => window.dispatchEvent(new Event('test-stream-pause')));
       const sync = log.getByTestId('session-sync-state');
-      await expect(sync).toHaveAttribute('data-state', 'stale');
+      const stream = page.getByTestId('stream-status');
+      await expect(stream).toContainText('实时连接未就绪');
+      await expect(sync).toHaveCount(0);
       await expect(hint).toHaveCount(0);
       await expect(bubble.getByTestId('delivery-note')).toHaveCount(0);
       expect(await box()).toEqual(before);
       await page.evaluate(() => window.dispatchEvent(new Event('test-stream-resume')));
+      await expect(stream).toHaveCount(0);
       await expect(sync).toHaveCount(0);
       await expect(hint).toHaveAttribute('data-stage', 'runtime');
       expect(await box()).toEqual(before);
@@ -237,7 +258,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     // —— 换提供商的提醒：标记「新建会话」；输入区下面不再常驻一行
     await expect(page.getByTestId('hub-switch-note')).toBeHidden();
     await page.getByTestId('session-model-trigger').click();
-    const crossSource = page.getByTestId('new-session-with-model').filter({ hasText: 'scope1' });
+    const crossSource = page.getByTestId('new-session-with-model').and(page.locator(`[data-model-id="hub-${providerSlug}/scope1"]`));
     await expect(crossSource).toContainText('新建会话');
     if (SHOTS) await page.screenshot({ path: join(SHOTS, 'mobile-model-note.png') });
     await page.keyboard.press('Escape');
@@ -256,8 +277,8 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     // —— 桌面回归：进度与手机一致，分支仍平铺，模型提示只在选择器中出现
     await page.setViewportSize({ width: 1280, height: 800 });
     await expect(page.getByTestId('turn-hint')).toHaveAttribute('data-stage', 'runtime');
-    await expect(page.getByTestId('turn-hint')).toHaveText('正在输出…');
-    await expect(spinner).toBeVisible();
+    await expect(page.getByTestId('turn-hint')).toHaveText('正在工作…');
+    await expect(hint.getByTestId('turn-active-spinner')).toHaveCount(0);
     await expect(page.getByTestId('turn-progress')).toHaveCount(0);
     await expect(page.getByTestId('delivery-note')).toHaveCount(0);
     await expect(page.getByTestId('git-branch')).toBeVisible();

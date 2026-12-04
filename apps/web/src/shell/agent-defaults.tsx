@@ -1,8 +1,9 @@
-import { useMemo, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMemo, useState, useSyncExternalStore } from 'react';
+import { useMutation, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
 import { agentDefaultsApi, RequestFailed } from './api.ts';
 import { teamKeys } from './query-keys.ts';
 import { useWorkers } from './workers.tsx';
+import { modelChoices, modelChoiceSource, trustedQueryData } from './default-agent.ts';
 import {
   AGENT_DEFAULTS_MAX,
   defaultRows,
@@ -24,6 +25,17 @@ const SAVE_BUTTON =
 const REMOVE_BUTTON =
   'shrink-0 rounded-sm border border-hair px-2 py-1.5 text-meta text-secondary hover:border-rust hover:text-rust disabled:opacity-40';
 
+/** Subscribe to cache state, including explicit invalidation and identity-driven removal. */
+export function useTrustedQueryData<T>(key: QueryKey): T | undefined {
+  const client = useQueryClient();
+  const state = useSyncExternalStore(
+    (notify) => client.getQueryCache().subscribe(notify),
+    () => client.getQueryState<T>(key),
+    () => client.getQueryState<T>(key)
+  );
+  return trustedQueryData(state);
+}
+
 function errorText(error: unknown): string {
   if (error instanceof RequestFailed) return error.detail.message;
   return error instanceof Error && error.message !== '' ? error.message : '保存失败，再试一次。';
@@ -35,14 +47,15 @@ function errorText(error: unknown): string {
  * 只影响新会话（服务端在调用方没点名模型时按运行时取），已有会话不动。
  * 有写权限的人一次 PUT 整份对象；没有权限（成员 / 只读）就整块只读。
  *
- * 候选模型来自各台机器上报的 agentModels 并集（离线机器也算），但输入框不设限——
- * hub 提供商的模型可能没上报过，得让人手填。
+ * 候选只来自当前在线机器上报；输入框不设限，团队级不查询项目 Hub 模型。
  */
 export function AgentDefaultsSection({ canManage }: { canManage: boolean }) {
   const queryClient = useQueryClient();
   const defaults = useQuery({ queryKey: teamKeys.agentDefaults, queryFn: agentDefaultsApi.get });
   const workers = useWorkers();
-  const known = useMemo(() => knownRuntimes(workers.list), [workers.list]);
+  const trustedWorkers = useTrustedQueryData<typeof workers.list>(['workers']);
+  const reportsCurrent = trustedWorkers !== undefined;
+  const known = useMemo(() => knownRuntimes(trustedWorkers ?? []), [trustedWorkers]);
   const saved = useMemo(() => defaults.data?.defaults ?? {}, [defaults.data]);
   // 编辑中的行。null = 跟着服务端走；一旦改过就固定在本地，保存成功再交还。
   const [draft, setDraft] = useState<DefaultRow[] | null>(null);
@@ -88,8 +101,10 @@ export function AgentDefaultsSection({ canManage }: { canManage: boolean }) {
       ) : (
         <>
           <ul className="mt-2 flex flex-col gap-1.5">
-            {rows.map((row) => (
-              <li key={row.runtime} data-testid="agent-defaults-row" data-runtime={row.runtime} className="flex items-center gap-2">
+            {rows.map((row) => {
+              const choices = modelChoices(trustedWorkers ?? [], row.runtime, [], []);
+              return (
+              <li key={row.runtime} data-testid="agent-defaults-row" data-runtime={row.runtime} className="flex flex-wrap items-center gap-2">
                 <span className="w-20 shrink-0 truncate text-meta text-secondary" title={row.runtime}>
                   {runtimeLabel(row.runtime)}
                 </span>
@@ -107,8 +122,8 @@ export function AgentDefaultsSection({ canManage }: { canManage: boolean }) {
                   onChange={(event) => update(row.runtime, event.target.value)}
                 />
                 <datalist id={`agent-defaults-models-${row.runtime}`}>
-                  {(known.find((item) => item.runtimeId === row.runtime)?.models ?? []).map((model) => (
-                    <option key={model} value={model} />
+                  {choices.map((model) => (
+                    <option key={model.id} value={model.id} label={modelChoiceSource(model)} />
                   ))}
                 </datalist>
                 {canManage && (
@@ -123,9 +138,22 @@ export function AgentDefaultsSection({ canManage }: { canManage: boolean }) {
                     删除
                   </button>
                 )}
+                {choices.length > 0 && (
+                  <ul data-testid="agent-defaults-model-sources" className="w-full max-h-32 overflow-y-auto break-all pl-0 text-[11px] leading-relaxed text-tertiary sm:pl-[5.5rem]">
+                    {choices.map((model) => (
+                      <li key={model.id}><span className="text-secondary">{model.id}</span> · {modelChoiceSource(model)}</li>
+                    ))}
+                  </ul>
+                )}
+                {row.model.trim() !== '' && !choices.some((model) => model.id === row.model.trim()) && (
+                  <p className="w-full text-[11px] text-tertiary sm:pl-[5.5rem]">当前值为手填或已保存的名称，未在当前候选中验证。</p>
+                )}
               </li>
-            ))}
+              );
+            })}
           </ul>
+          {workers.failed && <p className="mt-1 text-[11px] text-tertiary">机器列表刷新失败，上次结果未作为在线上报。</p>}
+          {!reportsCurrent && !workers.failed && <p className="mt-1 text-[11px] text-tertiary">正在更新机器上报，旧结果不作为当前候选。</p>}
 
           {canManage && rows.length >= AGENT_DEFAULTS_MAX && (
             <p className="mt-2 text-[11px] text-tertiary">最多 {AGENT_DEFAULTS_MAX} 个运行时。</p>

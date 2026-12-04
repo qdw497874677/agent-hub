@@ -29,7 +29,9 @@ import type { PendingPrompt } from '../../atoms/pending-prompt.ts';
 import { heldPromptSeqs, markQueued } from '../../atoms/prompt-delivery.ts';
 import { PendingPrompts, usePromptDelivery } from '../../atoms/prompt-delivery.tsx';
 import { useDeliveries } from '../../atoms/delivery-note.tsx';
-import { uncertainSending, uncertainTurnDeliveryIds, stallNoticeText, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { turnHint, turnHintPlacement, uncertainSending, uncertainTurnDeliveryIds, stallNoticeText, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { turnProgress, latestPromptSeq } from '../../atoms/turn-progress.ts';
+import { TurnActivity } from '../../atoms/turn-activity.tsx';
 import { UncertainTurnNotice } from '../../atoms/uncertain-turn-notice.tsx';
 import { NEXT_STATUS } from './task-status.ts';
 import { TaskBadge } from './task-detail.tsx';
@@ -361,13 +363,28 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
     .filter((item) => uncertainSending(item, uncertainDeliveryIds))
     .map((item) => item.seq));
   const timeline = cardBlocks(markQueued(neutralizeUncertainStops(blocks, uncertainSeqs, held), held));
+  const lastPrompt = latestPromptSeq(blocks);
+  const newestPending = delivery.pending[delivery.pending.length - 1];
+  const cardProgress = turnProgress({ blocks, awaiting: waitingForReply(live, status), startedAt: 0, now: 0, agentLabel });
+  const cardHint = turnHint({
+    pending: delivery.pending,
+    delivery: newestPending?.seq !== undefined && deliveriesBySeq.has(newestPending.seq)
+      ? deliveriesBySeq.get(newestPending.seq)
+      : lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt),
+    deliveries: deliveriesBySeq.values(), progress: cardProgress, uncertainDeliveryIds, queueReason
+  });
+  const approvalPending = blocks.some((block) => block.kind === 'approval' && block.resolved === null && (lastPrompt === undefined || block.seq > lastPrompt));
+  const cardLastDelivery = lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt);
+  // 卡片的排队及操作保持原位，只为已登记在途或有运行时证据的回合显示活动行。
+  const showCardWork = data.online !== false && worker?.state !== 'offline' && turnHintPlacement(cardHint, approvalPending,
+    cardLastDelivery?.state === 'sending' && (newestPending === undefined || newestPending.seq === lastPrompt)) === 'after-prompt';
 
-  async function send(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean> {
+  async function send(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean | 'unknown'> {
     setBusy(true);
     setError(null);
     try {
-      await delivery.deliver(text, attachments);
-      return true;
+      const ack = await delivery.deliver(text, attachments);
+      return ack ? true : 'unknown';
     } catch (failure) {
       setError((failure as Error).message);
       return false;
@@ -414,7 +431,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
       {menu ? createPortal(
         <>
           <div className="nodrag fixed inset-0 z-[60]" onPointerDown={() => setMenu(null)} onContextMenu={(event) => { event.preventDefault(); setMenu(null); }} />
-          <div role="menu" className="nodrag fixed z-[61] flex min-w-40 flex-col rounded-lg border border-border bg-overlay py-1 shadow-overlay" style={{ left: menu.x, top: menu.y }}>
+          <div role="menu" className="nodrag fixed z-[61] flex min-w-40 flex-col rounded-lg border border-border glass-overlay pop-in py-1 shadow-overlay" style={{ left: menu.x, top: menu.y }}>
             <button role="menuitem" className="px-3 py-1.5 text-left text-meta text-primary hover:bg-hair/40" onClick={(event) => { event.stopPropagation(); setMenu(null); onExpand(); }}>
               在画布中展开
             </button>
@@ -433,7 +450,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
             data-testid="card-preview-menu"
             role="menu"
             aria-label="选择要打开的预览"
-            className="nodrag fixed z-[61] flex min-w-40 max-w-52 flex-col rounded-lg border border-border bg-overlay py-1 shadow-overlay"
+            className="nodrag fixed z-[61] flex min-w-40 max-w-52 flex-col rounded-lg border border-border glass-overlay pop-in py-1 shadow-overlay"
             style={{ left: previewMenu.x, top: previewMenu.y }}
           >
             {readyPreviews.map((link) => (
@@ -585,11 +602,15 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
             </p>
           ) : (
             timeline.map((block, index) => (
-              <BlockView key={index} block={block} sessionId={session.id} showAuthor={showAuthor} queued={block.queued === true} uncertain={block.kind === 'prompt' && uncertainSeqs.has(block.seq)} />
+              <div key={index}>
+                <BlockView block={block} sessionId={session.id} showAuthor={showAuthor} queued={block.queued === true} uncertain={block.kind === 'prompt' && uncertainSeqs.has(block.seq)} />
+                {block.kind === 'prompt' && block.seq === lastPrompt && showCardWork && cardHint ? <TurnActivity hint={cardHint} compact /> : null}
+              </div>
             ))
           )}
           {/* 还没写进对话的消息就是日志末尾的普通一行：发完立刻看得到「已收到 · 排队中」还是「未送达」。 */}
           <PendingPrompts
+            onCheck={delivery.check}
             pending={delivery.pending}
             onRetry={(pending) => void retry(pending)}
             onDiscard={delivery.discard}

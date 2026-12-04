@@ -1,4 +1,5 @@
 import type { JournalEntryDto, SessionDto } from '@agent-hub/contract';
+import { noteEntryTimes, noteLiveTime } from './message-times.ts';
 import { applyFrame, awaitingAfter, awaitingFromHistory, catchUp, journalStatus, seedLive, withFullHistory, type Frame, type LiveMap } from './live-core.ts';
 
 type SyncState = 'syncing' | 'stale';
@@ -54,6 +55,7 @@ export class LiveSync {
 
   seed(sessions: readonly SessionDto[], previews: Readonly<Record<string, readonly JournalEntryDto[]>>): void {
     const before = this.live;
+    for (const [id, entries] of Object.entries(previews)) noteEntryTimes(id, entries);
     this.live = seedLive(before, sessions, previews);
     for (const session of sessions) {
       const pending = this.pending.get(session.id);
@@ -73,6 +75,7 @@ export class LiveSync {
 
   frame(frame: Frame): void {
     if (!this.connected || this.disposed) return;
+    if (frame.event) noteLiveTime(frame.sessionId, frame.seq);
     let item = this.pending.get(frame.sessionId);
     const previous = this.live[frame.sessionId];
     if (!this.sync[frame.sessionId] && frame.seq > (previous?.lastSeq ?? 0) + 1) {
@@ -162,6 +165,7 @@ export class LiveSync {
         let entries: readonly JournalEntryDto[];
         try {
           entries = [...await this.read(id, full ? undefined : cursor)].sort((a, b) => a.seq - b.seq);
+          noteEntryTimes(id, entries);
         } catch {
           if (generation !== item.generation || this.disposed) return;
           item.full ||= full;

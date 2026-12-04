@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { e2eWorkerPath, e2eWorkerRoots } from './isolation.ts';
+import { expectDraft } from './composer-draft.ts';
 
 /**
  * ADR 0027 阶段 4：回滚到某条消息（「⋯ → 从这里重来」），远端 Worker 上真的 git worktree。
@@ -103,8 +104,7 @@ test('从这里重来：只回滚对话，文件不变；非 git 临时目录有
     expect(refused.status()).toBe(409);
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`/#/p/${project.id}/focus/${s0}`);
-    await page.getByTestId('msg-menu').first().click();
-    await page.getByTestId('msg-rewind').click();
+    await page.getByTestId('msg-rewind').first().click();
     const d0 = page.getByTestId('rewind-dialog');
     await expect(d0.getByTestId('rewind-files')).toBeDisabled();
     await expect(d0.getByTestId('rewind-files-note')).toContainText('临时工作目录');
@@ -159,9 +159,8 @@ test('从这里重来：只回滚对话，文件不变；非 git 临时目录有
       await page.setViewportSize({ width, height: width > 500 ? 860 : 844 });
       await page.goto(`/#/p/${project.id}/focus/${s1}`);
       await page.reload();
-      await page.getByTestId('msg-menu').nth(1).click();
+      await page.getByTestId('msg-rewind').nth(1).click();
       await page.screenshot({ path: join(SHOTS, `menu-${width}.png`) });
-      await page.getByTestId('msg-rewind').click();
       const dialog = page.getByTestId('rewind-dialog');
       await expect(dialog.getByTestId('rewind-files')).toBeDisabled();
       await expect(dialog.getByTestId('rewind-files-note')).toHaveText(pre1.filesBlocked);
@@ -179,7 +178,7 @@ test('从这里重来：只回滚对话，文件不变；非 git 临时目录有
         expect(out.files).toBeNull();
         // 新会话打开，原消息在输入框里
         await expect(page).toHaveURL(new RegExp(out.session.id));
-        await expect(page.locator('textarea').last()).toHaveValue('please-write:b.txt=two');
+        await expectDraft(page.getByRole('textbox', { name: '发送消息' }).last(), 'please-write:b.txt=two');
         expect(readFileSync(join(w1.path, 'b.txt'), 'utf8')).toContain('two');
         expect(readFileSync(join(w1.path, 'a.txt'), 'utf8')).toContain('one');
         // 原会话一个字没少，只多了一条记号

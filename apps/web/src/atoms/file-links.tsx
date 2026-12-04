@@ -8,6 +8,8 @@ import type { FileTarget } from './tool-format.ts';
 export interface FileLinks {
   readonly root: string | null;
   readonly open: (target: FileTarget) => void;
+  /** Only supplied when the source workspace is unambiguous and a resource host exists. */
+  readonly openDocument?: ((target: FileTarget) => void) | undefined;
   /** 打开会话改动；没有就不给行内改动底下的「在改动中打开」按钮。 */
   readonly openChanges?: ((path: string | null) => void) | undefined;
 }

@@ -44,7 +44,7 @@ export type Route =
   | { readonly page: 'bots'; readonly projectId: string | null; readonly memberId?: string; readonly section?: 'settings' | 'new' | 'work' }
   | { readonly page: 'messages'; readonly projectId: string | null; readonly groupId: string | null }
   | { readonly page: 'observe'; readonly source: string | null; readonly id: string | null }
-  | { readonly page: 'project'; readonly projectId: string; readonly view: View; readonly sessionId: string | null; readonly target?: 'messages' | 'timeline' };
+  | { readonly page: 'project'; readonly projectId: string; readonly view: View; readonly sessionId: string | null; readonly target?: 'messages' | 'timeline'; /** 草稿会话（设计 04）：`#/p/:project/focus/draft/:taskId`，发第一句时才建会话 */ readonly draftTaskId?: string };
 
 /** 壳自己的页（跨形态的基础设施：工作目录、记忆、资产市场、可观测、运营后台）。 */
 function parseShellRoute(parts: readonly string[]): Route | null {

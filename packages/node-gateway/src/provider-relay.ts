@@ -1,7 +1,8 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
-import { DEFAULT_PROXY_LIMITS, PayloadTooLarge, errorResponse, forwardProvider, offeredToken, readLimited, type ProxyLimits, type Upstream } from './provider-proxy.ts';
+import { DEFAULT_PROXY_LIMITS, PayloadTooLarge, errorResponse, forwardProvider, offeredToken, readLimited, safeSubpath, type ProxyLimits, type Upstream } from './provider-proxy.ts';
+import type { ProviderRelayDescriptor } from '@agent-hub/domain';
 
 /**
  * Worker 本机的模型提供商中继（ADR 0013 D1）：只听 127.0.0.1，每个会话一个随机句柄 + 令牌。
@@ -16,7 +17,7 @@ export interface RelaySession {
 }
 
 export interface ProviderRelay {
-  open(sessionId: string, upstream: Upstream): Promise<RelaySession>;
+  open(sessionId: string, upstream: Upstream, catalog?: readonly ProviderRelayDescriptor[]): Promise<RelaySession>;
   /**
    * 会话进行中热更新上游的模型定义（只有 extra 这类请求参数即时生效；contextWindow / maxTokens 由 agent 启动配置决定）。
    * 中继不存在就静默忽略；handle / token / 监听端口都不动。
@@ -33,6 +34,7 @@ interface Entry {
   readonly token: Buffer;
   /** 热更新时整个换掉（模型定义变了，地址和密钥不变）。 */
   upstream: Upstream;
+  readonly catalog?: ReadonlyMap<string, Upstream>;
 }
 
 const same = (offered: string, expected: Buffer): boolean => {
@@ -68,13 +70,23 @@ export function createProviderRelay(options: { readonly limits?: ProxyLimits; re
     const headers = { get: (name: string) => { const v = request.headers[name]; return Array.isArray(v) ? (v[0] ?? null) : (v ?? null); } };
     if (!matched || !entry) return send(response, errorResponse(404, '没有这个中继会话（会话已结束？）'));
     if (!same(offeredToken(headers), entry.token)) return send(response, errorResponse(401, '中继令牌不对'));
+    let subpath = matched[2] ?? '/';
+    let upstream = entry.upstream;
+    if (entry.catalog) {
+      if (!safeSubpath(subpath)) return send(response, errorResponse(400, '路径不合法'));
+      const route = /^\/catalog\/([a-z0-9][a-z0-9-]{0,30})(\/[^?]*)?(\?.*)?$/.exec(subpath);
+      const selected = route && entry.catalog.get(route[1] ?? '');
+      if (!route || !selected) return send(response, errorResponse(404, '没有这个提供商'));
+      upstream = selected;
+      subpath = (route[2] ?? '/') + (route[3] ?? '');
+    }
     let body: Uint8Array;
     try {
       body = await readLimited(request, limits.maxRequestBytes);
     } catch (failure) {
       return send(response, errorResponse(failure instanceof PayloadTooLarge ? 413 : 400, failure instanceof PayloadTooLarge ? '请求体太大' : '请求体读不完'));
     }
-    const out = await forwardProvider({ method: request.method ?? 'GET', subpath: matched[2] ?? '/', headers, body }, entry.upstream, limits);
+    const out = await forwardProvider({ method: request.method ?? 'GET', subpath, headers, body }, upstream, limits);
     return send(response, out);
   }
 
@@ -103,12 +115,23 @@ export function createProviderRelay(options: { readonly limits?: ProxyLimits; re
   }
 
   return {
-    async open(sessionId, upstream) {
+    async open(sessionId, upstream, catalog) {
+      let routes: Map<string, Upstream> | undefined;
+      if (catalog !== undefined) {
+        const url = new URL(upstream.baseUrl);
+        if (!/^https?:$/.test(url.protocol) || url.username || url.password || url.search || url.hash || !/^\/provider-relay\/[A-Za-z0-9_-]{16,64}\/?$/.test(url.pathname)) throw new Error('Invalid Hub relay URL');
+        const baseUrl = url.origin + url.pathname.replace(/\/+$/, '');
+        routes = new Map();
+        for (const descriptor of catalog) {
+          if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(descriptor.slug) || routes.has(descriptor.slug)) throw new Error('Invalid Hub relay catalog');
+          routes.set(descriptor.slug, { baseUrl: `${baseUrl}/catalog/${descriptor.slug}`, apiKey: upstream.apiKey, protocol: descriptor.protocol });
+        }
+      }
       const root = await listen();
       this.close(sessionId);
       const handle = randomBytes(18).toString('base64url');
       const token = randomBytes(32).toString('base64url');
-      byHandle.set(handle, { handle, token: Buffer.from(token, 'utf8'), upstream });
+      byHandle.set(handle, { handle, token: Buffer.from(token, 'utf8'), upstream, ...(routes ? { catalog: routes } : {}) });
       bySession.set(sessionId, handle);
       return { handle, baseUrl: `${root}/r/${handle}`, token };
     },
@@ -137,4 +160,3 @@ export function createProviderRelay(options: { readonly limits?: ProxyLimits; re
     address: () => base
   };
 }
-

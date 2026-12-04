@@ -1,0 +1,4 @@
+{
+  "URLBlocklist": ["*"],
+  "URLAllowlist": ["http://127.0.0.1:41931", "chrome://sandbox"]
+}

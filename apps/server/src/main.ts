@@ -3,7 +3,10 @@ import { randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
+import { createEmbeddedBrowserPort } from './embedded-browser-port.ts';
+import { createDevelopmentBrowserBridge } from './development-browser-bridge.ts';
+import { installDevelopmentBrowserRoutes } from './development-browser-routes.ts';
 
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
@@ -67,6 +70,7 @@ import { authenticateWorker, withToolAccess,
   handoffFirstEnded,
   optionValues,
   parseHubModel,
+  principalOfSubject,
   projectOfSessionOrigin,
   placeSession,
   setupNotReady,
@@ -113,7 +117,7 @@ import { createWorkerEnroll } from './worker-enroll.ts';
 import { loadActor } from './role-session.ts';
 import { createBotConversationService } from './bot-conversation.ts';
 import { createBotWorkService } from './bot-work.ts';
-import { createSqliteBotWork } from '@agent-hub/storage-sqlite';
+import { createSqliteBotWork, createSqliteModelFavorites } from '@agent-hub/storage-sqlite';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
 import { createModelResume } from './model-resume.ts';
@@ -227,6 +231,7 @@ let serverGateway: ServerGateway | null = null;
 /** 会话终端桥接：浏览器 WS ↔ worker PTY。装配在 serverGateway 之后。 */
 let terminalBridge: TerminalBridge | null = null;
 let workdirTerminals: ReturnType<typeof createWorkdirTerminalService> | null = null;
+let developmentBrowser: ReturnType<typeof createDevelopmentBrowserBridge> | null = null;
 let sessionEnvironment: EnvironmentPlanner | null = null;
 const optionWaiters = createOptionWaiters();
 const preparingStarts = new Map<SessionId, symbol>();
@@ -332,6 +337,7 @@ const deps: Deps = {
     probe: async (workerId) => serverGateway?.gateway.probe?.(workerId) ?? false,
     sessionStartReadiness: startReadiness,
     supportsTurnReceipt: (sessionId, workerId, startAttemptId) => serverGateway?.gateway.supportsTurnReceipt?.(sessionId, workerId, startAttemptId) ?? false,
+    supportsOpenCodeRelayCatalog: (workerId) => serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(workerId) ?? false,
     sessionStartConnection: (workerId) => serverGateway?.gateway.sessionStartConnection?.(workerId) ?? null,
     sessionModelResumeConnection: (workerId, requireReverify) => serverGateway?.gateway.sessionModelResumeConnection?.(workerId, requireReverify) ?? null,
     sessionModelResumeInspectionConnection: (workerId) => serverGateway?.gateway.sessionModelResumeInspectionConnection?.(workerId) ?? null,
@@ -348,7 +354,7 @@ const deps: Deps = {
       if (!gateway) return err(unavailable('worker 通道尚未就绪'));
       const guard = modelResumes.byId(command.sessionId);
       if (guard && !(command.kind === 'start_session' && command.requireModelResume === true && guard.state === 'claimed' && command.startAttemptId === guard.attemptId && command.expectedStartConnectionId === guard.connectionId && command.workerId === guard.workerId && command.resume?.agentSessionRef === guard.ref && command.options.model === guard.target)) return err(unavailable('模型重启尚未确认'));
-      if (command.kind === 'set_option' && command.optionId === 'model') modelResume.invalidate(command.sessionId);
+      if (command.kind === 'set_option' && command.optionId === 'model') await modelResume.beginHotChange(command.sessionId, command.requestId, typeof command.value === 'string' ? command.value : undefined);
       const start = command.kind === 'start_session' ? command : null;
       const preparation = start ? Symbol() : undefined;
       if (preparation) {
@@ -845,6 +851,21 @@ const providerWiring = createProviderWiring({
   projectTeamOf: projectTeamOf,
   userTeam: async (userId) => (await store.users.byId(userId as UserId))?.teamId ?? null,
   hostOf: (sessionId) => serverGateway?.hostOf(sessionId as SessionId) ?? null,
+  hotRelaySupported: (command) => command.agentId === 'opencode' && (serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(command.workerId) ?? false),
+  hotRelayStart: async (command) => {
+    const session = await store.sessions.byId(command.sessionId);
+    if (!session || session.workerId !== command.workerId || session.agentId !== 'opencode' || session.taskId !== command.taskId || !session.createdBy) return null;
+    const [principal, project] = await Promise.all([loadActor(store.users, store.access, session.createdBy, 'provider-relay'), projectOfSessionOrigin(deps, session)]);
+    if (!principal || !project || !(await authorizeSession(deps.access, principal, project, session, 'session.prompt')).ok || !(await authorizeWorker(deps.access, principal, command.workerId)).ok) return null;
+    return { principal, taskId: session.taskId, projectTeamId: project.teamId ?? null, originProjectId: project.id, currentModel: typeof command.options.model === 'string' ? command.options.model : '', supported: serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(command.workerId) ?? false };
+  },
+  hotRelayContext: async (sessionId, workerId) => {
+    const session = await store.sessions.byId(asSessionId(sessionId));
+    if (!session || session.workerId !== workerId || session.agentId !== 'opencode' || !session.createdBy) return null;
+    const [principal, project] = await Promise.all([loadActor(store.users, store.access, session.createdBy, 'provider-relay'), projectOfSessionOrigin(deps, session)]);
+    if (!principal || !project || !(await authorizeSession(deps.access, principal, project, session, 'session.prompt')).ok || !(await authorizeWorker(deps.access, principal, workerId)).ok) return null;
+    return { principal, taskId: session.taskId, projectTeamId: project.teamId ?? null, originProjectId: project.id, currentModel: session.model, supported: serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(workerId) ?? false };
+  },
   testFromWorker: async (workerId, input) => (serverGateway ? serverGateway.testProvider(workerId, input) : err(unavailable('worker 通道尚未就绪'))),
   updateProvider: (sessionId, workerId, models) => serverGateway?.updateProvider(sessionId, workerId, models) ?? false,
   // #261 HIGH2：probe 点名 workerId 时先过 worker.use 授权。
@@ -1062,7 +1083,19 @@ const syncAssets = (workerId: string) =>
     })
     .catch((failure: unknown) => log(`资产同步失败（${workerId}）：${(failure as Error).message}`));
 
-const modelResume = createModelResume(deps, modelResumes, providerWiring, (id) => preparingStarts.has(asSessionId(id)) || finishingStatuses.has(asSessionId(id)));
+const modelResume = createModelResume(deps, modelResumes, providerWiring, (id) => preparingStarts.has(asSessionId(id)) || finishingStatuses.has(asSessionId(id)), async (command) => {
+  const claim = modelResumes.byId(command.sessionId);
+  const gateway = serverGateway?.gateway;
+  if (!gateway || !claim || claim.state !== 'claimed' || claim.attemptId !== command.requestId || claim.target !== command.value || gateway.sessionModelResumeConnection?.(claim.workerId) !== claim.connectionId || !gateway.supportsOpenCodeRelayCatalog?.(claim.workerId)) return err(unavailable('模型切换连接已改变'));
+  const dispatched = await gateway.dispatch(command);
+  return dispatched.ok ? ok(undefined) : dispatched;
+}, async (actor, session) => {
+  const principal = principalOfSubject(actor);
+  if (!principal || principal.via || !session.createdBy || principal.user.id !== session.createdBy) return null;
+  const login = (await store.logins.forUser(principal.user.id)).find((item) => item.id === principal.loginId && item.expiresAt > Date.now());
+  if (!login) return null;
+  return loadActor(store.users, store.access, principal.user.id, principal.loginId);
+});
 const handoffStartup = createAgentHandoffStartup({
   store: store.agentHandoffs,
   gateway: {
@@ -1196,8 +1229,13 @@ serverGateway = createServerGateway({
       })
     );
   },
-  onOptionReceipt(workerId, sessionId, requestId, optionId, outcome, options, isCurrent) {
-    fromWorker(workerId, sessionId, () => ingestOptionReceipt(deps, optionWaiters, sessionId, requestId, optionId, outcome, options, isCurrent));
+  onOptionReceipt(workerId, sessionId, requestId, optionId, outcome, options, isCurrent, modelAttestation) {
+    fromWorker(workerId, sessionId, async () => {
+      if (await modelResume.relayHotReceipt(workerId, sessionId, requestId, optionId, outcome, options, isCurrent, modelAttestation)) return;
+      await ingestOptionReceipt(deps, optionWaiters, sessionId, requestId, optionId, outcome, options, isCurrent,
+        (target) => modelResume.confirmHotChange(workerId, sessionId, requestId, target, modelAttestation,
+          () => isCurrent() && optionWaiters.target(sessionId, requestId, optionId) === target));
+    }, true);
   },
   onTurnRef(workerId, sessionId, turnRef, deliveryId) {
     fromWorker(workerId, sessionId, () => void rewindService.recordTurnRef(sessionId, turnRef, workerId, deliveryId).catch((e) => log(`记录原生标识失败：${String(e)}`)));
@@ -1306,6 +1344,7 @@ serverGateway = createServerGateway({
     // 机器没了，它上面的 PTY 也没了：只关对应的浏览器 WS，不发 terminal.close。
     terminalBridge?.closeWorker(workerId);
     workdirTerminals?.onWorkerGone(workerId);
+    developmentBrowser?.onWorkerGone(workerId);
     log(`worker 离线：${workerId}（${reason}）`);
   },
   // 每条认证过的长连接：挂上 MCP 中转（RPC 端口 → MCP 服务端 → ToolGateway），绑定这台 Worker。
@@ -1445,7 +1484,23 @@ const previews = wirePreviews({
 const { ports: previewPorts, reconcile: reconcilePreviews, channel: previewChannel } = previews;
 const developmentRange = developmentPreviewRange({ raw: readEnv('HUB_DEVELOPMENT_PREVIEW_PORTS'), bind: host, hubPort: port, publicUrl: readEnv('HUB_PUBLIC_URL'), legacy: previewPorts });
 let developmentPreview: ReturnType<typeof createDevelopmentPreview> | null = null;
-const developmentDirectory = createDevelopmentServices({ deps, canOpen: (workerId) => developmentPreview?.canOpen(workerId) === true });
+// Loopback-only capability probe. Static viewer absence or unverified runtime leaves existing
+// external service links intact; never silently run a browser on an unrelated machine.
+const pilotConfigured = process.platform === 'linux' && host === '127.0.0.1' && spawnWorker === '1'
+  && (process.getuid?.() ?? 0) !== 0 && (process.geteuid?.() ?? 0) !== 0
+  && readEnv('HUB_T3_BROWSER') !== '0';
+const viewerAsset = pilotConfigured
+  ? await readFile(join(repoRoot, 'integrations/t3-browser/viewer/module.js')).catch(() => null)
+  : null;
+const embeddedBrowser = viewerAsset?.length && viewerAsset.length < 4 * 1024 * 1024
+  ? createEmbeddedBrowserPort(viewerAsset, (workerId) => developmentBrowser?.onWorkerGone(workerId))
+  : null;
+const developmentDirectory = createDevelopmentServices({ deps, canOpen: (workerId) => developmentPreview?.canOpen(workerId) === true, canOpenBrowser: (workerId) => embeddedBrowser?.ready(workerId) === true });
+const developmentBrowserOptions = embeddedBrowser ? {
+  port: embeddedBrowser.port, directory: { selectOpen: developmentDirectory.selectBrowserOpen }, hubPort: port,
+  authenticate: async (login: string) => withAccess(store.access, await authenticate(accounts, login), accounts.now()),
+} : null;
+if (developmentBrowserOptions) developmentBrowser = createDevelopmentBrowserBridge(developmentBrowserOptions);
 if (developmentRange && previewChannel) {
   developmentPreview = createDevelopmentPreview({
     range: developmentRange, hubPort: port, store: createDevelopmentPreviewStore(store.db), channel: previewChannel,
@@ -1555,8 +1610,11 @@ const projectGitProbe = await setupProjectGitProbe({
 const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agentTasks: store.agentTasks, dispatcher, onCreated: enqueueDispatch }, waitOptions: optionWaiters.wait, optionConfirmations: optionWaiters, guard,
   botConversations,
   botWork,
+  modelFavorites: createSqliteModelFavorites(store.db),
   terminalBridge,
-  developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port },
+  developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port, browser: developmentBrowser },
+  ...(developmentBrowser && developmentBrowserOptions ? { installDevelopmentBrowser: (router) =>
+    installDevelopmentBrowserRoutes(router, developmentBrowser!, developmentBrowserOptions) } : {}),
   ...(hubCredentials && credentialAdmin ? { hubCredentials: {
     broker: hubCredentials.broker,
     async authorize(c, projectId) {
@@ -1609,7 +1667,7 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
       return workdirIngress ? { mode: 'managed', enabled: false, workers, blockedReason: incompatibleOnline ? '仍有不兼容的在线机器，不能开启' : null }
         : { mode: 'unavailable', enabled: !workdirAdminRequested && workdirTerminalsEnabled, workers: [], blockedReason: '未配置受保护的终端管理入口' };
     },
-    onRevoked: () => { workdirTerminals?.onRevoked(); }
+    onRevoked: () => { workdirTerminals?.onRevoked(); developmentBrowser?.onRevoked(); }
   },
   workdirTerminals,
   ...(worktreePlansEnabled ? { worktreePlans: createWorktreePlans({ deps, store: plannedWorktrees,
@@ -1847,6 +1905,11 @@ server.on('upgrade', (request, socket, head) => {
     else socket.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
     return;
   }
+  if (/^\/api\/development-services\/browser-tabs\/[^/]+\/stream\/ws$/.test(path)) {
+    if (developmentBrowser) developmentBrowser.attach(request, socket, head);
+    else socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    return;
+  }
   // 会话终端：Origin / 双 cookie / session.read 由桥接按设计稿 §2.3 的顺序自己校验。
   if (/^\/api\/sessions\/[^/]+\/terminal$/.test(path)) {
     if (terminalBridge) terminalBridge.attach(request, socket, head);
@@ -1877,7 +1940,7 @@ if (spawnWorker === '1') {
   const exits: number[] = [];
   const startLocalWorker = (): ChildProcess => {
     const next = spawn(process.execPath, [join(repoRoot, 'apps', 'worker', 'src', 'main.ts')], {
-      stdio: 'inherit',
+      stdio: embeddedBrowser ? ['inherit', 'inherit', 'inherit', 'ipc'] : 'inherit',
       env: {
         ...process.env,
         HUB_URL: `ws://${loopback}:${port}/worker`,
@@ -1886,6 +1949,7 @@ if (spawnWorker === '1') {
         HUB_PARENT_PID: String(process.pid)
       }
     });
+    embeddedBrowser?.bind(next);
     next.on('exit', (code) => {
       log(`本地 worker 退出（code ${code}）`);
       if (stopping) return;
@@ -1909,6 +1973,7 @@ if (spawnWorker === '1') {
     child.kill('SIGTERM');
     terminalBridge?.close();
     workdirTerminals?.close();
+    developmentBrowser?.close();
     void previews.proxy?.close();
     void developmentPreview?.close();
     previews.channel?.close();

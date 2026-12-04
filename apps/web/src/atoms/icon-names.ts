@@ -44,4 +44,7 @@ export type IconName =
   | 'stethoscope'
   | 'queue'
   | 'more'
-  | 'refresh';
+  | 'refresh'
+  | 'copy'
+  | 'quote'
+  | 'undo';

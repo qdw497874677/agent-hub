@@ -47,7 +47,7 @@ export function useOfflineNotice(workerId: string | null | undefined): string | 
   const worker = resolveWorker(list, workerId);
   if (worker?.state === 'online') return null;
   const name = worker?.label ?? '这台机器';
-  return `${name} 离线${worker?.reason ? `（${worker.reason}）` : ''}，回来之后再发`;
+  return `${name} 离线${worker?.reason ? `（${worker.reason}）` : ''}；消息可先交给服务器排队`;
 }
 
 export function relativeTime(at: number | undefined, now = Date.now()): string {

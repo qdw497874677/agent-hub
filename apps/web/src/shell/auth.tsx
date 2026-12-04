@@ -1,3 +1,4 @@
+import { coarsePointer } from './device.ts';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { accessApi, authApi, teamApi, RequestFailed, type RoleKey, UNAUTHORIZED_EVENT, type AccountDto, type AuthState, type LoginDeviceDto } from './api.ts';
@@ -32,7 +33,7 @@ const message = (error: unknown): string | null =>
 export function AuthGate({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const [mailLink, setMailLink] = useState<MailLink | null>(() => (typeof window === 'undefined' ? null : takeMailLink()));
-  const state = useQuery({ queryKey: STATE_KEY, queryFn: authApi.state, staleTime: Infinity });
+  const state = useQuery({ queryKey: STATE_KEY, queryFn: authApi.state, staleTime: Infinity, retry: false, networkMode: 'always' });
 
   useEffect(() => {
     // 已经开着 hub 的标签页里再点信里的链接：只变 hash，不会重新加载
@@ -56,7 +57,11 @@ export function AuthGate({ children }: { children: ReactNode }) {
   if (mailLink?.kind === 'invite') return <AcceptInvitePage token={mailLink.token} onDone={() => setMailLink(null)} />;
   if (mailLink?.kind === 'verify') return <VerifyLinkPage token={mailLink.token} onDone={() => setMailLink(null)} />;
   if (state.isPending) return <Splash text="正在确认身份…" />;
-  if (state.isError) return <Splash text="连不上服务端，稍后刷新重试" />;
+  if (state.isError) {
+    const status = state.error instanceof RequestFailed ? state.error.status : undefined;
+    const text = status === 401 ? '登录已失效，请重新确认身份' : status === 403 ? '没有权限确认身份' : '身份确认失败，请检查连接后重试';
+    return <div className="flex h-full items-center justify-center px-4 text-center"><div role="alert" className="text-meta text-tertiary"><p>{text}</p><button type="button" className="min-h-[44px] min-w-[44px] text-sage underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-ring" disabled={state.isFetching} onClick={() => void state.refetch()}>{state.isFetching ? '正在确认…' : '重试'}</button></div></div>;
+  }
   if (!state.data.user) return <LoginPage state={state.data} />;
   if (!state.data.user.emailVerified) return <VerifyEmailPage user={state.data.user} mailDelivery={state.data.mailDelivery} />;
   return <AccountContext.Provider value={state.data.user}>{children}</AccountContext.Provider>;
@@ -175,6 +180,8 @@ function LoginPage({ state }: { state: AuthState }) {
             <label className="text-meta text-secondary" htmlFor="auth-email">邮箱</label>
               <input
                 id="auth-email"
+                // 打开登录页就能直接输入（触屏不主动弹键盘）
+                autoFocus={!coarsePointer()}
                 type="email"
                 inputMode="email"
                 autoComplete="email"

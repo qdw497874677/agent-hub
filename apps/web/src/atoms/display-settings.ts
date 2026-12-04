@@ -9,6 +9,8 @@ export type ToolDisplay = 'expanded' | 'collapsed' | 'hidden';
 export type ThinkingDisplay = 'shown' | 'collapsed' | 'hidden';
 /** 对比度：跟随系统偏好，或者由用户手动要求更高。 */
 export type ContrastDisplay = 'auto' | 'more';
+/** 发送键：⌘/Ctrl+Enter（默认，Enter 换行），或 Enter 直接发（Shift+Enter 换行，参照 t3code）。 */
+export type SendKey = 'mod-enter' | 'enter';
 
 export interface DisplaySettings {
   /** 工具调用：展开 / 折叠 / 隐藏。 */
@@ -23,6 +25,8 @@ export interface DisplaySettings {
   readonly compact: boolean;
   /** 对比度：auto 跟随系统，more 手动抬高一档。 */
   readonly contrast: ContrastDisplay;
+  /** 输入框的发送键。 */
+  readonly sendKey: SendKey;
 }
 
 export const DEFAULT_DISPLAY: DisplaySettings = {
@@ -31,7 +35,8 @@ export const DEFAULT_DISPLAY: DisplaySettings = {
   editExpanded: true,
   thinking: 'collapsed',
   compact: false,
-  contrast: 'auto'
+  contrast: 'auto',
+  sendKey: 'mod-enter'
 };
 
 export const displayKey = (userId: string | null) => `agent-hub.display.${userId ?? 'anon'}`;
@@ -56,7 +61,8 @@ export function parseDisplay(raw: string | null): DisplaySettings {
     editExpanded: flag('editExpanded', DEFAULT_DISPLAY.editExpanded),
     thinking: pick('thinking', ['shown', 'collapsed', 'hidden'], DEFAULT_DISPLAY.thinking),
     compact: flag('compact', DEFAULT_DISPLAY.compact),
-    contrast: pick('contrast', ['auto', 'more'], DEFAULT_DISPLAY.contrast)
+    contrast: pick('contrast', ['auto', 'more'], DEFAULT_DISPLAY.contrast),
+    sendKey: pick('sendKey', ['mod-enter', 'enter'], DEFAULT_DISPLAY.sendKey)
   };
 }
 

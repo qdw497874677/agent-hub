@@ -13,6 +13,7 @@ import { NoTasksHint } from '../surfaces/workbench/empty-tasks.tsx';
 import { ListView, SearchPalette, type PaletteAction } from '../surfaces/workbench/views.tsx';
 import { setThemePref } from './theme.ts';
 import { FocusView } from '../surfaces/workbench/focus.tsx';
+import { DraftSession, draftLaunchEnabled } from '../surfaces/workbench/draft-session.tsx';
 import { DeriveDialog, NewTaskDialog } from './dialogs.tsx';
 import { CoordinatorDialog } from '../surfaces/workbench/coordinator-dialog.tsx';
 import { ProjectHeader } from '../surfaces/workbench/header.tsx';
@@ -182,6 +183,8 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects });
   const home = useQuery({ queryKey: ['home'], queryFn: api.home, refetchInterval: 10_000 });
   const projectRoute = route?.page === 'project' ? route : null;
+  // 草稿会话（设计 04）：还没有会话，发第一句时才建。
+  const draftTaskId = projectRoute?.view === 'focus' ? projectRoute.draftTaskId ?? null : null;
   const projectHash = projectRoute ? formatRoute(projectRoute) : null;
   const isProjectRouteActive = () => projectHash !== null && currentRouteHash() === projectHash;
   // Workspace 在首页和项目之间复用；离开项目或切换项目时不要把旧抽屉带回来。
@@ -216,7 +219,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
 
   const setView = useCallback(
     (next: View) => {
-      if (projectRoute) navigate({ ...projectRoute, view: next, sessionId: next === 'focus' ? selected : null });
+      if (projectRoute) navigate({ ...projectRoute, view: next, sessionId: next === 'focus' ? selected : null, draftTaskId: undefined });
     },
     [projectRoute, navigate, selected]
   );
@@ -277,7 +280,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
   }, [canvas, projects]);
 
   // 内存里的会话流：先用画布投影的历史播种，之后只吃比它新的帧；断线重连后补帧并刷新画布。
-  const { live, seed, loadHistory, history, sync, retrySync, state: stream } = useLiveStream(refresh);
+  const { live, seed, loadHistory, history, sync, retrySync, state: stream, interrupted, reconnect } = useLiveStream(refresh);
 
   const seedRef = useRef(seed);
   seedRef.current = seed;
@@ -437,13 +440,30 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
       };
       // 已经在会话里换会话用 replace：历史里只留「来源 → 当前会话」，返回键仍然回来源。
       navigate(
-        { ...projectRoute, view: 'focus', sessionId, target: undefined },
+        { ...projectRoute, view: 'focus', sessionId, target: undefined, draftTaskId: undefined },
         projectRoute.view === 'focus' ? 'replace' : 'push',
         state
       );
     },
     [projectRoute, navigate]
   );
+
+  /**
+   * 任务行「开始会话」/ ⌘/Ctrl+Alt+N：进草稿会话页（设计 04），发第一句时才建会话。
+   * 迁移期保留开关（localStorage agent-hub.launchDialog = '1'）切回旧弹框。
+   */
+  const startDraft = useCallback((taskId: string) => {
+    if (!project || !draftLaunchEnabled()) {
+      setDeriveFor(taskId);
+      return;
+    }
+    const existing = window.history.state as { returnTo?: string } | null;
+    navigate(
+      { page: 'project', projectId: project.id, view: 'focus', sessionId: null, draftTaskId: taskId },
+      projectRoute?.draftTaskId ? 'replace' : 'push',
+      { fromHub: true, returnTo: (projectRoute?.view === 'focus' ? existing?.returnTo : null) ?? window.location.hash }
+    );
+  }, [project, projectRoute, navigate]);
 
   /** 会话里的「返回」：从应用里进来的按历史回来源；直链进来没有来源，退回列表。 */
   const backFromFocus = useCallback(() => {
@@ -453,7 +473,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
       return;
     }
     if (projectRoute) {
-      navigate({ ...projectRoute, view: 'list', sessionId: null }, 'replace');
+      navigate({ ...projectRoute, view: 'list', sessionId: null, draftTaskId: undefined }, 'replace');
     } else {
       navigate({ page: 'home' }, 'replace');
     }
@@ -546,6 +566,9 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
       if (workdirViews.isFetching) return;
       if (workdirViews.isSuccess && workdirWorkspace) verifiedLocation(projectRoute);
       else if (workdirViews.isSuccess || (workdirViews.error instanceof RequestFailed && [403, 404].includes(workdirViews.error.status))) unavailableLocation(projectRoute, true);
+    } else if (draftTaskId) {
+      if (canvas.data?.tasks.some((task) => task.id === draftTaskId)) verifiedLocation(projectRoute);
+      else unavailableLocation(projectRoute, true);
     } else if (view === 'focus' || (view === 'canvas' && selected)) {
       if (inCanvas || (selectedSession && !sideSession.isFetching)) verifiedLocation(projectRoute);
       else if (sessionOutsideProject || (sideSession.error instanceof RequestFailed && [403, 404].includes(sideSession.error.status))) unavailableLocation(projectRoute, true);
@@ -553,7 +576,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
       verifiedLocation(projectRoute);
     }
   }, [settingsOpen, projectRoute, projects.isFetching, projects.isSuccess, project, canvas.isSuccess, canvas.isFetching, canvas.error,
-    view, selected, workdirWorkspace, workdirViews.isFetching, workdirViews.isSuccess, workdirViews.error, inCanvas, selectedSession,
+    view, selected, draftTaskId, canvas.data, workdirWorkspace, workdirViews.isFetching, workdirViews.isSuccess, workdirViews.error, inCanvas, selectedSession,
     sideSession.isFetching, sideSession.error, sessionOutsideProject, verifiedLocation, unavailableLocation]);
 
   // 只在会话已获服务端确认、且真的进入对话时记一次；直链和首页入口也包含在内。
@@ -591,10 +614,19 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
         event.preventDefault();
         setSearch((open) => !open);
       }
+      // ⌘/Ctrl+Alt+N（浏览器占了 ⌘N）：给当前会话的任务、没有就给最近动过的任务开草稿会话。
+      if ((event.metaKey || event.ctrlKey) && event.altKey && !event.shiftKey && event.code === 'KeyN') {
+        const tasks = (canvas.data?.tasks ?? []).filter((task) => task.archivedAt == null);
+        const current = selectedSession?.taskId ? tasks.find((task) => task.id === selectedSession.taskId) : undefined;
+        const target = current ?? [...tasks].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+        if (!target) return;
+        event.preventDefault();
+        startDraft(target.id);
+      }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [settingsOpen]);
+  }, [settingsOpen, canvas.data?.tasks, selectedSession?.taskId, startDraft]);
 
   const jump = useCallback(
     (taskId: string, sessionId: string | null) => {
@@ -602,7 +634,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
       if (!projectRoute) return;
       // 窄屏没有可用的画布，命中会话就直接进对话。
       const next: View = narrow ? (sessionId ? 'focus' : 'list') : 'canvas';
-      navigate({ ...projectRoute, view: next, sessionId });
+      navigate({ ...projectRoute, view: next, sessionId, draftTaskId: undefined });
       setFocus({ id: sessionId ?? taskId, nonce: Date.now() });
     },
     [projectRoute, navigate, narrow]
@@ -706,7 +738,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
       }}
       onDerive={(taskId) => {
         onClose?.();
-        setDeriveFor(taskId);
+        startDraft(taskId);
       }}
       onNewCoordinator={() => {
         onClose?.();
@@ -740,13 +772,16 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
           {sidebar(() => setSidebarOpen(false))}
         </Drawer>
       ) : null}
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {interrupted ? <div data-testid="stream-status" role="status" className="absolute left-1/2 top-12 z-30 flex w-max max-w-[calc(100%-1rem)] -translate-x-1/2 items-center gap-3 rounded-control border border-hair bg-panel px-3 text-meta text-secondary shadow-lg">
+          <span>实时连接未就绪，记录可能不是最新</span>
+          <button type="button" onClick={reconnect} className="min-h-[44px] shrink-0 text-sage underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-ring">立即重连</button>
+        </div> : null}
         {!hasDocumentHeader ? <>
-        <ProjectBar project={project} view={view} stream={stream} onView={setView} projectNav={reopenTree} />
+        <ProjectBar project={project} view={view} onView={setView} projectNav={reopenTree} />
         <div className="lg:hidden">
           <ProjectHeader
             project={project}
-            stream={stream}
             view={view}
             onView={setView}
             onMenu={() => setSidebarOpen(true)}
@@ -776,7 +811,26 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
             onChangeOption={(optionId, value) => changeOption(id, optionId, value)}
           /> : null} sessionUnavailable={sideSession.isError || sessionOutsideProject ? '会话不可用或无法读取' : '正在读取会话…'}
         />
-      ) : <div data-testid="workdir-state" role="status" className="p-6 text-sub text-tertiary">{workdirViews.isPending || canvas.isPending ? '正在读取工作目录…' : workdirViews.isError ? '工作目录读取失败' : '工作目录不可用或无权访问'}</div> : view === 'focus' ? canvas.data && account ? (
+      ) : <div data-testid="workdir-state" role="status" className="p-6 text-sub text-tertiary">{workdirViews.isPending || canvas.isPending ? '正在读取工作目录…' : workdirViews.isError ? '工作目录读取失败' : '工作目录不可用或无权访问'}</div> : draftTaskId ? canvas.data && account && canvas.data.tasks.some((task) => task.id === draftTaskId) ? (
+        <DraftSession
+          key={draftTaskId}
+          canvas={canvas.data}
+          taskId={draftTaskId}
+          worktreePlansAvailable={home.data?.worktreePlansAvailable === true}
+          globalNav={globalMenu}
+          onBack={backFromFocus}
+          onStarted={(session, failed) => {
+            // 第一句没记上：会话已经建好，原文放回它的输入框，接着发。
+            if (failed) setDrafts((current) => ({ ...current, [session.id]: failed.text }));
+            retainCreatedSession(session);
+            openSession(session.id);
+          }}
+        />
+      ) : (
+        <div data-testid="session-route-state" role={canvas.isError || canvas.data ? 'alert' : 'status'} className="flex min-h-0 flex-1 items-center justify-center px-6 text-body text-primary">
+          {canvas.isError ? '项目内容读取失败' : canvas.data ? '找不到这条任务' : '正在读取…'}
+        </div>
+      ) : view === 'focus' ? canvas.data && account ? (
         <SessionDocumentTabs key={JSON.stringify([account.id, project.id, 'focus'])} accountId={account.id} canvas={canvas.data} scopeKey="focus" initialSessionId={selected} onSession={(id) => { if (id && id !== selected) openSession(id); }} onBack={backFromFocus} onNewSessionCreated={retainCreatedSession} onRefresh={refresh}
           standaloneGlobalNav={globalMenu} standaloneProjectNav={<>{reopenTree}{openMobileTree}</>}
           sessionUnavailable={(id) => <div className="flex min-h-0 flex-1 items-center justify-center px-6" data-testid="session-route-state">
@@ -833,7 +887,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
               live={live}
               onOpen={openSession}
               onOpenWorkdir={(id) => { setWorkdirOpenSession(null); navigate({ page: 'project', projectId: project.id, view: 'workdir', sessionId: id }); }}
-              onDerive={setDeriveFor}
+              onDerive={startDraft}
               onTaskDetail={setTaskDetail}
               onNewTask={() => setNewTask(true)}
               onChanged={applyTask}
@@ -846,7 +900,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
               live={live}
               history={history}
               onRetryHistory={(session) => void loadHistory(session)}
-              sync={sync}
+              sync={stream === 'open' ? sync : {}}
               onRetrySync={retrySync}
               onDerive={setDeriveFor}
               onOpen={openSession}

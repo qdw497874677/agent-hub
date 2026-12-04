@@ -17,9 +17,12 @@ export type ComposerKeyAction = 'send' | 'send-and-new' | null;
  * `⌘/Ctrl+Enter` = 发送；再加 `Shift` = 发送并新开一条会话。
  * 没有修饰键时返回 null：Enter 本身该换行还是该发送，由各自的输入框决定。
  */
-export function composerKeyAction(event: ComposerKeyEvent): ComposerKeyAction {
+export function composerKeyAction(event: ComposerKeyEvent & { readonly altKey?: boolean }, sendKey: 'mod-enter' | 'enter' = 'mod-enter', touch = false): ComposerKeyAction {
   if (event.key !== 'Enter') return null;
-  if (!event.metaKey && !event.ctrlKey) return null;
+  if (!event.metaKey && !event.ctrlKey) {
+    // 「Enter 发送」只给硬件键盘：触屏键盘上的回车仍然换行（t3code 同样处理）；Shift / Alt+Enter 换行。
+    return sendKey === 'enter' && !touch && !event.shiftKey && !event.altKey ? 'send' : null;
+  }
   return event.shiftKey ? 'send-and-new' : 'send';
 }
 
@@ -27,7 +30,8 @@ export function composerKeyAction(event: ComposerKeyEvent): ComposerKeyAction {
  * 输入框里写的发送提示。两个输入框（专注对话、画布卡片）同一套手势：⌘/Ctrl+Enter 发送，Enter 换行。
  * Mac 写 ⌘↵，其他系统写 Ctrl+↵——在 Linux / Windows 上看到 ⌘ 不知道按哪个键。
  */
-export function sendKeyHint(platform: string): string {
+export function sendKeyHint(platform: string, sendKey: 'mod-enter' | 'enter' = 'mod-enter'): string {
+  if (sendKey === 'enter') return '↵ 发送';
   return /mac|iphone|ipad|ipod/i.test(platform) ? '⌘↵ 发送' : 'Ctrl+↵ 发送';
 }
 
