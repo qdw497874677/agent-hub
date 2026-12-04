@@ -9,7 +9,8 @@ export const BOTS_V2_FLAG = 'AGENT_HUB_BOTS_V2';
 export const BOT_PERMISSION_MODES = ['ask', 'accept_edits', 'auto', 'full'] as const;
 export type BotPermissionMode = (typeof BOT_PERMISSION_MODES)[number];
 
-export const BOT_AVATAR_COLORS = ['amber', 'teal', 'indigo', 'rose', 'slate', 'sage', 'sky', 'olive'] as const;
+/** 与旧 bot 的色板一致（PERSISTENT_AGENT_COLORS），迁移不丢颜色。 */
+export const BOT_AVATAR_COLORS = ['amber', 'sage', 'sky', 'rose', 'olive', 'slate'] as const;
 export type BotAvatarColor = (typeof BOT_AVATAR_COLORS)[number];
 
 export interface BotAvatar {

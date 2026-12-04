@@ -41,7 +41,7 @@ test('文档：If-Match 版本、历史；名单与申请；Home Chat 唯一', a
   t.after(() => store.close());
   await store.bots.save(oldBot('bot_a', 'qa'));
   const v2 = store.botsV2;
-  await v2.saveProfile({ botId: 'bot_a', teamId: 'team_a', handle: 'qa', displayName: 'QA', avatar: { color: 'teal' }, ownerUserId: 'u1', runtime: 'fakeacp', launch: {}, permissionMode: null, homeProjectId: null, homeWorkdirId: null, paused: false, firstRun: true, settings: DEFAULT_BOT_SETTINGS, createdAt: 1, updatedAt: 1 });
+  await v2.saveProfile({ botId: 'bot_a', teamId: 'team_a', handle: 'qa', displayName: 'QA', avatar: { color: 'sky' }, ownerUserId: 'u1', runtime: 'fakeacp', launch: {}, permissionMode: null, homeProjectId: null, homeWorkdirId: null, paused: false, firstRun: true, settings: DEFAULT_BOT_SETTINGS, createdAt: 1, updatedAt: 1 });
   const w1 = await v2.putDoc('bot_a', 'SOUL.md', 'a', 'owner:u1', 1, null);
   assert.ok(w1.ok);
   assert.equal((await v2.putDoc('bot_a', 'SOUL.md', 'b', 'owner:u1', 2, null)).ok, false);

@@ -1,5 +1,5 @@
 import {
-  addMemoryLine, asProjectId, asSessionId, asWorkspaceId, authorizeProject, authorizeSession, authorizeWorker,
+  addMemoryLine, asProjectId, defaultWorkspaceFor, asSessionId, asWorkspaceId, authorizeProject, authorizeSession, authorizeWorker,
   BOT_AVATAR_COLORS, BOT_PERMISSION_MODES, buildBotPreamble, canStartNewChat, canUpdateSoul, canWriteMemory, conflict,
   createBotUseCase, dayOf, decideAsk, ASK_REFUSAL, DEFAULT_BOT_SETTINGS, effectivePermission, err, forbidden, forgetMemoryLine,
   grantBotUseCase, invalid, isBotDocPath, isUsable, looksSecret, MEMORY_PATH, MEMORY_SEED, newId, notFound, ok, prepareDerivedSession,
@@ -74,7 +74,7 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
     const grant = (await deps.bots.grantsOf(profile.botId)).find((g) => g.projectId === profile.homeProjectId);
     if (!grant) return err(conflict('家所在的项目已撤销对这个 Bot 的授权'));
     const wsId = profile.homeWorkdirId ?? grant.workspaceId;
-    const ws = wsId ? await deps.workspaces.byId(asWorkspaceId(wsId)) : null;
+    const ws = wsId ? await deps.workspaces.byId(asWorkspaceId(wsId)) : await defaultWorkspaceFor(deps, project.id);
     if (!ws || !ws.path || ws.kind !== 'long_lived' || ws.groupId || !isUsable(ws) || setupNotReady(ws, project.worktree?.setup?.waitForSetup ?? true) ||
         deps.plannedWorktreeGuard?.forOutput(ws.id) || !(await usableByProject(deps, ws, project.id))) return err(conflict('家目录不可用：请在设置里换一个长期工作目录'));
     const workerId = ws.workerId ?? (await deps.gateway.status()).find((w) => w.origin === 'local')?.workerId;
