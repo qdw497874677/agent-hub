@@ -1,6 +1,6 @@
 import {
   AUTOMATION_MIN_EVERY_MIN, automationProblem, BOT_AGENT_PREFIX, BOT_ONCE_CONNECTOR, conflict, describeTrigger, err, forbidden, invalid, isRunsIn, newId, notFound, ok,
-  RUNS_IN_LABEL, TRIGGER_OPTIONS,
+  RUNS_IN_LABEL, TRIGGER_OPTIONS, automationTemplate, BOT_AUTOMATION_TEMPLATES, TEMPLATE_PAUSE,
   type AutomationResultsTo, type AutomationRunsIn, type AutomationTrigger, type BotAutomation, type BotAutomationInput, type BotAutomationOp, type BotChat, type BotProfile,
   type ConnectorBinding, type ConnectorStore, type DomainError, type InboundEvent, type PreambleSource, type Principal, type Result, type Session
 } from '@agent-hub/domain';
@@ -262,6 +262,14 @@ export function createBotAutomationsService(deps: { now(): number }, connectors:
     async createFor(actor: Principal | null, botId: string, input: Partial<BotAutomationInput>) {
       const m = await core.managed(actor, botId);
       return m.ok ? create(m.value.profile, m.value.profile.ownerUserId, input) : m;
+    },
+    templates: () => BOT_AUTOMATION_TEMPLATES,
+    /** 从内置模板建：默认暂停，等主人确认后再开。 */
+    async createFromTemplate(actor: Principal | null, botId: string, templateId: string) {
+      const tpl = automationTemplate(templateId);
+      if (!tpl) return err(notFound('没有这个模板'));
+      const m = await core.managed(actor, botId);
+      return m.ok ? create(m.value.profile, m.value.profile.ownerUserId, { name: tpl.name, prompt: tpl.prompt, trigger: tpl.trigger, runsIn: tpl.runsIn }, TEMPLATE_PAUSE) : m;
     },
     async patchFor(actor: Principal | null, botId: string, id: string, input: Partial<BotAutomationInput>) {
       const m = await core.managed(actor, botId);

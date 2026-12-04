@@ -11,6 +11,7 @@ import { BOTS_V2_SCHEMA } from './schema.ts';
 import { createBotItemsStore } from './items.ts';
 import { createBotGroupsStore } from './groups.ts';
 import { createBotAutomationsStore, createBotChannelsStore } from './automations.ts';
+import { createBotRoutinesStore } from './routines.ts';
 
 type Row = Record<string, unknown>;
 const s = (v: unknown) => (v === null || v === undefined ? null : String(v));
@@ -156,6 +157,8 @@ export function createBotsV2Store(db: DatabaseSync, saveSession: (s: Session) =>
     automations: createBotAutomationsStore(db),
     /** P5：渠道。 */
     channels: createBotChannelsStore(db),
+    /** P6：后台例行的运行记录。 */
+    routines: createBotRoutinesStore(db),
     db
   };
 }

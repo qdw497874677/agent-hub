@@ -46,6 +46,8 @@ export interface ToolGatewayDeps extends Pick<Deps, 'now'> {
   readonly perMinute?: number;
   /** 见 {@link ToolScopeCap}；省略 = 不做会话级收窄。 */
   readonly scopeCap?: ToolScopeCap;
+  /** 按会话 + 工具名的额外闸（例如 Bot 巡视会话只能用只读工具）：返回拒绝原因，null = 放行；求值失败按拒绝。 */
+  readonly toolGuard?: (sessionId: string, tool: string) => Promise<string | null>;
 }
 
 export interface IssuedGrant {
@@ -168,7 +170,12 @@ export function createToolGateway(deps: ToolGatewayDeps): ToolGateway {
       else if ((!entry.tool.hidden && !allow(effective.id, defaultPerMinute, started)) || !allow(`${effective.id}:${name}`, entry.tool.perMinute ?? defaultPerMinute, started)) {
         result = err(invalid('调用太频繁了，过一分钟再试'));
       } else {
-        try {
+        let refusal: string | null = null;
+        if (deps.toolGuard) {
+          try { refusal = await deps.toolGuard(String(effective.sessionId), name); } catch { refusal = '这个会话现在不能用工具'; }
+        }
+        if (refusal) result = err(forbidden(refusal));
+        else try {
           result = await entry.provider.call(name, input ?? {}, { grant: effective, now: started });
         } catch (cause) {
           result = err(invalid(`工具执行失败：${cause instanceof Error ? cause.message : String(cause)}`));

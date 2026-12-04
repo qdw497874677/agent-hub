@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { botsV2Api, type BotV2Automation, type BotV2View } from '../../shell/api.ts';
 import { INPUT, SMALL, errorText } from '../../shell/admin/shared.tsx';
 import { BOTS_V2_KEY } from './shared.tsx';
+import { BotRoutines } from './routines.tsx';
 
 const PRIMARY = 'min-h-[40px] rounded-[8px] bg-fg px-3.5 text-sub font-medium text-canvas disabled:opacity-40';
 const RUN_STATE: Record<string, string> = { waiting: '排队', delivered: '在跑', done: '完成', failed: '失败', timeout: '超时', skipped: '跳过', posting: '在发', posted: '已发' };
@@ -20,13 +21,27 @@ export function BotAutomations({ bot }: { bot: BotV2View }) {
         <p className="min-w-0 flex-1 text-meta text-tertiary">到点让 {bot.displayName} 自己做事。以主人身份跑，那一轮不写记忆。</p>
         {!creating ? <button type="button" className={SMALL} data-testid="bot-automation-new" onClick={() => setCreating(true)}>新建</button> : null}
       </div>
-      {creating ? <AutomationForm bot={bot} onDone={() => setCreating(false)} /> : null}
+      {creating ? <AutomationForm bot={bot} onDone={() => setCreating(false)} /> : <Templates bot={bot} />}
       {list.isError ? <p role="alert" className="text-meta text-rust">{errorText(list.error)}</p> : null}
       {list.data?.length === 0 && !creating ? <p className="py-10 text-center text-sub text-tertiary">还没有自动化。</p> : null}
       <ul className="flex flex-col gap-2" data-testid="bot-automations">{(list.data ?? []).map((a) => <AutomationRow key={a.id} bot={bot} a={a} />)}</ul>
+      <BotRoutines bot={bot} />
       <Channels bot={bot} />
     </div>
   </main>;
+}
+
+/** 内置模板：建出来是暂停的，看过再开。 */
+function Templates({ bot }: { bot: BotV2View }) {
+  const qc = useQueryClient();
+  const list = useQuery({ queryKey: [...BOTS_V2_KEY, 'automation-templates'], queryFn: botsV2Api.automationTemplates, staleTime: Infinity });
+  const make = useMutation({ mutationFn: (id: string) => botsV2Api.createFromTemplate(bot.botId, id), onSuccess: () => void qc.invalidateQueries({ queryKey: [...BOTS_V2_KEY, 'automations', bot.botId] }) });
+  if (!bot.canManage || !list.data?.length) return null;
+  return <div className="flex flex-col gap-1.5">
+    <div className="flex flex-wrap items-center gap-1.5"><span className="text-meta text-tertiary">从模板：</span>
+      {list.data.map((t) => <button key={t.id} type="button" className={SMALL} title={t.description} data-testid="bot-automation-template" data-template={t.id} disabled={make.isPending} onClick={() => make.mutate(t.id)}>{t.name}</button>)}</div>
+    {make.isError ? <p role="alert" className="text-meta text-rust">{errorText(make.error)}</p> : null}
+  </div>;
 }
 
 function AutomationRow({ bot, a }: { bot: BotV2View; a: BotV2Automation }) {
