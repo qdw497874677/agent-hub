@@ -20,6 +20,8 @@ export interface BotToolsPort {
   item?(op: BotItemOp, args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
   /** 派 worker（P2）：op = start | list | message | stop。 */
   work?(op: BotWorkOp, args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
+  /** 问另一个 Bot（P3）。 */
+  askBot?(args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
 }
 export type BotItemOp = 'add' | 'set' | 'done' | 'cancel' | 'comment' | 'link' | 'list' | 'show';
 export type BotWorkOp = 'start' | 'list' | 'message' | 'stop';
@@ -50,7 +52,12 @@ export const BOT_TOOLS: readonly ToolDescriptor[] = [
   },
   { name: 'bot.new_chat', version: 1, scope: 'bot', perMinute: 5, description: 'End this Home Chat and start a fresh one that re-reads SOUL and MEMORY. Owner turns only.', inputSchema: obj({}) },
   ...BOT_ITEM_TOOLS(),
-  ...BOT_WORK_TOOLS()
+  ...BOT_WORK_TOOLS(),
+  {
+    name: 'bot.ask_bot', version: 1, scope: 'bot', perMinute: 10,
+    description: 'Ask another bot in your team (by @handle) a question, or hand work off to it. Its answer comes back to this chat as a "[@handle 回复]" message. The person asking you must be allowed to ask it.',
+    inputSchema: obj({ to: { type: 'string', minLength: 1, maxLength: 41 }, text: { type: 'string', minLength: 1, maxLength: 8000 }, kind: { type: 'string', enum: ['question', 'handoff'] } }, ['to', 'text'])
+  }
 ];
 
 function BOT_ITEM_TOOLS(): ToolDescriptor[] {
@@ -113,6 +120,7 @@ export function createBotToolProvider(port: BotToolsPort): ToolProvider {
         case 'bot.memory.read': return port.memoryRead(sessionId, str(args.path) ?? 'MEMORY.md');
         case 'bot.new_chat': return port.newChat(sessionId, ctx.now);
         default:
+          if (name === 'bot.ask_bot') return port.askBot ? port.askBot(args, sessionId, ctx.now) : err(notImplemented('问另一个 Bot'));
           if (name.startsWith('bot.item.')) return port.item ? port.item(name.slice(9) as BotItemOp, args, sessionId, ctx.now) : err(notImplemented('待办'));
           if (name.startsWith('bot.work.')) return port.work ? port.work(name.slice(9) as BotWorkOp, args, sessionId, ctx.now) : err(notImplemented('派 worker')); return err(invalid(`未知工具 ${name}`));
       }

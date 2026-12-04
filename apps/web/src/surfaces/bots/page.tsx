@@ -13,12 +13,13 @@ import { BOT_SETTINGS_TABS, type BotSettingsTab } from './manifest.ts';
 import { AVATAR_BG, AVATAR_COLORS, BOTS_V2_KEY, BotAvatar, PERMISSION_LABEL, runtimeLabel, useBotsV2Enabled, useBotsV2List } from './shared.tsx';
 import { BotsSidebarSection } from './sidebar.tsx';
 import { BotItems } from './items.tsx';
+import { BotGroupsSidebarSection } from './groups.tsx';
 
 const PRIMARY = 'min-h-[40px] rounded-[8px] bg-fg px-3.5 text-sub font-medium text-canvas disabled:opacity-40';
 const LABEL = 'flex flex-col gap-1 text-meta text-secondary';
 
 function Rail() {
-  return <aside className="hidden w-[248px] shrink-0 overflow-y-auto border-r border-hair px-2 py-2 lg:block" aria-label="Bot 列表"><BotsSidebarSection /></aside>;
+  return <aside className="hidden w-[248px] shrink-0 overflow-y-auto border-r border-hair px-2 py-2 lg:block" aria-label="Bot 列表"><BotsSidebarSection /><BotGroupsSidebarSection /></aside>;
 }
 
 export function BotPage({ botId, chatId, section, settingsTab }: { botId: string | null; chatId?: string; section?: 'new' | 'settings' | 'items'; settingsTab?: BotSettingsTab }) {

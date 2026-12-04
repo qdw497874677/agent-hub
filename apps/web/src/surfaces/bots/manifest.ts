@@ -9,6 +9,7 @@ export const BOT_SETTINGS_TABS = ['basic', 'soul', 'askers', 'home'] as const;
 export type BotSettingsTab = (typeof BOT_SETTINGS_TABS)[number];
 
 export function parseBotsRoute(parts: readonly string[]): Route | null {
+  if (parts[0] === 'bg') return { page: 'bot-group', groupId: parts[1] && parts[1] !== 'new' ? parts[1] : null };
   if (parts[0] !== 'b') return null;
   const botId = parts[1] ?? null;
   if (!botId) return { page: 'bot', botId: null };
@@ -20,6 +21,7 @@ export function parseBotsRoute(parts: readonly string[]): Route | null {
 }
 
 export function formatBotsRoute(route: Route): string | null {
+  if (route.page === 'bot-group') return route.groupId ? `#/bg/${encodeURIComponent(route.groupId)}` : '#/bg/new';
   if (route.page !== 'bot') return null;
   if (!route.botId) return route.section === 'new' ? '#/b/new' : '#/b';
   const base = `#/b/${encodeURIComponent(route.botId)}`;

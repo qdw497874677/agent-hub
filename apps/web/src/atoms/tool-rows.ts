@@ -193,6 +193,7 @@ const HUB_TOOL_LABEL: Readonly<Record<string, string>> = {
   agent_reply: '回复消息',
   agent_send: '发消息',
   agent_set_option: '改 agent 选项',
+  bot_ask_bot: '问另一个 Bot',
   bot_item_add: '建待办',
   bot_item_cancel: '取消待办',
   bot_item_comment: '评论待办',

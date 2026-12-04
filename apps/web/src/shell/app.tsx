@@ -27,6 +27,7 @@ import { TeamWorkspacesPage } from '../surfaces/workbench/team-workspaces.tsx';
 import { MessagesPage } from '../surfaces/im/messages.tsx';
 import { BotsPage } from '../surfaces/im/bots.tsx';
 import { BotPage } from '../surfaces/bots/page.tsx';
+import { BotGroupPage } from '../surfaces/bots/groups.tsx';
 import { ObservePage } from './observe.tsx';
 import { MarketPage } from './market/page.tsx';
 import { modKeyLabel, useNarrow, useWide } from './device.ts';
@@ -132,6 +133,7 @@ function AppPage({ route, ...workbench }: WorkbenchPageProps) {
   if (route?.page === 'workspaces') return <TeamWorkspacesPage />;
   if (route?.page === 'memory') return <MemoryPage scope={route.scope} />;
   if (route?.page === 'access') return <AccessPage />;
+  if (route?.page === 'bot-group') return <BotGroupPage groupId={route.groupId} />;
   if (route?.page === 'bot') return <BotPage botId={route.botId} chatId={route.chatId} section={route.section} settingsTab={route.settingsTab} />;
   if (route?.page === 'bots') return <BotsPage projectId={route.projectId} memberId={route.memberId} section={route.section} />;
   if (route?.page === 'observe') return <ObservePage source={route.source} id={route.id} />;

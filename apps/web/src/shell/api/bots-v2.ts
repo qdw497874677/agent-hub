@@ -51,6 +51,24 @@ export interface BotV2Receipt { readonly chatId: string; readonly receipt: { ses
 export interface BotV2CreateInput { handle: string; displayName: string; color?: BotV2Color; purpose?: string; runtime: string; model?: string; homeProjectId: string; homeWorkdirId?: string | null }
 export type BotV2Patch = Partial<{ displayName: string; color: BotV2Color; runtime: string; model: string | null; permissionMode: BotV2PermissionMode | null; paused: boolean; settings: Partial<BotV2Settings>; homeProjectId: string; homeWorkdirId: string | null; firstRun: false }>;
 
+export type BotV2ReplyMode = { kind: 'bot'; botId: string } | { kind: 'all' } | { kind: 'mentions' };
+export interface BotV2Group {
+  readonly id: string; readonly name: string; readonly members: readonly string[]; readonly replyMode: BotV2ReplyMode; readonly room: number; readonly held: string | null;
+  readonly limits: { maxRounds: number; maxMessages: number }; readonly createdBy: string; readonly updatedAt: number;
+  readonly memberViews: readonly { botId: string; handle: string; displayName: string; avatar: { color: BotV2Color } }[];
+}
+export interface BotV2GroupPost { readonly id: string; readonly author: string; readonly authorName: string; readonly text: string; readonly depth: number; readonly at: number }
+const g = (id: string) => `/api/v2/groups/${encodeURIComponent(id)}`;
+export const botGroupsV2Api = {
+  list: () => call<BotV2Group[]>('/api/v2/groups'),
+  get: (id: string) => call<BotV2Group>(g(id)),
+  create: (input: { name: string; members: string[]; replyMode: BotV2ReplyMode }) => post<BotV2Group>('/api/v2/groups', input),
+  patch: (id: string, patch: { name?: string; replyMode?: BotV2ReplyMode; addMembers?: string[]; removeMembers?: string[]; resume?: boolean; newRoom?: boolean }) =>
+    call<BotV2Group>(g(id), { method: 'PATCH', body: JSON.stringify(patch) }),
+  remove: (id: string) => call<{ removed: string }>(g(id), { method: 'DELETE' }),
+  posts: (id: string) => call<{ room: number; held: string | null; posts: BotV2GroupPost[] }>(`${g(id)}/posts`),
+  send: (id: string, requestId: string, text: string) => post<{ woken: string[] }>(`${g(id)}/posts`, { requestId, text })
+};
 const b = (id: string) => `/api/v2/bots/${encodeURIComponent(id)}`;
 export const botsV2Api = {
   flag: () => call<{ enabled: boolean }>('/api/v2/bots/flag', undefined, undefined, () => false),
