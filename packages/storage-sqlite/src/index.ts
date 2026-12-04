@@ -29,3 +29,5 @@ export { createSqliteExactTurn, EXACT_TURN_ROW_LIMIT, EXACT_TURN_PAYLOAD_LIMIT }
 export type { ExactTurnReader, ExactTurnStatus } from './exact-turn.ts';
 export { createSqliteModelResumes } from './model-resumes.ts';
 export type { ModelResumeClaim, ModelResumeRecord } from './model-resumes.ts';
+export { createSqliteModelFavorites, MODEL_FAVORITES_LIMIT, MODEL_FAVORITES_SCHEMA } from './model-favorites.ts';
+export type { ModelFavorite, ModelFavoritesStore } from './model-favorites.ts';

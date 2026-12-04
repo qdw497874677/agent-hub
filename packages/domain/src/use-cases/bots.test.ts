@@ -89,6 +89,43 @@ test('bot 用例：能改字段，不能改 name', async () => {
   assert.equal(same.value.displayName, '质检 v2');
 });
 
+test('换运行时只清除未显式指定的模型和选项，同一运行时保留旧值', async () => {
+  const { deps, project } = await withProject();
+  const created = await createBotUseCase(deps, alice, project.id, {
+    name: 'qa', agentId: 'pi', model: 'shared/model', options: { thinking: 'high' },
+    displayName: '质检', color: 'rose', description: '保留职责', reuse: 'per-trace'
+  });
+  assert.ok(created.ok);
+  const id = created.value.id;
+  const same = await updateBotUseCase(deps, alice, id, { agentId: ' pi ', description: '更新职责' });
+  assert.ok(same.ok);
+  assert.deepEqual(same.value.ref, { runtime: 'pi', model: 'shared/model', options: { thinking: 'high' } });
+
+  const changed = await updateBotUseCase(deps, alice, id, { agentId: 'opencode' });
+  assert.ok(changed.ok);
+  assert.deepEqual(changed.value.ref, { runtime: 'opencode', model: '', options: {} });
+  assert.equal(changed.value.displayName, '质检');
+  assert.equal(changed.value.color, 'rose');
+  assert.equal(changed.value.description, '更新职责');
+  assert.equal(changed.value.reuse, 'per-trace');
+  const reread = await getBotUseCase(deps, alice, id);
+  assert.ok(reread.ok);
+  assert.deepEqual(reread.value.ref, changed.value.ref);
+  const config = await loadBotConfig(deps, project.id);
+  assert.deepEqual(config.roles[0]?.ref, changed.value.ref);
+
+  // 相同 slug 也可以显式重新选择；显式选项不能被重置覆盖。
+  const explicit = await updateBotUseCase(deps, alice, id, { agentId: 'grok', model: 'shared/model', options: { effort: 'high' } });
+  assert.ok(explicit.ok, explicit.ok ? '' : explicit.error.message);
+  assert.deepEqual(explicit.value.ref, { runtime: 'grok', model: 'shared/model', options: { effort: 'high' } });
+  const onlyModel = await updateBotUseCase(deps, alice, id, { agentId: 'pi', model: 'other/model' });
+  assert.ok(onlyModel.ok);
+  assert.deepEqual(onlyModel.value.ref, { runtime: 'pi', model: 'other/model', options: {} });
+  const onlyOptions = await updateBotUseCase(deps, alice, id, { agentId: 'grok', options: { effort: 'low' } });
+  assert.ok(onlyOptions.ok);
+  assert.deepEqual(onlyOptions.value.ref, { runtime: 'grok', model: '', options: { effort: 'low' } });
+});
+
 test('bot 用例：删除 Bot 和它的项目授权', async () => {
   const { deps, project } = await withProject();
   const created = await createBotUseCase(deps, alice, project.id, { name: 'qa', agentId: 'pi' });

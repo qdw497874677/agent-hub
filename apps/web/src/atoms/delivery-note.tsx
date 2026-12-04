@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { deliveryApi, type DeliveryDto } from '../shell/api.ts';
-import { deliveryNeedsAction, HELD_DELIVERY_STATES, queuedBehind, queuedDeliveryText, uncertainSending, type QueueReason } from './turn-hint.ts';
+import { deliveryNeedsAction, HELD_DELIVERY_STATES, queuedBehind, queuedDeliveryText, stalePassiveSending, uncertainSending, type QueueReason } from './turn-hint.ts';
 
 /**
  * 送达状态（ADR 0031 D2）：按 prompt 的 seq 查。送达了就什么都不显示（安静）。
@@ -17,6 +17,9 @@ export const DeliveryContext = createContext<{
   startupFailed?: boolean;
   queueReason?: QueueReason | undefined;
   uncertainDeliveryIds?: readonly string[];
+  /** 撤回成功后把原文交还宿主（放回输入框接着改，参照 t3code 的「编辑排队消息」）。 */
+  onWithdrawn?: (text: string) => void;
+  endedDeliveryIds?: readonly string[];
 } | null>(null);
 
 /**
@@ -52,7 +55,7 @@ function useNow(active: boolean): number {
   return now;
 }
 
-export function DeliveryNote({ seq }: { seq: number }) {
+export function DeliveryNote({ seq, text }: { seq: number; text?: string }) {
   const ctx = useContext(DeliveryContext);
   const d = ctx?.bySeq.get(seq);
   const client = useQueryClient();
@@ -62,15 +65,17 @@ export function DeliveryNote({ seq }: { seq: number }) {
   if (!ctx || !d || !HELD_DELIVERY_STATES.has(d.state)) {
     return d?.state === 'cancelled' ? <p className="min-w-0 flex-1 text-right text-meta text-tertiary" data-testid="delivery-note">已撤回 · 没有发给 agent</p> : null;
   }
+  if (stalePassiveSending(d, ctx.endedDeliveryIds ?? [], ctx.uncertainDeliveryIds ?? [])) return null;
   // 窄屏：纯等待的两种（投递在途、排队等前面那条）由 turn-hint 统一说，这里不重复。
   if ((ctx.quiet === true || ctx.quietSeq === seq) && (d.state === 'sending' || (d.state === 'queued' && !deliveryNeedsAction(d, ctx.bySeq.values(), ctx.withdrawQueued)))) {
     return null;
   }
-  const act = (run: typeof deliveryApi.retry) => async () => {
+  const act = (run: typeof deliveryApi.retry, done?: () => void) => async () => {
     setBusy(true);
     setError(null);
     try {
       await run(ctx.sessionId, d.id);
+      done?.();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -80,7 +85,7 @@ export function DeliveryNote({ seq }: { seq: number }) {
     }
   };
   const retry = <button type="button" className="min-h-11 underline underline-offset-2 disabled:opacity-50 md:min-h-0" disabled={busy} onClick={act(deliveryApi.retry)}>立即重试</button>;
-  const cancel = <button type="button" className="min-h-11 underline underline-offset-2 disabled:opacity-50 md:min-h-0" disabled={busy} onClick={act(deliveryApi.cancel)}>撤回</button>;
+  const cancel = <button type="button" className="min-h-11 underline underline-offset-2 disabled:opacity-50 md:min-h-0" disabled={busy} title={text && ctx.onWithdrawn ? '撤回并放回输入框' : undefined} onClick={act(deliveryApi.cancel, text && ctx.onWithdrawn ? () => ctx.onWithdrawn?.(text) : undefined)}>撤回</button>;
   const behind = queuedBehind(d, ctx.bySeq.values());
   const uncertain = ctx.uncertainDeliveryIds ?? [];
   const actions = (

@@ -52,7 +52,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
    */
   const startupWiring = new Map<string, string>();
   type StartCommand = Extract<ServerToWorker, { kind: 'start_session' }>;
-  type Generation = { token: string; sessionId: string; agentId: string; startAttemptId?: string; origin?: object; session?: RuntimeSession; ready: boolean; reused?: boolean };
+  type Generation = { token: string; sessionId: string; agentId: string; startAttemptId?: string; origin?: object; session?: RuntimeSession; ready: boolean; reused?: boolean; operationEpoch?: number };
   // A start fences immediately, not when its serialized work eventually begins.
   const generations = new Map<string, Generation>();
   const activePrompts = new Map<string, number>();
@@ -173,8 +173,8 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       const session = generation.session;
       if (!session || !generation.ready || generations.get(sessionId) !== generation || sessions.get(sessionId) !== session) return;
       const { agentSessionRef, options: readyOptions, modelResume } = proof ?? readyProof(session);
-      let modelCurrent: string | null | undefined = !proof && generation.agentId === 'opencode' ? null : undefined;
-      if (!proof && generation.agentId === 'opencode' && agentSessionRef !== undefined) {
+      let modelCurrent: string | null | undefined = generation.agentId === 'opencode' ? null : undefined;
+      if (generation.agentId === 'opencode' && agentSessionRef !== undefined) {
         try {
           const reported = (session as RuntimeSession & { reportedModelCurrent?(): unknown }).reportedModelCurrent?.();
           const parsed = sessionStartModelCurrentSchema.safeParse(reported);
@@ -714,6 +714,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       });
       return;
     }
+    if (command.provider?.relayCatalog !== undefined && (!keyed(command) || command.agentId !== 'opencode' || command.provider.via !== 'hub' || !/^\/provider-relay\/[A-Za-z0-9_-]{16,64}\/?$/.test(command.provider.baseUrl))) return fail('configuration');
     if (command.branchAttemptId !== undefined && (!command.branch || command.resume !== null || !runtime.startBranchAttempt || !allowsFor(runtime.descriptor.capabilities, 'branch_at_turn'))) { fail('configuration'); return; }
     const strictResume = command.requireModelResume === true;
     if (strictResume && (command.agentId !== 'opencode' || !keyed(command) || command.branch !== undefined
@@ -806,8 +807,9 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     }
     if (command.provider) {
       const grant = command.provider;
-      const relay = await ctx.providerRelay.open(command.sessionId, { baseUrl: upstreamUrl(ctx, grant.baseUrl), apiKey: grant.apiKey, protocol: grant.protocol, models: grant.models });
-      spec = { ...spec, provider: { slug: grant.slug, name: grant.name, protocol: grant.protocol, models: grant.models, baseUrl: relay.baseUrl, token: relay.token } };
+      const catalog = grant.relayCatalog === undefined ? undefined : [{ slug: grant.slug, name: grant.name, protocol: grant.protocol, models: grant.models }, ...grant.relayCatalog];
+      const relay = await ctx.providerRelay.open(command.sessionId, { baseUrl: upstreamUrl(ctx, grant.baseUrl), apiKey: grant.apiKey, protocol: grant.protocol, models: grant.models }, catalog);
+      spec = { ...spec, provider: { slug: grant.slug, name: grant.name, protocol: grant.protocol, models: grant.models, baseUrl: relay.baseUrl, token: relay.token, ...(grant.relayCatalog === undefined ? {} : { relayCatalog: grant.relayCatalog }) } };
       options.onLog?.(`会话 ${command.sessionId} 用 hub 模型提供商「${grant.slug}」（${grant.via === 'hub' ? '经 hub 中转' : '本机直连'}）`);
     }
     if (strictResume && generations.get(command.sessionId) !== generation) {
@@ -1012,6 +1014,8 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
    * B 一定看到 A 的会话，走「先 dispose 旧进程再拉起新进程」的替换路径。不同会话互不等待。
    */
   async function run(command: SessionCommand): Promise<void> {
+    const existing = generations.get(command.sessionId);
+    if (existing) existing.operationEpoch = (existing.operationEpoch ?? 0) + 1;
     if (command.kind === 'start_session') return runInner(command);
     if (command.kind === 'prompt') {
       promptEntries.set(command.sessionId, (promptEntries.get(command.sessionId) ?? 0) + 1);
@@ -1237,6 +1241,17 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       return;
     }
     if (command.kind === 'set_option') {
+      const epoch = generation?.operationEpoch;
+      const socket = ctx.socket;
+      const idle = () => {
+        try { return !starting.has(sessionId) && !prompting.has(sessionId) && !promptEntries.has(sessionId)
+          && !resyncLoops.has(sessionId) && !reservations.has(sessionId) && (otherOperations.get(sessionId) ?? 0) === 1
+          && ((session as RuntimeSession & ResyncCapable).pendingSubagents?.() ?? 0) === 0; }
+        catch { return false; }
+      };
+      const eligible = command.optionId === 'model' && !!command.requestId && !!generation?.ready && generation.agentId === 'opencode'
+        && !!generation.startAttemptId && generation.session === session && !!socket && transport.isOrigin(command, socket)
+        && !optionTails.has(sessionId) && idle();
       const previous = optionTails.get(sessionId) ?? Promise.resolve();
       const operation = previous.catch(() => undefined).then(async () => {
         if (sessions.get(sessionId) !== session || generations.get(sessionId) !== generation) return;
@@ -1248,10 +1263,20 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
         const changed = await session.changeOption(command.optionId, command.value).catch(() => null);
         if (sessions.get(sessionId) !== session || generations.get(sessionId) !== generation) return;
         if (command.requestId) {
+          let modelAttestation: { startAttemptId: string; agentSessionRef: string; modelCurrent: string } | undefined;
+          if (eligible && changed?.ok && generation?.startAttemptId && generation.operationEpoch === epoch && ctx.socket === socket && idle()) {
+            try {
+              const ref = branchAgentSessionRefSchema.safeParse(session.nativeSessionRef?.());
+              const model = sessionStartModelCurrentSchema.safeParse((session as RuntimeSession & { reportedModelCurrent?(): unknown }).reportedModelCurrent?.());
+              if (ref.success && model.success && model.data === command.value && generations.get(sessionId) === generation
+                && sessions.get(sessionId) === session && generation.ready && generation.operationEpoch === epoch && ctx.socket === socket && idle())
+                modelAttestation = { startAttemptId: generation.startAttemptId, agentSessionRef: ref.data, modelCurrent: model.data };
+            } catch { /* Missing raw evidence cannot attest. */ }
+          }
           transport.sendOnOrigin(command, {
             type: 'option_receipt', sessionId, requestId: command.requestId, optionId: command.optionId,
             outcome: changed?.ok ? 'applied' : 'unknown',
-            ...(changed?.ok ? { options: [...changed.value] } : {})
+            ...(changed?.ok ? { options: [...changed.value] } : {}), ...(modelAttestation ? { modelAttestation } : {})
           });
           return;
         }

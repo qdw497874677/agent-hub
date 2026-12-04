@@ -24,6 +24,7 @@ export const runtimeLabel = (runtimeId: string): string => RUNTIME_LABELS[runtim
 
 /** `/api/workers` 里这一块的最小形状：只取界面上要用到的字段。 */
 export interface RuntimeSource {
+  readonly state?: string;
   readonly agentModels?: readonly {
     readonly agentId: string;
     readonly models?: readonly string[];
@@ -42,8 +43,8 @@ export interface DefaultRow {
 }
 
 /**
- * 这台 hub 上出现过的运行时。离线的机器也照算（它上报过就算出现过），
- * 但没上报 agentModels 的老 Worker 不会贡献任何东西。
+ * 保留曾上报过的运行时，但模型只取明确在线的机器；
+ * 没上报 agentModels 的老 Worker 不会贡献任何东西。
  */
 export function knownRuntimes(workers: readonly RuntimeSource[]): KnownRuntime[] {
   const order: string[] = [];
@@ -58,7 +59,7 @@ export function knownRuntimes(workers: readonly RuntimeSource[]): KnownRuntime[]
         models.set(id, list);
         order.push(id);
       }
-      for (const model of entry.models ?? []) {
+      for (const model of worker.state === 'online' ? entry.models ?? [] : []) {
         const name = model.trim();
         if (name !== '' && !list.includes(name)) list.push(name);
       }

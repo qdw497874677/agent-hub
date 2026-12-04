@@ -236,15 +236,17 @@ export async function updateBotUseCase(deps: BotsDeps, actor: Principal | null, 
   const allowed = authorizeBot(actor, current);
   if (!allowed.ok) return allowed;
   if (patch.name !== undefined && patch.name.trim() !== current.name) return err(invalid('bot 的名字建好就不能改'));
+  // 模型与启动选项属于运行时；只在实际换运行时时清除未显式提供的旧值。
+  const runtimeChanged = patch.agentId !== undefined && patch.agentId.trim() !== current.ref.runtime;
   const definition = definitionOf({
     name: current.name,
     displayName: patch.displayName !== undefined ? patch.displayName : current.displayName,
     color: patch.color !== undefined ? patch.color : current.color,
     description: patch.description !== undefined ? patch.description : current.description,
     agentId: patch.agentId ?? current.ref.runtime,
-    model: patch.model ?? current.ref.model,
+    model: patch.model ?? (runtimeChanged ? '' : current.ref.model),
     reuse: patch.reuse ?? current.reuse,
-    options: patch.options ?? current.ref.options
+    options: patch.options ?? (runtimeChanged ? {} : current.ref.options)
   });
   const problem = shapeProblem(definition);
   if (problem) return err(invalid(problem));
