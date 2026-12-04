@@ -22,7 +22,7 @@ for (const width of [1280, 390]) {
       const dir = mkdtempSync(join(tmpdir(), 'e2e-queue-stack-proj-'));
       try {
         await loginByApi(page);
-        const workerId = await ensureFakeWorker(page, baseURL!, FAKE_AGENT_ID, { agentArgs: ['--gate-dir', gate] });
+        const workerId = await ensureFakeWorker(page, baseURL!, FAKE_AGENT_ID, { agentArgs: ['--gate-dir', gate, '--honor-cancel'] });
         const csrf = (await page.context().cookies()).find((cookie) => cookie.name === 'hub_csrf')!.value;
         const headers = { origin: baseURL!, 'x-hub-csrf': csrf };
         const post = async (url: string, data: object) => {

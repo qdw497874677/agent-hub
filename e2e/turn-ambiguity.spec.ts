@@ -87,9 +87,15 @@ for (const width of [1280, 390]) {
       await expect(canvasCard.getByRole('button', { name: '立即重试' })).toHaveCount(0);
       mode = 'queued';
       await open();
-      await expect(a().getByTestId('delivery-note')).toContainText('暂未确认这一轮的结果');
-      await expect(b().getByTestId('delivery-note')).toContainText('已排队 · 等待上一轮状态确认');
-      await expect(b().getByRole('button', { name: '撤回' })).toBeVisible();
+      // 设计 01：B 在输入框上方的排队区里（时间线不画），A 的不确定状态由回合提示说明。
+      await expect(page.getByTestId('turn-hint')).toHaveText('暂未确认这一轮的结果');
+      const toggle = page.getByTestId('queued-stack-toggle');
+      if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+      const queuedB = page.getByTestId('queued-item').filter({ hasText: '第二轮 B' });
+      await expect(queuedB).toBeVisible();
+      await expect(page.getByTestId('queued-stack-note')).toContainText('等待上一轮状态确认');
+      await expect(queuedB.getByTestId('queued-remove')).toBeVisible();
+      await expect(b()).toHaveCount(0);
       await expect(page.getByRole('button', { name: '立即重试' })).toHaveCount(0);
       mode = 'later';
       await page.reload();

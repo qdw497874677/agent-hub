@@ -8,6 +8,13 @@ export interface QueuedItem {
   readonly attachments: number;
 }
 
+/** 折叠条上的说明：沿用气泡下那句排队原因（turn-hint 的 queuedDeliveryText），去掉「已排队 · 」前缀。 */
+export function queuedStackNote(headText: string, running: boolean): string {
+  if (headText === '已排队 · 前面还有消息') return running ? '这一轮结束后按顺序发送' : '按顺序发送';
+  if (headText.startsWith('已排队 · ')) return headText.slice('已排队 · '.length);
+  return running ? '这一轮结束后按顺序发送' : '马上发送';
+}
+
 /** 二次确认窗口：「中断并发送」点一下变「确定中断？」，这段时间里再点才算数。 */
 export const PROMOTE_CONFIRM_MS = 3_000;
 
@@ -22,18 +29,24 @@ export function QueuedStack({
   items,
   editingId,
   running,
+  note,
   narrow,
   onEdit,
   onRemove,
-  onPromote
+  onPromote,
+  onRetry
 }: {
   items: readonly QueuedItem[];
   editingId: string | null;
   running: boolean;
+  /** 折叠条上的一句：这一摞什么时候发（这一轮结束后 / 等待机器上线 …）。 */
+  note: string;
   narrow: boolean;
   onEdit: (item: QueuedItem) => void;
   onRemove: (item: QueuedItem) => Promise<void>;
   onPromote: (item: QueuedItem) => Promise<void>;
+  /** 运行时启动失败时给队首一个「立即重试」（原来在气泡下面那行里）；不传就不显示。 */
+  onRetry?: ((item: QueuedItem) => Promise<void>) | undefined;
 }) {
   const [open, setOpen] = useState(!narrow);
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -79,7 +92,7 @@ export function QueuedStack({
         onClick={() => setOpen((value) => !value)}
       >
         <span className="font-medium text-primary">排队中 {items.length} 条</span>
-        {open || !narrow ? <span className="min-w-0 truncate text-tertiary">· {running ? '这一轮结束后按顺序发送' : '马上按顺序发送'}</span> : null}
+        {open || !narrow ? <span data-testid="queued-stack-note" className="min-w-0 truncate text-tertiary">· {note}</span> : null}
         <span className="ml-auto shrink-0 text-tertiary">{open ? '收起' : narrow ? '›' : '展开'}</span>
       </button>
       {open ? (
@@ -107,6 +120,9 @@ export function QueuedStack({
                 </span>
                 {!editing ? (
                   <button type="button" data-testid="queued-edit" className={`${button} border-hair text-secondary hover:bg-hover`} disabled={busy !== null} onClick={() => onEdit(item)}>改</button>
+                ) : null}
+                {index === 0 && onRetry && !editing ? (
+                  <button type="button" data-testid="queued-retry" className={`${button} border-hair text-secondary hover:bg-hover`} disabled={busy !== null} onClick={() => void act(item.id, () => onRetry(item))}>立即重试</button>
                 ) : null}
                 {index === 0 && running && !editing ? (
                   <button

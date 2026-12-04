@@ -27,7 +27,7 @@ import { ScrollToEnd } from '../../atoms/scroll-to-end.tsx';
 import { backgroundActivityText } from '../../atoms/background-activity.ts';
 import { useBackgroundActivity } from '../../atoms/use-background-activity.ts';
 import { useTurnProgress } from '../../atoms/use-turn-progress.ts';
-import { turnHint, uncertainTurnDeliveryIds, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { queuedDeliveryText, turnHint, uncertainTurnDeliveryIds, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
 import { useWorkers, resolveWorker } from '../../shell/workers.tsx';
 import { UncertainTurnNotice } from '../../atoms/uncertain-turn-notice.tsx';
 import { sessionCommands } from '../../atoms/commands.ts';
@@ -65,7 +65,7 @@ import { useSessionActions } from '../../atoms/use-session-actions.ts';
 import { environmentNotice } from '../../atoms/environment-notice.ts';
 import type { PendingPrompt } from '../../atoms/pending-prompt.ts';
 import { heldPromptSeqs, markQueued, placeAfterTurns, queuedStack, withoutPrompts } from '../../atoms/prompt-delivery.ts';
-import { QueuedStack, type QueuedItem } from '../../atoms/queued-stack.tsx';
+import { QueuedStack, queuedStackNote, type QueuedItem } from '../../atoms/queued-stack.tsx';
 import { RequestFailed } from '../../shell/api/http.ts';
 import { PendingPrompts, usePromptDelivery } from '../../atoms/prompt-delivery.tsx';
 import { WorktreeStatusLine } from './worktree-status.tsx';
@@ -730,6 +730,14 @@ export function FocusView({
       if (editingQueued?.id === item.id) setEditingQueued(null);
     } finally {
       void refreshDeliveries();
+    }
+  };
+  const retryQueued = async (item: QueuedItem) => {
+    try {
+      await deliveryApi.retry(session.id, item.id);
+    } finally {
+      void refreshDeliveries();
+      void queries.invalidateQueries({ queryKey: ['session-startup', session.id] });
     }
   };
   const promoteQueued = async (item: QueuedItem) => {
@@ -1576,10 +1584,12 @@ export function FocusView({
               items={stack.items}
               editingId={editingQueued?.id ?? null}
               running={turnRunning}
+              note={queuedStackNote(stack.items[0] ? queuedDeliveryText(stack.items[0].seq, deliveriesBySeq.values(), uncertainDeliveryIds, queueReason) : '', turnRunning)}
               narrow={narrow}
               onEdit={startEditQueued}
               onRemove={removeQueued}
               onPromote={promoteQueued}
+              onRetry={startupState === 'failed' ? retryQueued : undefined}
             />}
             editing={editingQueued ? { key: editingQueued.id, text: editingQueued.text, onSave: saveQueued, onCancel: () => setEditingQueued(null) } : null}
           /></HandoffGate>}

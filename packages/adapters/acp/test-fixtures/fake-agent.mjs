@@ -101,6 +101,8 @@ async function mcpCall(server, body) {
   return JSON.parse(text);
 }
 
+// --honor-cancel：门控等待中的一轮收到 session/cancel 就以 cancelled 收尾（默认忽略中断，和旧行为一致）。
+const HONOR_CANCEL = process.argv.includes('--honor-cancel');
 const cancelledSessions = new Set();
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const msg = JSON.parse(line);
@@ -118,7 +120,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   switch (msg.method) {
     // 中断（ACP 通知，没有 id）：正在门控等待的那一轮立刻以 cancelled 收尾（e2e「中断并发送」用）。
     case 'session/cancel': {
-      if (typeof msg.params?.sessionId === 'string') cancelledSessions.add(msg.params.sessionId);
+      if (HONOR_CANCEL && typeof msg.params?.sessionId === 'string') cancelledSessions.add(msg.params.sessionId);
       return;
     }
     case 'initialize': {
