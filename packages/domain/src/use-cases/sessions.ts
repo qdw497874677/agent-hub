@@ -15,7 +15,7 @@ import type { Deps } from './deps.ts';
 import type { Project } from '../project.ts';
 import { admitPlannedPlacement, ensureHosted } from './hosting.ts';
 import { startSessionUseCase } from './start-session.ts';
-import { parseHubModel, type ProviderProtocol } from '../provider.ts';
+import { sameModelScope, type ProviderProtocol } from '../provider.ts';
 import type { DeliveryQueue } from '../ports/delivery-queue.ts';
 import { mergeAgentRef, type AgentRef } from '../agent-ref.ts';
 import { checkModelOn, placeSession } from '../worker.ts';
@@ -541,8 +541,8 @@ export async function recordSessionOptions(
       if (session[MODEL_PINNED]) continue;
       if (session.model === '') continue;
       if (typeof option.current === 'string') {
-        // 跨提供商切换会重启进程。模型和选项来自同一快照，不能部分接受旧进程的回报。
-        if (parseHubModel(session.model)?.slug !== parseHubModel(option.current)?.slug) return ok(session);
+        // 跨来源切换可能重启进程。模型和选项来自同一快照，不能部分接受旧进程的回报。
+        if (!sameModelScope(session.model, option.current)) return ok(session);
         reportedModel = option.current;
       }
     }
@@ -588,7 +588,7 @@ export async function changeSessionOption(
   } catch { return err(conflict('无法确认模型重启状态')); }
   const session = await deps.sessions.byId(asSessionId(command.sessionId));
   if (!session) return err(notFound('会话不存在'));
-  if (session.agentId === 'opencode' && command.id === 'model' && typeof command.value === 'string' && (parseHubModel(session.model)?.slug ?? null) !== (parseHubModel(command.value)?.slug ?? null)) return err(conflict('OpenCode 跨提供商切换必须使用安全模型重启'));
+  if (session.agentId === 'opencode' && command.id === 'model' && typeof command.value === 'string' && !sameModelScope(session.model, command.value)) return err(conflict('OpenCode 跨来源切换必须使用安全模型切换入口'));
 
   // 会话没在跑（这一轮已经结束）时，改选项是给「下一轮」预备的：
   // 不为了写一个值把 agent 进程拉起来（拉起也会被下一轮启动冲掉），直接落库并改本地的
@@ -722,7 +722,7 @@ export async function switchSessionModel(
     const session = await deps.sessions.byId(asSessionId(command.sessionId));
     if (!session) return err(notFound('会话不存在'));
     if (await deps.modelResumes?.byId(session.id)) return err(conflict('模型重启尚未确认'));
-    if (session.agentId === 'opencode' && (parseHubModel(session.model)?.slug ?? null) !== (parseHubModel(command.model)?.slug ?? null)) return err(conflict('OpenCode 跨提供商切换必须使用安全模型重启'));
+    if (session.agentId === 'opencode' && !sameModelScope(session.model, command.model)) return err(conflict('OpenCode 跨来源切换必须使用安全模型切换入口'));
     if (session.model === command.model) return ok(session);
 
     if (await turnStillRunning(deps, session)) {

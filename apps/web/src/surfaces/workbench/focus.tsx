@@ -27,7 +27,8 @@ import { ScrollToEnd } from '../../atoms/scroll-to-end.tsx';
 import { backgroundActivityText } from '../../atoms/background-activity.ts';
 import { useBackgroundActivity } from '../../atoms/use-background-activity.ts';
 import { useTurnProgress } from '../../atoms/use-turn-progress.ts';
-import { turnHint, uncertainTurnDeliveryIds, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { turnHint, turnHintPlacement, uncertainTurnDeliveryIds, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { TurnActivity } from '../../atoms/turn-activity.tsx';
 import { useWorkers, resolveWorker } from '../../shell/workers.tsx';
 import { UncertainTurnNotice } from '../../atoms/uncertain-turn-notice.tsx';
 import { sessionCommands } from '../../atoms/commands.ts';
@@ -707,12 +708,14 @@ export function FocusView({
   // 记录不完整时，隐藏运行时提示不应让气泡重新冒出被动的「发送中」。
   // 不确定送达仍须可见；失败和需要操作的排队状态由 DeliveryNote 自己保留。
   const lastDelivery = lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt);
-  const quietLastPrompt = delivery.pending.length === 0 && (visibleHint !== null || (
-    Boolean(syncState) && !(lastDelivery && uncertainDeliveryIds.includes(lastDelivery.id))
-  ));
   // 批准卡仍然保留原有回合和停止行为；只让动画为尚未处理的批准让位。
   const currentTurn = lastPrompt === undefined ? blocks : blocks.filter((block) => block.seq > lastPrompt);
   const hasPendingApproval = currentTurn.some((block) => block.kind === 'approval' && block.resolved === null);
+  const hintPlacement = turnHintPlacement(visibleHint, hasPendingApproval,
+    lastDelivery?.state === 'sending' && (newestPending === undefined || newestPending.seq === lastPrompt));
+  const quietLastPrompt = delivery.pending.length === 0 && (hintPlacement !== null || (
+    Boolean(syncState) && !(lastDelivery && uncertainDeliveryIds.includes(lastDelivery.id))
+  ));
   // 输入框上方保留上下文用量和桌面分支；窄屏通过工作区入口查看分支。
   const showStatusRow = Boolean(live?.contextUsage || (!narrow && (gitState?.isGit || repo.isCombo)));
   const openTurn = (turn: number) => showChanges({ base: `turn:${turn}` });
@@ -1301,7 +1304,7 @@ export function FocusView({
               <p className="text-meta text-tertiary">这条会话还没有说话。在下面写一句，交给 {agentLabel}。</p>
             ) : null : (
               <FileLinksContext.Provider value={fileLinks}>
-                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds }}>
+                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds, endedDeliveryIds: live?.endedDeliveryIds }}>
                   {timelineItems.map((item) => {
                     const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false, onRewind: (() => void) | null = null) => (
                       <ChatBlock
@@ -1334,6 +1337,7 @@ export function FocusView({
                     return (
                       <TurnFrag key={index} badge={block.kind === 'prompt' ? badgeBefore(block.seq) : null} onOpen={openTurn}>
                         {renderBlock(item, false, block.kind === 'prompt' && block.seq > 0 ? () => setRewindAt(block.seq) : null)}
+                        {block.kind === 'prompt' && block.seq === lastPrompt && hintPlacement === 'after-prompt' && visibleHint ? <TurnActivity hint={visibleHint} /> : null}
                       </TurnFrag>
                     );
                   })}
@@ -1367,30 +1371,7 @@ export function FocusView({
                   {reason && !uncertainTurn && !['error', 'stopped'].includes(timelineBlocks[timelineBlocks.length - 1]?.kind ?? '') ? (
                     <p role="alert" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">{reason}</p>
                   ) : null}
-                  {/* 两端都只在对话末尾显示当前进度；空槽保留位置，避免同步时挪动原有消息。 */}
-                  <div className="min-h-8">
-                    {visibleHint ? (
-                      <p
-                        className="flex min-h-8 min-w-0 items-center gap-2 self-start text-meta text-tertiary"
-                        data-testid="turn-hint"
-                        data-stage={visibleHint.stage}
-                        data-phase={visibleHint.phase}
-                        title={visibleHint.detail}
-                        aria-label={visibleHint.detail}
-                        role="status"
-                      >
-                        {visibleHint.text === '暂未确认这一轮的结果' || hasPendingApproval || syncState ? null : (
-                          <span data-testid="turn-active-spinner" aria-hidden="true" className="relative size-[15px] shrink-0">
-                            <span className="absolute inset-0 animate-spin rounded-full border-[1.5px] border-current/25 border-t-current motion-reduce:hidden" />
-                            <svg viewBox="0 0 16 16" fill="none" className="hidden size-full motion-reduce:block" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M4 2h8M4 14h8M5 2c0 3 1 4 3 6-2 2-3 3-3 6m6-12c0 3-1 4-3 6 2 2 3 3 3 6" />
-                            </svg>
-                          </span>
-                        )}
-                        <span className="min-w-0 break-words">{visibleHint.text}</span>
-                      </p>
-                    ) : null}
-                  </div>
+                  {visibleHint && (hintPlacement === 'end' || (hintPlacement === 'after-prompt' && lastPrompt === undefined)) ? <TurnActivity hint={visibleHint} /> : null}
                 </DeliveryContext.Provider>
               </FileLinksContext.Provider>
             )}

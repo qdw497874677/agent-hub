@@ -297,9 +297,39 @@ for (const width of [1280, 390]) {
       if (!compact) {
         await picker.press('Enter');
         await expect(search).toBeFocused();
+        const firstStar = dialog.getByRole('button', { name: /^(取消收藏|收藏) .+/ }).first();
+        await expect(firstStar).toBeEnabled();
+        const focusPath: string[] = [];
+        const recordFocus = async () => focusPath.push(await page.evaluate(() => {
+          const el = document.activeElement;
+          return `${el?.tagName ?? 'none'} ${el?.getAttribute('aria-label') ?? ''}`.trim();
+        }));
+        await recordFocus();
         await search.press('Tab');
+        await expect(firstStar).toBeFocused();
+        await recordFocus();
+        // Each model has its own star. Tab through them rather than assuming
+        // the search input is the last focusable element in the popover.
+        const effortControl = page.getByRole('combobox', { name: '思考强度' });
+        const maxTabs = await dialog.getByRole('button', { name: /^(取消收藏|收藏) .+/ }).count() + 2;
+        // The exit animation keeps the panel visible after keyboard focus has
+        // already reached the next composer control. Do not Tab past it.
+        for (let i = 0; i < maxTabs && await page.evaluate(() => !!document.activeElement?.closest('[data-testid="session-model-picker"]')); i++) {
+          await page.keyboard.press('Tab');
+          await recordFocus();
+        }
+        await testInfo.attach('model-picker-tab-focus', { body: focusPath.join('\n'), contentType: 'text/plain' });
         await expect(dialog).toBeHidden();
-        await expect(page.getByRole('combobox', { name: '思考强度' })).toBeFocused();
+        await expect(effortControl, focusPath.join(' → ')).toBeFocused();
+        expect(writes).toEqual([]);
+        await picker.press('Enter');
+        await expect(search).toBeFocused();
+        await page.keyboard.press('Tab');
+        await expect(firstStar).toBeFocused();
+        await page.keyboard.press('Escape');
+        await expect(dialog).toBeHidden();
+        await expect(picker).toBeFocused();
+        expect(writes).toEqual([]);
       }
       await picker.click();
       await row('local/a').click();
@@ -330,7 +360,7 @@ for (const width of [1280, 390]) {
       await page.keyboard.press('Escape');
       holdRead = true;
       release?.();
-      await expect(notice).toHaveAttribute('data-state', 'confirmed');
+      await expect(notice).toHaveCount(0);
       await expect(picker).toContainText('b');
       await expect.poll(() => releaseRead !== undefined).toBe(true);
       await showOptions();
@@ -377,7 +407,7 @@ for (const width of [1280, 390]) {
       await page.goto(`/#/p/${project.id}/focus/${session.id}`);
       await expect(picker).toContainText('b');
       release?.();
-      await expect(notice).toHaveAttribute('data-state', 'confirmed');
+      await expect(notice).toHaveCount(0);
       await expect(picker).toContainText('b');
       await showOptions();
       await expect(page.getByRole('combobox', { name: '思考强度' })).toHaveValue('high');

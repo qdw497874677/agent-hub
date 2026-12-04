@@ -14,7 +14,7 @@ import { useModelSwitch } from './model-switch.ts';
 import { useQuery } from '@tanstack/react-query';
 import { sessionStartupApi } from '../shell/api.ts';
 import { useWorkers } from '../shell/workers.tsx';
-import { sessionModelFreshness } from './session-model-freshness.ts';
+import { hotTargetAllowed, retainSessionModelFreshness } from './session-model-freshness.ts';
 
 interface Props {
   readonly options: readonly RuntimeOptionDto[];
@@ -70,6 +70,8 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
   const feedback = useOptionFeedback(sessionId);
   const modelSwitch = useModelSwitch(sessionId, session.agentId, projectId);
   const [pickerOpen, setPickerOpen] = useState(false);
+  // Only retain proof established in this opening, for the same worker and model.
+  const verified = useRef<{ key: string; agent: boolean; model: boolean } | null>(null);
   const workers = useWorkers();
   const startup = useQuery({ queryKey: ['session-startup', sessionId], queryFn: () => sessionStartupApi.get(sessionId),
     enabled: pickerOpen, retry: false, staleTime: 0, refetchInterval: pickerOpen ? 5000 : false, refetchIntervalInBackground: false });
@@ -147,43 +149,54 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
         const items = flatChoices(option);
         if (option.category === 'model') {
           const currentModel = modelSwitch.blocked && modelSwitch.state?.original ? modelSwitch.state.original : String(current);
-          const freshness = sessionModelFreshness({ open: pickerOpen, startup: startup.data?.state,
+          const proofKey = JSON.stringify([sessionId, session.workerId, session.agentId, currentModel, session.model]);
+          if (!pickerOpen || verified.current?.key !== proofKey) verified.current = null;
+          const freshnessInput = { open: pickerOpen, startup: startup.data?.state,
             startupFetching: startup.isFetching, startupError: startup.isError,
             workerId: session.workerId, workerState: workers.byId(session.workerId)?.state, workersFailed: workers.failed,
             agentId: session.agentId, switchState: modelSwitch.state?.state, switchChecking: modelSwitch.eligibilityChecking || modelSwitch.blocked || waiting || status?.state === 'unconfirmed',
-            reportedModel: currentModel, savedModel: session.model });
+            reportedModel: currentModel, savedModel: session.model };
+          const previous = verified.current;
+          const freshness = retainSessionModelFreshness(freshnessInput, previous, modelSwitch.blocked || waiting || status?.state === 'unconfirmed');
+          // Drop proof immediately on changed association, worker loss, failed read or changed state.
+          verified.current = pickerOpen ? { key: proofKey, agent: freshness.agent, model: freshness.model } : null;
           const uncertain = status?.state === 'unconfirmed' && status.observed === undefined;
           const canStartNew = openNewSession !== null && session.taskId !== null && session.kind !== 'side' && !session.parentSessionId && !!session.workerId && (!!session.workspaceId || !!session.groupId);
           const switchState = modelSwitch.state;
           const sourceReason = switchState?.state === 'unavailable' && switchState.reason ? SWITCH_REASONS[switchState.reason] : undefined;
           const rows = [...new Map(items.map((item) => [item.value, item])).values()].filter((item) => item.value !== '').map((item) => {
-            const restart = currentModel !== '' && !sameModelScope(item.value, currentModel);
+            const crossScope = currentModel !== '' && !sameModelScope(item.value, currentModel);
             const eligibilityChecking = session.agentId === 'opencode' && modelSwitch.eligibilityChecking;
-            const supportedSwitch = restart && session.agentId === 'opencode' && !eligibilityChecking && modelSwitch.state?.state === 'available';
+            const supportedSwitch = crossScope && session.agentId === 'opencode' && !eligibilityChecking && modelSwitch.state?.state === 'available';
+            const hot = supportedSwitch && !item.disabled && !disabled && !waiting && !uncertain && freshness.model && switchState?.state === 'available'
+              && hotTargetAllowed(currentModel, item.value, switchState.hotSource, switchState.hotModels);
             const needsVerification = item.value !== currentModel && session.agentId === 'opencode' && modelSwitch.state?.state === 'verification_required';
             // Runtime group labels are presentation, not necessarily the model's provider.
             const provider = providerOf(session.agentId === 'opencode' ? { ...item, group: undefined } : item);
             const source = `${modelScope(item.value).kind === 'hub' ? 'Hub' : '本机'}${provider === '其它' ? '' : ` · ${provider}`}`;
+            const checking = !item.disabled && !modelSwitch.blocked && (crossScope || needsVerification) && eligibilityChecking;
             const unavailable = item.disabled ? item.description ?? '运行时不允许选择此模型'
+              : modelSwitch.checking ? '正在核对切换资格'
               : modelSwitch.blocked ? '模型切换状态未确认，请重新查看'
-              : (restart || needsVerification) && eligibilityChecking ? '正在查看切换资格'
+              : (crossScope || needsVerification) && eligibilityChecking ? '正在查看切换资格'
               : waiting ? '正在等待模型切换回执'
               : uncertain ? '当前切换结果未确认，请重新查看设置'
               : !currentModel ? '当前模型未确认，暂不能切换'
               : needsVerification && currentModel !== session.model ? '当前模型与保存的模型不一致，暂不能验证原会话'
               : (supportedSwitch || needsVerification) && handoffConflict ? handoffConflict : undefined;
-            const blockedReason = unavailable ?? (restart && !supportedSwitch && !needsVerification && !canStartNew ? '不同来源，当前会话不能切换；此处暂不能新建会话' : undefined);
+            const blockedReason = unavailable ?? (crossScope && !supportedSwitch && !needsVerification && !canStartNew ? '不同来源，当前会话不能切换；此处暂不能新建会话' : undefined);
             return {
-              id: item.value, label: item.label, keywords: item.keywords, source, unavailable: blockedReason,
-              sourceNotice: restart && session.agentId === 'opencode' && !eligibilityChecking && switchState?.state === 'unavailable'
-                ? `当前会话暂不能跨来源切换${sourceReason ? `：${sourceReason}` : ''}。` : undefined,
-              newSession: restart && !supportedSwitch && !needsVerification && !blockedReason,
-              detail: needsVerification ? '恢复原对话并切换到所选模型。' : supportedSwitch ? '重启运行时并保留当前对话和草稿。' : restart ? '不同来源，不能在当前会话切换。用此模型新开会话，不带旧对话。' : item.description ?? item.meta,
+              id: item.value, label: item.label, keywords: item.keywords, source, unavailable: blockedReason, checking: checking || (!item.disabled && modelSwitch.checking),
+              sourceNotice: crossScope && session.agentId === 'opencode' && switchState?.state === 'unavailable'
+                ? eligibilityChecking ? '正在核对跨来源切换资格…' : `当前会话暂不能跨来源切换${sourceReason ? `：${sourceReason}` : ''}。` : undefined,
+              newSession: crossScope && !supportedSwitch && !needsVerification && !blockedReason,
+              detail: needsVerification ? '恢复原对话并切换到所选模型。' : hot ? '切换模型，不重启运行时；当前对话和草稿会保留。' : supportedSwitch ? '重启运行时并保留当前对话和草稿。' : crossScope ? '不同来源，不能在当前会话切换。用此模型新开会话，不带旧对话。' : item.description ?? item.meta,
               select: () => {
-                if (blockedReason) return;
+                if (blockedReason || disabled) return;
                 if (needsVerification) setConfirmation({ model: item.value, original: currentModel, cold: true });
+                else if (hot) void modelSwitch.change({ model: item.value, expectedModel: currentModel, mode: 'hot' }, currentModel);
                 else if (supportedSwitch) setConfirmation({ model: item.value, original: currentModel });
-                else if (restart) openNewSession?.(session, item.value);
+                else if (crossScope) openNewSession?.(session, item.value);
                 else runChange(option.id, item.value);
               }
             };
@@ -269,14 +282,14 @@ export function OptionFeedbackNotice({ sessionId, options, savedModel, agentId, 
     typeof value === 'boolean' ? (value ? '开启' : '关闭') : (flatChoices(option).find((item) => item.value === value)?.label ?? value);
   const model = options.find((option) => option.category === 'model');
   return <div className="space-y-1">{modelSwitch.blocked ? <div role="status" data-testid="model-switch-status" className="flex flex-wrap items-center gap-x-2 text-meta text-warning">
-    <span>{modelSwitch.checking ? '正在查看模型切换状态…' : modelSwitch.state?.state === 'restarting' ? '正在重启运行时，暂不能发送。' : `模型切换结果未确认，暂不能发送。${modelSwitch.state?.error ? ` ${modelSwitch.state.error}` : ''}`}</span>
+    <span>{modelSwitch.checking ? '正在查看模型切换状态…' : modelSwitch.state?.state === 'switching' ? '正在切换模型，暂不能发送。' : modelSwitch.state?.state === 'restarting' ? '正在重启运行时，暂不能发送。' : `模型切换结果未确认，暂不能发送。${modelSwitch.state?.error ? ` ${modelSwitch.state.error}` : ''}`}</span>
     {!modelSwitch.checking && !modelSwitch.state?.writing ? <><button type="button" className="min-h-[44px] text-link underline md:min-h-0" onClick={modelSwitch.recheck}>重新查看状态</button>
       {modelSwitch.state?.state === 'unknown' && modelSwitch.state.durableUnknown ? <button type="button" className="min-h-[44px] text-link underline md:min-h-0" onClick={() => setConfirmRestore(true)}>恢复上次确认的模型</button> : null}</> : null}
-  </div> : null}{savedModel && (!model || model.current !== savedModel) ? <div role="status" data-testid="model-observation" className="text-meta text-secondary">
+  </div> : modelSwitch.state?.rejected ? <div role="status" data-testid="model-switch-rejected" className="text-meta text-warning">模型切换未被接受，当前模型未改变。{modelSwitch.state.error ? ` ${modelSwitch.state.error}` : ''}</div> : null}{savedModel && (!model || model.current !== savedModel) ? <div role="status" data-testid="model-observation" className="text-meta text-secondary">
     最近报告的模型：{model && model.current !== '' ? label(model, model.current) : '未报告'}；保存的启动模型：{model ? label(model, savedModel) : savedModel}。
   </div> : null}{options.map((option) => {
     const item = feedback[option.id];
-    if (!item) return null;
+    if (!item || (option.category === 'model' && item.state === 'confirmed')) return null;
     const target = label(option, item.target);
     const text = item.state === 'pending' ? `${option.label}：正在切换到 ${target}，当前仍显示 ${label(option, item.original)}。发送时设置可能尚未生效。`
       : item.state === 'confirmed' ? `${option.label}：之前已确认切换到 ${target}，当前值以选择器为准。`

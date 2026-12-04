@@ -66,7 +66,7 @@ function runtimeModels(workers: readonly WorkerInfoDto[], agentId: string): stri
 function BotModelField({ agentId, model, onChange }: { agentId: string; model: string; onChange: (value: string) => void }) {
   const workers = useWorkers();
   const models = useMemo(() => runtimeModels(workers.list, agentId), [workers.list, agentId]);
-  const choices = useMemo(() => botModelChoices(models, model), [models, model]);
+  const choices = useMemo(() => botModelChoices(models), [models]);
   const offList = offListModel(models, model);
   const items = [
     BOT_MODEL_DEFAULT_ITEM,
@@ -79,7 +79,8 @@ function BotModelField({ agentId, model, onChange }: { agentId: string; model: s
       <div data-testid="bot-model-select" className="min-w-0">
         <ModelPicker
           id="bot-model-picker" className={INPUT} scope={agentId} label="模型"
-          value={model} items={items} note={choices.note} placeholder={BOT_MODEL_DEFAULT_LABEL}
+          favoriteAgentId={agentId || undefined} favoriteModelIds={models}
+          value={model} items={items} placeholder={BOT_MODEL_DEFAULT_LABEL}
           onChange={onChange}
         />
       </div>

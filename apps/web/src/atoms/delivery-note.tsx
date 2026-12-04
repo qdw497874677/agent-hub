@@ -1,7 +1,7 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { deliveryApi, type DeliveryDto } from '../shell/api.ts';
-import { deliveryNeedsAction, HELD_DELIVERY_STATES, queuedBehind, queuedDeliveryText, uncertainSending, type QueueReason } from './turn-hint.ts';
+import { deliveryNeedsAction, HELD_DELIVERY_STATES, queuedBehind, queuedDeliveryText, stalePassiveSending, uncertainSending, type QueueReason } from './turn-hint.ts';
 
 /**
  * 送达状态（ADR 0031 D2）：按 prompt 的 seq 查。送达了就什么都不显示（安静）。
@@ -17,6 +17,7 @@ export const DeliveryContext = createContext<{
   startupFailed?: boolean;
   queueReason?: QueueReason | undefined;
   uncertainDeliveryIds?: readonly string[];
+  endedDeliveryIds?: readonly string[];
 } | null>(null);
 
 /**
@@ -62,6 +63,7 @@ export function DeliveryNote({ seq }: { seq: number }) {
   if (!ctx || !d || !HELD_DELIVERY_STATES.has(d.state)) {
     return d?.state === 'cancelled' ? <p className="min-w-0 flex-1 text-right text-meta text-tertiary" data-testid="delivery-note">已撤回 · 没有发给 agent</p> : null;
   }
+  if (stalePassiveSending(d, ctx.endedDeliveryIds ?? [], ctx.uncertainDeliveryIds ?? [])) return null;
   // 窄屏：纯等待的两种（投递在途、排队等前面那条）由 turn-hint 统一说，这里不重复。
   if ((ctx.quiet === true || ctx.quietSeq === seq) && (d.state === 'sending' || (d.state === 'queued' && !deliveryNeedsAction(d, ctx.bySeq.values(), ctx.withdrawQueued)))) {
     return null;

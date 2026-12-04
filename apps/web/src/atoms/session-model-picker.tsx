@@ -11,6 +11,8 @@ export interface SessionModelRow {
   readonly keywords?: readonly string[];
   readonly detail?: string;
   readonly unavailable?: string;
+  /** Disabled while eligibility is being checked, rather than known unavailable. */
+  readonly checking?: boolean;
   /** Shared explanation for cross-source actions, including explicit new-session fallback. */
   readonly sourceNotice?: string;
   readonly newSession?: boolean;

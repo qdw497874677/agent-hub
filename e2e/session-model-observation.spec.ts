@@ -24,7 +24,7 @@ for (const mobile of [false, true]) {
           const created = await page.request.post('/api/sessions/derive', { data: { taskId: task.id, agentId: 'fakeacp', model: '' }, headers });
           expect(created.ok(), await created.text()).toBeTruthy();
           const session = await created.json() as { id: string };
-          const inject = (s: Record<string, unknown>) => ({ ...s, workerId, agentId: 'opencode', model: 'local/a', optionSpec: [{ id: 'model', label: '模型', category: 'model', kind: 'select', current: 'local/a', choices: ['local/a', 'local/b'].map((value) => ({ kind: 'value', value: { value, label: value } })) }] });
+          const inject = (s: Record<string, unknown>) => ({ ...s, workerId, agentId: 'opencode', model: 'local/a', optionSpec: [{ id: 'model', label: '模型', category: 'model', kind: 'select', current: 'local/a', choices: ['local/a', 'local/b', 'hub-test/c'].map((value) => ({ kind: 'value', value: { value, label: value } })) }] });
           await page.route(`**/api/projects/${project.id}/canvas`, async (route) => {
             const result = await route.fetch();
             const body = await result.json();
@@ -35,8 +35,18 @@ for (const mobile of [false, true]) {
             const result = await route.fetch();
             await route.fulfill({ response: result, json: inject(await result.json()) });
           });
-          await page.route(`**/api/sessions/${session.id}/startup`, (route) => route.fulfill({ json: { state: scenario === 'verified' ? 'ready' : scenario === 'offline' ? 'offline' : 'untracked' } }));
-          await page.route(`**/api/sessions/${session.id}/model-switch`, (route) => route.fulfill({ json: { state: scenario === 'verified' ? 'available' : 'unavailable', reason: scenario === 'offline' ? 'worker_offline' : 'runtime_unverified' } }));
+          let holdSwitch = false, holdStartup = false, trappedSwitch = 0, trappedStartup = 0;
+          let releaseSwitch = () => {}, releaseStartup = () => {};
+          const switchGate = new Promise<void>((resolve) => { releaseSwitch = resolve; });
+          const startupGate = new Promise<void>((resolve) => { releaseStartup = resolve; });
+          await page.route(`**/api/sessions/${session.id}/startup`, async (route) => {
+            if (holdStartup) { trappedStartup++; await startupGate; }
+            await route.fulfill({ json: { state: scenario === 'verified' ? 'ready' : scenario === 'offline' ? 'offline' : 'untracked' } }).catch(() => {});
+          });
+          await page.route(`**/api/sessions/${session.id}/model-switch`, async (route) => {
+            if (holdSwitch) { trappedSwitch++; await switchGate; }
+            await route.fulfill({ json: { state: scenario === 'verified' ? 'available' : 'unavailable', reason: scenario === 'offline' ? 'worker_offline' : 'runtime_unverified' } }).catch(() => {});
+          });
           await page.route('**/api/workers', async (route) => {
             const result = await route.fetch();
             const workers = await result.json();
@@ -53,10 +63,32 @@ for (const mobile of [false, true]) {
           if (mobile) await trigger.tap(); else await trigger.click();
           const picker = page.getByTestId('session-model-picker');
           await expect(picker).toBeVisible();
+          const currentAgent = picker.locator('[data-current-agent]');
+          await currentAgent.click();
           const row = picker.locator('[data-model-id="local/a"]');
           if (scenario === 'verified') {
             await expect(row).toHaveAttribute('data-current', 'true');
             await expect(row).toContainText('当前');
+            holdStartup = true;
+            await expect.poll(() => trappedStartup, { timeout: 10_000 }).toBeGreaterThan(0);
+            await expect(row).toHaveAttribute('data-current', 'true');
+            await expect(picker).toContainText('运行中');
+            holdStartup = false; releaseStartup();
+            await page.keyboard.press('Escape');
+            holdSwitch = true;
+            if (mobile) await trigger.tap(); else await trigger.click();
+            await currentAgent.click();
+            await expect.poll(() => trappedSwitch).toBeGreaterThan(0);
+            const crossSource = picker.locator('[data-model-id="hub-test/c"]');
+            await expect(crossSource).toBeDisabled();
+            await expect(crossSource).toContainText('正在核对…');
+            await expect(crossSource).not.toContainText('不可用');
+            await expect(picker).toBeVisible();
+            await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+            holdSwitch = false; releaseSwitch();
+            await expect(crossSource).toBeEnabled();
+            await expect(picker).toBeVisible();
+            await expect(row).toHaveAttribute('data-current', 'true');
           } else {
             await expect(row).not.toHaveAttribute('data-current');
             await expect(row).toContainText('最近报告');

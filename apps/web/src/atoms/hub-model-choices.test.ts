@@ -129,7 +129,8 @@ test('合并：没有 model 选项（或它是开关）时原样返回', () => {
 test('提醒：hub 与原生模型并存时才出现', () => {
   const mixed = mergeHubModelChoices([option([value('my-codex/glm-5')])], hub, ['openai-chat']);
   assert.equal(hubSwitchNote(mixed), HUB_SWITCH_NOTE);
-  assert.match(String(hubSwitchNote(mixed)), /重启/);
+  assert.match(String(hubSwitchNote(mixed)), /取决于/);
+  assert.doesNotMatch(String(hubSwitchNote(mixed)), /重启/);
 
   const nativeOnly = [option([value('my-codex/glm-5'), value('my-codex/kimi')])];
   assert.equal(hubSwitchNote(nativeOnly), undefined);
