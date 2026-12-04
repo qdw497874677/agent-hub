@@ -112,7 +112,7 @@ export function BotChat({ bot, chatId }: { bot: BotV2View; chatId: string | null
   return <div className="flex min-h-0 flex-1 flex-col">
     <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 lg:px-6">
       <div className="mx-auto flex w-full max-w-[720px] flex-col gap-3">
-        {readOnly ? <p className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary" data-testid="bot-chat-archived">这是已归档的对话，只能看。<a className="underline" href={formatRoute({ page: 'bot', botId: bot.botId })}>回到 Home</a></p> : null}
+        {readOnly ? <p className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary" data-testid="bot-chat-archived">{readOnlyText(target)}<a className="underline" href={formatRoute({ page: 'bot', botId: bot.botId })}>回到 Home</a></p> : null}
         {empty && bot.firstRun && bot.isOwner ? <div data-testid="bot-first-run" className="rounded-[12px] border border-hair bg-panel px-4 py-3">
           <p className="text-body text-primary">第一次见面</p>
           <p className="mt-1 text-sub text-secondary">告诉 {bot.displayName} 先做什么。它会当场做一小块，然后把自己的人设写进 SOUL.md，你随时可以改。</p>
@@ -143,4 +143,13 @@ export function BotChat({ bot, chatId }: { bot: BotV2View; chatId: string | null
       {status ? <p role="status" data-testid="bot-chat-status" className="mx-auto mt-1.5 w-full max-w-[720px] break-words text-meta text-rust">{status}</p> : null}
     </div>}
   </div>;
+}
+
+/** 只读横幅：归档的、或者由渠道 / 自动化 / 群开的对话（回复会自己发回来源）。 */
+function readOnlyText(chat: { kind: string; archivedAt: number | null } | null | undefined): string {
+  if (!chat || chat.archivedAt !== null) return '这是已归档的对话，只能看。';
+  if (chat.kind === 'thread') return '这是外部渠道的线程，回复会发回渠道；这里只能看。';
+  if (chat.kind === 'automation') return '这是自动化开的对话，这里只能看。';
+  if (chat.kind === 'group') return '这是群里的对话，到群里去回复。';
+  return '这条对话只能看。';
 }

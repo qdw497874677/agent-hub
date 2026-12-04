@@ -47,7 +47,8 @@ export async function say(page: Page, baseURL: string, botId: string, text: stri
   await expect.poll(async () => {
     const out = await json<{ entries: Entry[] }>(page.request.get(`/api/v2/bots/${botId}/chats/${accepted.chatId}/events?after=${accepted.receipt.seq - 1}`));
     const ended = out.entries.find((e) => e.seq > accepted.receipt.seq && e.event.kind === 'ended');
-    reply = out.entries.filter((e) => e.seq > accepted.receipt.seq && e.event.kind === 'text').map((e) => e.event.delta ?? '').join('');
+    // 只取这一轮（到第一个 ended 为止）：后面的轮次（比如很快回来的 worker 报告）不算。
+    reply = out.entries.filter((e) => e.seq > accepted.receipt.seq && (!ended || e.seq < ended.seq) && e.event.kind === 'text').map((e) => e.event.delta ?? '').join('');
     return ended?.event.outcome ?? null;
   }, { timeout: 30_000 }).toBe('done');
   return { ...accepted, reply };

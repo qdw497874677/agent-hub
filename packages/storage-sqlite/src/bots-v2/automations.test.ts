@@ -55,3 +55,15 @@ test('一次性：到点才算 due；停用 + 已提醒 + 没在途 → 可删',
   await store.connectors.saveRun({ id: 'r1', bindingId: 'o1', externalId: 'once', plannedAt: 1000, catchup: false, state: 'done', reason: null, sessionId: 's', text: 'x', createdAt: 1, updatedAt: 2 });
   assert.deepEqual(auto.onceSpent('已提醒'), ['o1']);
 });
+
+test('渠道：名单外提示只一次；回复路由只认领一次', (t) => {
+  const store = openSqliteStore(':memory:');
+  t.after(() => store.close());
+  const ch = store.botsV2.channels;
+  assert.ok(ch.claimRefusal('b', 'fake:u9', 'c1', 1));
+  assert.equal(ch.claimRefusal('b', 'fake:u9', 'c1', 2), false);
+  assert.ok(ch.claimRefusal('b', 'fake:u9', 'c2', 3));
+  ch.turn({ deliveryId: 'd1', botId: 'b', bindingId: 'x', connector: 'fake', conversation: 'c1', replyTo: 'm1', askedBy: '由 甲（fake）提问' }, 1);
+  assert.equal(ch.claimTurn('d1')?.replyTo, 'm1');
+  assert.equal(ch.claimTurn('d1'), null);
+});

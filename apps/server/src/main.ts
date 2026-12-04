@@ -595,11 +595,12 @@ const sessionLane = createSessionLane();
 const {
   messageBus, groupChat, inbox, releaseDelivery, persistentAgents, botOfSession, subjectOf,
   githubClient, teamTokenOf, githubReposFor, pullRequestRepo, gitHostTokens, feishuReplies, fakeReplies,
-  connectorHub, taskProgress, dispatcher, enqueueDispatch
+  connectorHub, taskProgress, dispatcher, enqueueDispatch, channelReply, fake: fakeChannelHooks
 } = wireConnectors({ deps, store, log, readEnv, secretKey, sessionLane, schedules, botAutomations: {
   // botsV2 在后面才建：这里延迟取。flag 关时恒为 null，全走旧路径。
   spawn: async (bindingId) => botsV2 ? botsV2.automations.spawn(bindingId) : null,
-  deliver: async (sessionId, text, author) => botsV2 ? botsV2.automations.deliver(sessionId, text, author) : null
+  deliver: async (sessionId, text, author) => botsV2 ? botsV2.automations.deliver(sessionId, text, author) : null,
+  route: async (binding, event) => botsV2 ? botsV2.channels.inbound(binding, event) : false
 } });
 const contextService = createContextService({ projects: deps.projects, tasks: deps.tasks, sessions: deps.sessions, workspaces: deps.workspaces, workspaceGroups: store.workspaceGroups, access: deps.access, now: () => Date.now(), contextSettings: store.contextSettings, audit: store.audit, gateway: deps.gateway,
   // 角色层（ADR 0020 §8）：派生出来的角色会话 → 角色；否则群里的成员 → 角色
@@ -1693,7 +1694,7 @@ const botDeps = {
   detach: (actor: Parameters<typeof groupChat.detachAgent>[0], projectId: Parameters<typeof groupChat.detachAgent>[1], name: string) => groupChat.detachAgent(actor, projectId, name)
 };
 if (botsV2Enabled) {
-  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub });
+  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub, channelReply, log, fake: fakeChannelHooks });
   // P4：一次性提醒到点就跑，跑完的删掉。
   schedules.every(5_000, () => void botsV2?.automations.onceTick().catch((error: unknown) => log(`Bot 一次性提醒失败：${String(error)}`)));
   // P2：worker 回合结束 → 报告回到派活的 chat。

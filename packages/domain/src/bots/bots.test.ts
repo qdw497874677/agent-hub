@@ -116,3 +116,17 @@ test('自动化：校验、摘要、在哪跑', async () => {
   assert.ok(isRunsIn('chat:chat_abc'));
   assert.equal(isRunsIn('chat:../x'), false);
 });
+
+test('渠道：身份、线程键、提示', async () => {
+  const { channelSubject, channelThread, askedBy, isChannelConnector } = await import('./channels.ts');
+  assert.equal(channelSubject('feishu', 'acme', 'ou_1'), 'feishu:acme:ou_1');
+  assert.equal(channelSubject('feishu', undefined, 'ou_1'), 'feishu:default:ou_1');
+  assert.equal(channelSubject('feishu', 'a:b', 'ou_1'), 'feishu:default:ou_1');
+  assert.equal(channelSubject('feishu', null, ''), null);
+  assert.equal(channelSubject('feishu', null, 'a b'), null);
+  assert.deepEqual(channelThread('fake', 'c1:m1'), { conversation: 'c1', root: 'm1', origin: 'fake:c1:m1', replyTo: 'm1' });
+  assert.deepEqual(channelThread('fake', 'c1:m2', 'c1:m1'), { conversation: 'c1', root: 'm1', origin: 'fake:c1:m1', replyTo: 'm2' });
+  assert.equal(askedBy('张三', 'feishu'), '由 张三（feishu）提问');
+  assert.equal(isChannelConnector('timer'), false);
+  assert.equal(isChannelConnector('feishu'), true);
+});

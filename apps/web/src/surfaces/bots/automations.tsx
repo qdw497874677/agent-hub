@@ -24,6 +24,7 @@ export function BotAutomations({ bot }: { bot: BotV2View }) {
       {list.isError ? <p role="alert" className="text-meta text-rust">{errorText(list.error)}</p> : null}
       {list.data?.length === 0 && !creating ? <p className="py-10 text-center text-sub text-tertiary">还没有自动化。</p> : null}
       <ul className="flex flex-col gap-2" data-testid="bot-automations">{(list.data ?? []).map((a) => <AutomationRow key={a.id} bot={bot} a={a} />)}</ul>
+      <Channels bot={bot} />
     </div>
   </main>;
 }
@@ -88,4 +89,32 @@ function AutomationForm({ bot, onDone }: { bot: BotV2View; onDone: () => void })
     <div className="flex gap-2"><button type="submit" className={PRIMARY} data-testid="bot-automation-submit" disabled={!ready || create.isPending}>建好</button>
       <button type="button" className={SMALL} onClick={onDone}>取消</button></div>
   </form>;
+}
+
+/** 渠道（ADR 0040 §10）：飞书 / GitHub 等绑到这个 Bot；名单里的渠道身份能在线程里问它。 */
+function Channels({ bot }: { bot: BotV2View }) {
+  const qc = useQueryClient();
+  const key = [...BOTS_V2_KEY, 'channels', bot.botId];
+  const list = useQuery({ queryKey: key, queryFn: () => botsV2Api.channels(bot.botId) });
+  const sources = useQuery({ queryKey: [...BOTS_V2_KEY, 'channel-sources'], queryFn: botsV2Api.channelSources });
+  const [source, setSource] = useState('');
+  const [name, setName] = useState('');
+  const [chatId, setChatId] = useState('');
+  const picked = (sources.data ?? []).find((s) => s.id === (source || sources.data?.[0]?.id));
+  const refresh = () => void qc.invalidateQueries({ queryKey: key });
+  const create = useMutation({ mutationFn: () => botsV2Api.createChannel(bot.botId, { connector: picked!.id, kind: picked!.kinds[0]!, name: name.trim(), ...(chatId.trim() ? { params: { chatId: chatId.trim() } } : {}) }), onSuccess: () => { setName(''); setChatId(''); refresh(); } });
+  const remove = useMutation({ mutationFn: (cid: string) => botsV2Api.removeChannel(bot.botId, cid), onSuccess: refresh });
+  return <section className="flex flex-col gap-2 border-t border-hair pt-4" data-testid="bot-channels">
+    <h2 className="text-meta font-medium text-secondary">渠道</h2>
+    <p className="text-meta text-tertiary">外部线程里，名单内的渠道身份能问 {bot.displayName}（在「设置 · 谁能问」里加）；其他人只会收到一句「请找主人」。</p>
+    <ul className="flex flex-col gap-1.5">{(list.data ?? []).map((c) => <li key={c.id} data-testid="bot-channel" className="flex min-h-[40px] items-center gap-2 rounded-[8px] border border-hair px-3 text-sub">
+      <span className="min-w-0 flex-1 truncate text-primary">{c.name}</span><span className="text-meta text-tertiary">{c.connector}{typeof c.params.chatId === 'string' ? ` · ${c.params.chatId}` : ''}</span>
+      <button type="button" className={SMALL} onClick={() => { if (window.confirm(`解绑「${c.name}」？`)) remove.mutate(c.id); }}>解绑</button></li>)}</ul>
+    {(sources.data ?? []).length === 0 ? <p className="text-meta text-tertiary">这个 hub 还没接任何渠道。</p> : <form className="flex flex-wrap gap-2" onSubmit={(e) => { e.preventDefault(); if (picked && name.trim()) create.mutate(); }}>
+      <select aria-label="渠道" className={`${INPUT} w-auto`} value={picked?.id ?? ''} onChange={(e) => setSource(e.target.value)}>{(sources.data ?? []).map((s) => <option key={s.id} value={s.id}>{s.label ?? s.id}</option>)}</select>
+      <input aria-label="名称" data-testid="bot-channel-name" className={`${INPUT} min-w-[120px] flex-1`} placeholder="名称" maxLength={60} value={name} onChange={(e) => setName(e.target.value)} />
+      <input aria-label="会话 id" className={`${INPUT} min-w-[120px] flex-1`} placeholder="会话 id（可选）" value={chatId} onChange={(e) => setChatId(e.target.value)} />
+      <button type="submit" className={SMALL} data-testid="bot-channel-add" disabled={!picked || !name.trim() || create.isPending}>绑定</button></form>}
+    {create.isError || remove.isError ? <p role="alert" className="text-meta text-rust">{errorText(create.error ?? remove.error)}</p> : null}
+  </section>;
 }
