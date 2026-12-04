@@ -38,6 +38,11 @@ export function uncertainSending(delivery: DeliveryDto, ids: readonly string[]):
   return delivery.state === 'sending' && ids.includes(delivery.id);
 }
 
+/** 仅有同一投递的明确结束记录时，过期的被动发送提示才可以消失。 */
+export function stalePassiveSending(delivery: DeliveryDto, endedIds: readonly string[], uncertainIds: readonly string[]): boolean {
+  return delivery.state === 'sending' && endedIds.includes(delivery.id) && !uncertainSending(delivery, uncertainIds);
+}
+
 /** 投递列表是持久事实：刷新后也不能只靠瞬时事件识别未确认的回合。 */
 export function uncertainTurnDeliveryIds(status: string, deliveries: Iterable<DeliveryDto>, ids: readonly string[] = []): readonly string[] {
   return [...deliveries].filter((delivery) => delivery.state === 'sending' && (status === 'interrupted' || ids.includes(delivery.id))).map((delivery) => delivery.id);
@@ -160,7 +165,7 @@ export function turnHint({ pending, delivery, deliveries, progress, withdrawQueu
         return { text: progress.label, detail: progress.detail, stage: 'runtime', phase: progress.phase };
       }
       return {
-        text: '等待模型首次回应',
+        text: '处理中…',
         detail: '服务器正在投递这条消息，还没有看到本轮输出',
         stage: 'delivery',
         phase: 'sending'
@@ -181,4 +186,10 @@ export function turnHint({ pending, delivery, deliveries, progress, withdrawQueu
     return { text: progress.label, detail: progress.detail, stage: 'runtime', phase: progress.phase };
   }
   return null;
+}
+
+/** 确认在途或运行中的活动行放在本轮问话之后；排队与本地待发送留在末尾。 */
+export function turnHintPlacement(hint: TurnHint | null, hasPendingApproval: boolean, sendingRecorded = false): 'after-prompt' | 'end' | null {
+  if (!hint || (hasPendingApproval && hint.stage === 'runtime') || hint.text === '暂未确认这一轮的结果') return null;
+  return hint.stage === 'runtime' || (hint.phase === 'sending' && sendingRecorded) ? 'after-prompt' : 'end';
 }

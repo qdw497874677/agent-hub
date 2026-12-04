@@ -37,6 +37,7 @@ import { sameSecret } from './request-guard.ts';
 import type { RequestGuard } from './request-guard.ts';
 import {
   changeOptionRequest,
+  modelSwitchRequest,
   createProjectRequest,
   directoryListingSchema,
   makeDirectoryRequest,
@@ -91,6 +92,7 @@ import {
   authorizeWorker,
   projectOfSessionOrigin,
   parseHubModel,
+  sameModelScope,
   optionValues,
   can,
   forbidden,
@@ -196,6 +198,7 @@ import { installBotRoutes, type BotsApi } from './bot-routes.ts';
 import { installBotConversationRoutes } from './bot-conversation-routes.ts';
 import type { BotConversationService } from './bot-conversation.ts';
 import { installBotWorkRoutes } from './bot-work-routes.ts';
+import { installModelFavoritesRoutes } from './model-favorites-routes.ts';
 import type { BotWorkService } from './bot-work.ts';
 import { agentProfileDto } from './agent-ref-dto.ts';
 import { installMemoryRoutes, type MemoryRouteDeps } from './memory-routes.ts';
@@ -296,6 +299,7 @@ export interface AppOptions {
   readonly bots?: BotsApi;
   readonly botConversations?: BotConversationService;
   readonly botWork?: BotWorkService;
+  readonly modelFavorites?: Parameters<typeof installModelFavoritesRoutes>[1];
   /** 上下文策略（ADR 0020）。 */
   readonly context?: ContextService;
   /** 工作空间文件浏览（ADR 0025）。 */
@@ -418,6 +422,7 @@ export function createApp(options: AppOptions): Hono {
 
   // token 只在绑非 loopback 时才是必需的；main.ts 保证那种情况下一旦没配就不启动。
   let principalOf: (c: Context) => Principal | null = () => null;
+  app.use('/api/me/model-favorites', async (c, next) => { c.header('Cache-Control', 'no-store'); await next(); });
   // 没装账号系统（单人 / 共享 token 模式）：所有请求都是显式的系统主体。
   let subjectOf: SubjectOf = () => NO_AUTH_SUBJECT;
   if (options.auth) {
@@ -480,6 +485,7 @@ export function createApp(options: AppOptions): Hono {
     if (options.bots) installBotRoutes(app, options.bots, subjectOf, { deps, groups: options.groups?.groups }, options.groups?.agentTokens, options.connectors?.hub);
     if (options.botConversations) installBotConversationRoutes(app, options.botConversations, principalOf);
     if (options.botWork) installBotWorkRoutes(app, options.botWork, principalOf);
+    if (options.modelFavorites) installModelFavoritesRoutes(app, options.modelFavorites, principalOf);
     if (options.context) installContextRoutes(app, options.context, subjectOf);
     if (options.files) installFilesRoutes(app, options.files, subjectOf);
     if (options.files && options.diffReview) installReviewRoutes(app, deps, options.files, options.diffReview, principalOf);
@@ -1286,7 +1292,7 @@ export function createApp(options: AppOptions): Hono {
   app.post('/api/sessions/:sessionId/model-switch', async (c) => {
     c.header('Cache-Control', 'no-store');
     if (!options.modelResume) return fail(c, invalid('模型重启不可用'));
-    const input = await body(c, z.union([z.object({ model: z.string().min(1).max(2048) }).strict(), z.object({ restore: z.literal(true) }).strict(), z.object({ verify: z.literal(true), expectedModel: z.string().min(1).max(2048) }).strict()]));
+    const input = await body(c, modelSwitchRequest);
     if (!input.ok) return input.response;
     const result = await options.modelResume.start(subjectOf(c), c.req.param('sessionId'), input.value);
     return result.ok ? c.json(result.value) : fail(c, result.error);
@@ -1297,8 +1303,8 @@ export function createApp(options: AppOptions): Hono {
     const sessionId = c.req.param('sessionId');
     const current = await deps.sessions.byId(asSessionId(sessionId));
     if (current?.agentId === 'opencode' && input.value.optionId === 'model' && typeof input.value.value === 'string' &&
-        (parseHubModel(current.model)?.slug ?? null) !== (parseHubModel(input.value.value)?.slug ?? null)) {
-      return fail(c, invalid('请通过模型重启入口切换提供商'));
+        !sameModelScope(current.model, input.value.value)) {
+      return fail(c, invalid('请通过安全模型切换入口跨来源切换'));
     }
     if (input.value.confirm === true && input.value.optionId === 'model') {
       c.header('Cache-Control', 'no-store');
@@ -1313,14 +1319,14 @@ export function createApp(options: AppOptions): Hono {
           if (!authorized.ok) return { kind: 'error' as const, error: authorized.error };
           const worker = await authorizeWorker(deps.access, subjectOf(c), session.workerId);
           if (!worker.ok) return { kind: 'error' as const, error: worker.error };
-          if ((parseHubModel(session.model)?.slug ?? null) !== (parseHubModel(model)?.slug ?? null)) {
-            return { kind: 'error' as const, error: invalid('切换模型提供商需要重启；此操作暂不可用') };
+          if (!sameModelScope(session.model, model)) {
+            return { kind: 'error' as const, error: invalid('跨来源切换请使用安全模型切换入口') };
           }
           const observed = session.optionSpec.find((option) => option.id === 'model')?.current;
           if (deps.hosting.has(session.id) && session.model === '' && typeof observed !== 'string') {
             return { kind: 'error' as const, error: invalid('当前运行时模型来源未知，无法安全热切换') };
           }
-          if (deps.hosting.has(session.id) && typeof observed === 'string' && (parseHubModel(observed)?.slug ?? null) !== (parseHubModel(model)?.slug ?? null)) {
+          if (deps.hosting.has(session.id) && typeof observed === 'string' && !sameModelScope(observed, model)) {
             return { kind: 'error' as const, error: invalid('运行时模型提供商不匹配，无法热切换') };
           }
           if (parseHubModel(model)) {

@@ -56,7 +56,7 @@ async function setup(routing: 'direct' | 'hub', upstream: string, pushes: string
   return { wiring, app, host, providers, provider: created.value };
 }
 
-const start = (model: string): WorkerCommand => ({
+const start = (model: string): Extract<WorkerCommand, { kind: 'start_session' }> => ({
   kind: 'start_session',
   sessionId: 's1' as never,
   workerId: 'w1',
@@ -293,6 +293,208 @@ test('换提供商要新开会话；同一提供商里换模型可以', async ()
   assert.equal(wiring.optionAllowed('cliproxy/x', 'model', 'hub-gw/m-1').ok, false);
   assert.equal(wiring.optionAllowed('a/b', 'model', 'c/d').ok, true);
   assert.equal(wiring.optionAllowed('hub-gw/m-1', 'thinking', 'high').ok, true);
+});
+
+test('catalog relay fences switches, checks exact provider/model and rechecks authorization', async () => {
+  const upstream = await fakeUpstream();
+  try {
+    const db = new DatabaseSync(':memory:');
+    const providers = createSqliteProviders(db, randomBytes(32));
+    const deps = { providers, audit: null, now: () => Date.now() };
+    const create = async (slug: string, routing: 'hub' | 'direct' = 'hub') => {
+      const result = await createProvider(deps, systemSubject('test'), { scope: 'hub', slug, name: slug, protocol: 'openai-chat', baseUrl: upstream.url, models: [{ id: 'same' }, { id: 'other' }], routing, enabled: true, apiKey: SECRET });
+      assert.ok(result.ok); return result.value;
+    };
+    const first = await create('first');
+    const second = await create('second');
+    await create('direct', 'direct');
+    const principal = { user: { id: 'u1', email: 'u@example.com', displayName: 'U', role: 'owner', passwordHash: null, emailVerifiedAt: 1, disabledAt: null, createdAt: 1, teamId: 'team-one', clusterAdmin: true, deletedAt: null }, loginId: 'l1' } as Principal;
+    let model = 'hub-first/same';
+    let supported = true;
+    let projectTeamId: string | null = 'team-one';
+    let actor: typeof principal | null = principal;
+    let taskId: string | null = 't1';
+    let clock = 100;
+    const context = () => actor ? { principal: { ...actor, grantsAt: ++clock }, taskId, originProjectId: 'p1', projectTeamId, currentModel: model, supported } : null;
+    const wiring = createProviderWiring({ deps, projectTeam: async () => null, userTeam: async () => null, hostOf: () => 'w1', testFromWorker: async () => ok({ ok: true, status: 200, message: 'ok', models: [] }), log: () => undefined, hotRelaySupported: () => true, hotRelayStart: async () => context(), hotRelayContext: async () => context() });
+    const app = new Hono();
+    app.all(`${RELAY_PATH}/:handle/*`, (c) => wiring.relay(c));
+    const result = await wiring.grantFor(start(model));
+    assert.ok(result.ok && result.value.kind === 'start_session' && result.value.provider);
+    const grant = result.value.provider as typeof result.value.provider & { relayCatalog: { slug: string }[] };
+    assert.deepEqual(grant.relayCatalog.map((p) => p.slug), ['second']);
+    assert.equal(JSON.stringify(grant.relayCatalog).includes(SECRET), false);
+    const call = async (slug: string, body: unknown = { model: 'same' }, path = '/chat/completions', method = 'POST') => {
+      const response = await app.request(`${grant.baseUrl}/catalog/${slug}${path}`, { method, headers: { authorization: `Bearer ${grant.apiKey}`, 'content-type': 'application/json' }, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) });
+      await response.text(); return response.status;
+    };
+    assert.equal(await call('first'), 200);
+    assert.ok(clock > 103); // each auth read has a different grantsAt
+    assert.equal(await call('second'), 403);
+    assert.equal(await call('first', { model: 'other' }), 403);
+    assert.equal(await call('first', {}, '/models', 'GET'), 400);
+    assert.equal(await call('first', { model: 'same' }, '/other/chat/completions'), 400);
+    assert.deepEqual(await wiring.hotRelayModels('s1', 'w1', model), ['hub-first/same', 'hub-first/other', 'hub-second/same', 'hub-second/other']);
+    const token = await wiring.prepareHotRelay('s1', 'w1', model, 'hub-second/same');
+    assert.ok(token);
+    assert.equal(await call('first'), 403);
+    assert.equal(await call('second'), 403);
+    assert.equal(wiring.commitHotRelay('s1', 'w1', 'wrong'), false);
+    assert.equal(wiring.commitHotRelay('s1', 'w1', token), false);
+    assert.equal(await wiring.revalidateHotRelay('s1', 'w1', token), true);
+    assert.equal(wiring.commitHotRelay('s1', 'w1', token), true);
+    assert.equal(wiring.commitHotRelay('s1', 'w1', token), true);
+    assert.equal(await call('second'), 403); // durable state has not settled
+    model = 'hub-second/same';
+    assert.equal(await call('first'), 403);
+    assert.equal(await call('second'), 200);
+    model = 'hub-second/other'; // ordinary same-provider hot option
+    assert.equal(await call('second', { model: 'other' }), 200);
+    model = 'hub-first/same'; // unconfirmed cross-provider receipt cannot activate
+    assert.equal(await call('first'), 403);
+    model = 'hub-second/other';
+    await providers.save({ ...second, enabled: false });
+    assert.equal(await call('second', { model: 'other' }), 403);
+    await providers.save(second);
+    await providers.setWorkerRouting('w1', 'direct');
+    assert.equal(await call('second', { model: 'other' }), 403);
+    await providers.setWorkerRouting('w1', 'hub');
+    actor = null;
+    assert.equal(await call('second', { model: 'other' }), 403);
+    assert.equal((await wiring.grantFor(start(model))).ok, false);
+    actor = principal;
+    supported = false;
+    assert.equal(await call('second', { model: 'other' }), 403);
+    supported = true;
+    const originalReveal = providers.revealKey.bind(providers);
+    // Revocation between the initial provider check and final context must fail closed.
+    providers.revealKey = async (id) => { actor = { ...principal, user: { ...principal.user, role: 'viewer', clusterAdmin: false } }; return originalReveal(id); };
+    assert.equal(await call('second', { model: 'other' }), 403);
+    providers.revealKey = async (id) => { actor = { ...principal, user: { ...principal.user, id: 'other' as typeof principal.user.id } }; return originalReveal(id); };
+    actor = principal;
+    assert.equal(await call('second', { model: 'other' }), 403);
+    providers.revealKey = async (id) => { supported = false; return originalReveal(id); };
+    actor = principal;
+    assert.equal(await call('second', { model: 'other' }), 403);
+    supported = true;
+    providers.revealKey = async (id) => { await providers.save({ ...second, enabled: false }); return originalReveal(id); };
+    assert.equal(await call('second', { model: 'other' }), 403);
+    await providers.save(second);
+    providers.revealKey = originalReveal;
+    let release!: () => void;
+    let entered!: () => void;
+    const enteredKey = new Promise<void>((resolve) => { entered = resolve; });
+    const waitKey = new Promise<void>((resolve) => { release = resolve; });
+    providers.revealKey = async (id) => { entered(); await waitKey; return originalReveal(id); };
+    const inFlight = call('second', { model: 'other' });
+    await enteredKey;
+    const raced = await wiring.prepareHotRelay('s1', 'w1', model, 'hub-first/same');
+    assert.ok(raced);
+    assert.equal(await wiring.revalidateHotRelay('s1', 'w1', raced), true);
+    assert.equal(wiring.commitHotRelay('s1', 'w1', raced), true);
+    model = 'hub-first/same';
+    release();
+    assert.equal(await inFlight, 403);
+    providers.revealKey = originalReveal;
+    assert.equal(await call('first'), 200);
+    model = 'hub-first/other';
+    const aborted = await wiring.prepareHotRelay('s1', 'w1', model, 'hub-first/same');
+    assert.ok(aborted);
+    assert.equal(wiring.abortHotRelay('s1', 'w1', aborted), true);
+    assert.equal(wiring.commitHotRelay('s1', 'w1', aborted), false);
+    assert.equal(await call('first', { model: 'other' }), 403);
+    wiring.revoke('s1');
+    assert.equal(await call('second', { model: 'other' }), 404);
+    const coordinator = await create('coordinator');
+    db.prepare('UPDATE model_providers SET scope = ?, owner_id = ? WHERE id = ?').run('team', 'team-one', coordinator.id);
+    const teamCoordinator = await providers.byId(coordinator.id);
+    assert.ok(teamCoordinator);
+    await providers.save({ ...teamCoordinator, enabled: false });
+    taskId = null;
+    model = 'hub-coordinator/same';
+    assert.equal((await wiring.grantFor({ ...start(model), taskId: null })).ok, false);
+    await providers.save(teamCoordinator);
+    const taskless = await wiring.grantFor({ ...start(model), taskId: null });
+    assert.ok(taskless.ok && taskless.value.kind === 'start_session');
+    assert.ok('relayCatalog' in taskless.value.provider!);
+    // A custom role with own-scope provider.use depends on an explicit live grant.
+    const accessGrant = { id: 'g1', teamId: 'team-one', userId: 'u1', permission: 'provider.use' as const, resourceKind: 'provider' as const, resourceId: coordinator.id, reason: 'test', createdBy: 'u1', createdAt: 1, expiresAt: null, revokedAt: null };
+    actor = { ...principal, user: { ...principal.user, role: 'custom:r1', clusterAdmin: false }, customRole: { id: 'r1', teamId: 'team-one', name: 'limited', permissions: { 'provider.read': 'team', 'provider.use': 'own' }, createdBy: 'u1', createdAt: 1, updatedAt: 1 }, grants: [accessGrant] };
+    const granted = await wiring.grantFor({ ...start(model), taskId: null });
+    assert.ok(granted.ok && granted.value.kind === 'start_session' && granted.value.provider);
+    const teamGrant = granted.value.provider;
+    const teamCall = async () => (await app.request(`${teamGrant.baseUrl}/catalog/coordinator/chat/completions`, { method: 'POST', headers: { authorization: `Bearer ${teamGrant.apiKey}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: 'same' }) })).status;
+    assert.equal(await teamCall(), 200);
+    assert.ok((await wiring.hotRelayModels('s1', 'w1', model)).includes(model));
+    const grantToken = await wiring.prepareHotRelay('s1', 'w1', model, 'hub-coordinator/other');
+    assert.ok(grantToken);
+    actor = { ...actor, grants: [{ ...accessGrant, revokedAt: 1 }] };
+    assert.equal(await wiring.revalidateHotRelay('s1', 'w1', grantToken), false);
+    assert.equal(wiring.commitHotRelay('s1', 'w1', grantToken), false);
+    assert.equal(wiring.abortHotRelay('s1', 'w1', grantToken), true);
+    assert.equal(await teamCall(), 403);
+    assert.equal((await wiring.hotRelayModels('s1', 'w1', model)).includes(model), false);
+    assert.ok(first.id);
+  } finally { await upstream.close(); }
+});
+
+test('catalog start fails closed on authorization and provider races without issuing a legacy handle', async () => {
+  for (const race of ['routing-between-checks', 'permission-during-list', 'scope-during-list'] as const) {
+    const db = new DatabaseSync(':memory:');
+    const providers = createSqliteProviders(db, randomBytes(32));
+    const deps = { providers, audit: null, now: () => Date.now() };
+    const created = await createProvider(deps, systemSubject('test'), { scope: 'hub', slug: 'race', name: 'Race', protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:9/v1', models: [{ id: 'm' }], routing: 'hub', enabled: true, apiKey: SECRET });
+    assert.ok(created.ok);
+    const principal = { user: { id: 'u1', email: 'u@example.com', displayName: 'U', role: 'owner', passwordHash: null, emailVerifiedAt: 1, disabledAt: null, createdAt: 1, teamId: 'team-one', clusterAdmin: true, deletedAt: null }, loginId: 'l1' } as Principal;
+    let actor = principal;
+    const model = 'hub-race/m';
+    const context = () => ({ principal: actor, taskId: 't1', originProjectId: 'p1', projectTeamId: 'team-one', currentModel: model, supported: true });
+    const originalRouting = providers.workerRouting.bind(providers);
+    let routingReads = 0;
+    providers.workerRouting = async () => race === 'routing-between-checks' && ++routingReads >= 3 ? { w1: 'direct' } : originalRouting();
+    const originalList = providers.list.bind(providers);
+    providers.list = async () => {
+      const list = await originalList();
+      if (race === 'permission-during-list') actor = { ...principal, user: { ...principal.user, role: 'viewer', clusterAdmin: false } };
+      if (race === 'scope-during-list') db.prepare('UPDATE model_providers SET scope = ?, owner_id = ? WHERE id = ?').run('team', 'other-team', created.value.id);
+      return list;
+    };
+    const wiring = createProviderWiring({ deps, projectTeam: async () => 'team-one', userTeam: async () => null, hostOf: () => 'w1', testFromWorker: async () => ok({ ok: true, status: 200, message: 'ok', models: [] }), log: () => undefined, hotRelaySupported: () => true, hotRelayStart: async () => context(), hotRelayContext: async () => context() });
+    const result = await wiring.grantFor(start(model));
+    assert.equal(result.ok, false, race);
+    assert.equal(wiring.activeHandles(), 0, race);
+  }
+});
+
+test('catalog registration bounds models and bytes while retaining selected model and legacy behavior', async () => {
+  const providers = createSqliteProviders(new DatabaseSync(':memory:'), randomBytes(32));
+  const deps = { providers, audit: null, now: () => Date.now() };
+  for (let n = 0; n < 7; n++) {
+    const created = await createProvider(deps, systemSubject('test'), { scope: 'hub', slug: `p${n}`, name: `p${n}`, protocol: 'openai-chat', baseUrl: 'http://127.0.0.1:9/v1', models: Array.from({ length: 100 }, (_, i) => ({ id: `model-${i}`, name: '名'.repeat(2000) })), routing: 'hub', enabled: true, apiKey: SECRET });
+    assert.ok(created.ok);
+  }
+  const principal = { user: { id: 'u1', email: 'u@example.com', displayName: 'U', role: 'owner', passwordHash: null, emailVerifiedAt: 1, disabledAt: null, createdAt: 1, teamId: null, clusterAdmin: true, deletedAt: null }, loginId: 'l1' } as Principal;
+  const model = 'hub-p0/model-99';
+  const context = () => ({ principal, taskId: 't1', originProjectId: 'p1', projectTeamId: null, currentModel: model, supported: true });
+  const base = { deps, projectTeam: async () => null, userTeam: async () => null, hostOf: () => 'w1', testFromWorker: async () => ok({ ok: true, status: 200, message: 'ok', models: [] }), log: () => undefined };
+  const wiring = createProviderWiring({ ...base, hotRelaySupported: () => true, hotRelayStart: async () => context(), hotRelayContext: async () => context() });
+  const result = await wiring.grantFor(start(model));
+  assert.ok(result.ok && result.value.kind === 'start_session' && result.value.provider);
+  const grant = result.value.provider;
+  const descriptors = [{ models: grant.models }, ...(grant.relayCatalog ?? [])];
+  assert.equal(grant.models[0]?.id, 'model-99');
+  assert.ok(descriptors.every((p) => p.models.length <= 100));
+  assert.ok(descriptors.reduce((count, p) => count + p.models.length, 0) <= 400);
+  assert.ok(Buffer.byteLength(JSON.stringify(descriptors)) < 128 * 1024);
+  assert.ok(descriptors.length < 7);
+  for (const provider of await providers.list()) await providers.save({ ...provider, models: provider.models.map(({ id }) => ({ id })) });
+  const countBound = await wiring.grantFor(start(model));
+  assert.ok(countBound.ok && countBound.value.kind === 'start_session' && countBound.value.provider);
+  assert.equal([countBound.value.provider, ...(countBound.value.provider.relayCatalog ?? [])].reduce((count, p) => count + p.models.length, 0), 400);
+  const legacy = await createProviderWiring(base).grantFor(start(model));
+  assert.ok(legacy.ok && legacy.value.kind === 'start_session' && legacy.value.provider);
+  assert.equal(legacy.value.provider.models.length, 100);
+  assert.equal(legacy.value.provider.relayCatalog, undefined);
 });
 
 /** 探测桩上游：回一份带元数据的 /models，并记下收到的头。 */

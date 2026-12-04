@@ -8,7 +8,7 @@ import { readHubLog, reservePort, spawnHub, stop } from '../apps/server/src/test
 
 // This Hub is independent of the Playwright webServer: only its DB survives the
 // process restart. The fake ACP worker is a real external worker process.
-for (const restart of ['hub', 'worker'] as const) test(`${restart} restart observes original runtime before explicit model switch`, async ({ page }) => {
+for (const restart of ['hub', 'worker', 'worker-cold-picker'] as const) test(`${restart} restart observes original runtime before explicit model switch`, async ({ page }) => {
   test.setTimeout(150_000);
   const root = mkdtempSync(join(tmpdir(), 'ah-reconnect-'));
   const data = join(root, 'data');
@@ -167,6 +167,70 @@ child.on('exit', code => process.exit(code ?? 1));
     if (restart === 'hub') expect(() => process.kill(runtimeBeforeRestart[0]!.pid, 0)).not.toThrow();
 
     const request = (path: string, data: unknown) => page.request.post(`${origin}${path}`, { data, headers });
+    if (restart === 'worker-cold-picker') {
+      // Use the real UI and backend: browsing a cold session must not resume the
+      // original model before the user confirms the selected destination.
+      const writes: { path: string; body: unknown }[] = [];
+      page.on('request', (req) => {
+        const path = new URL(req.url()).pathname;
+        if (req.method() === 'POST' && path.startsWith(`${session}/`)) writes.push({ path, body: req.postDataJSON() });
+      });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(`${origin}/#/p/${project.id}/focus/${id}`);
+      const trigger = page.getByTestId('session-model-trigger');
+      await expect(trigger).toBeVisible();
+      await trigger.click();
+      const picker = page.getByTestId('session-model-picker');
+      await expect(picker).toBeVisible();
+      const target = picker.locator('[data-model-id="fake/m2"]');
+      await expect(target).toBeVisible();
+      const original = picker.locator(`[data-model-id="${model}"]`);
+      await expect(original).toContainText('最近报告');
+      await expect(original).not.toHaveAttribute('data-current');
+      await expect(picker.getByText('验证原会话', { exact: true })).toHaveCount(0);
+      await page.screenshot({ path: test.info().outputPath('cold-picker-390.png') });
+      await target.click();
+      const dialog = page.getByTestId('model-switch-resume');
+      await expect(dialog).toBeVisible();
+      await expect(dialog).toContainText('fake/m2');
+      await page.screenshot({ path: test.info().outputPath('cold-confirm-390.png') });
+      await page.waitForTimeout(1000);
+      expect(writes).toEqual([]);
+      expect(calls()).toEqual(callsBeforeReads);
+      expect(runtimeEvents().filter(({ event }) => event === 'start')).toEqual(runtimeBeforeReads.filter(({ event }) => event === 'start'));
+      expect(lines('loads')).toEqual([]);
+      expect(lines('requested')).toEqual([]);
+      expect(await get<Row>(session)).toMatchObject({ id, agentSessionRef: ref, workerId, workspaceId: before.workspaceId, model });
+
+      const response = page.waitForResponse((res) => new URL(res.url()).pathname === `${session}/model-switch` && res.request().method() === 'POST');
+      await page.getByTestId('model-switch-resume-footer').getByRole('button', { name: '恢复原对话并切换', exact: true }).click();
+      expect((await response).ok()).toBe(true);
+      expect(writes).toEqual([{ path: `${session}/model-switch`, body: { model: 'fake/m2', expectedModel: model } }]);
+      await expect.poll(() => lines('requested'), { timeout: 40_000 }).toEqual(['fake/m2']);
+      expect(lines('loads').map((line) => JSON.parse(line))).toEqual([{ ref, injected: [], grant: false }]);
+      expect(runtimeEvents().filter(({ event }) => event === 'start')).toHaveLength(runtimeBeforeReads.filter(({ event }) => event === 'start').length + 1);
+      expect(await modelSwitch()).toMatchObject({ state: 'restarting' });
+      expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual(callsBeforeReads.filter(({ method }) => method === 'session/prompt'));
+      expect(conversation(await get<Event[]>(`${session}/events`))).toEqual(conversation(events));
+      writeFileSync(`${gate}.allow-1`, 'go\n');
+      await expect.poll(modelSwitch, { timeout: 40_000 }).toMatchObject({ state: 'available' });
+      expect(await get<Row>(session)).toMatchObject({ id, agentSessionRef: ref, workerId, workspaceId: before.workspaceId, model: 'fake/m2' });
+      expect(conversation(await get<Event[]>(`${session}/events`))).toEqual(conversation(events));
+      expect(lines('new')).toEqual([ref]);
+      expect(lines('requested')).toEqual(['fake/m2']);
+      expect(writes).toEqual([{ path: `${session}/model-switch`, body: { model: 'fake/m2', expectedModel: model } }]);
+      expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual(callsBeforeReads.filter(({ method }) => method === 'session/prompt'));
+      expect(calls().filter(({ method }) => method === 'session/set_config_option' || method === 'session/set_model')).toEqual([
+        ...callsBeforeReads.filter(({ method }) => method === 'session/set_config_option' || method === 'session/set_model'),
+        { method: 'session/set_config_option', sessionId: ref, value: 'fake/m2' }
+      ]);
+      expect((await get<{ sessions: Row[] }>(`/api/projects/${project.id}/canvas`)).sessions.map((row) => row.id)).toEqual([id]);
+      const { deliveryId } = await post<{ deliveryId: string }>(`${session}/prompt`, { text: 'please-report-effective-model' });
+      await expect.poll(async () => (await get<Event[]>(`${session}/events`)).some(({ event }) => event.kind === 'ended' && event.deliveryId === deliveryId && event.outcome === 'done'), { timeout: 40_000 }).toBe(true);
+      expect((await get<Event[]>(`${session}/events`)).filter(({ event }) => event.kind === 'text').map(({ event }) => event.delta)).toEqual([`effective-model:${model}`, 'effective-model:fake/m2']);
+      expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual([{ method: 'session/prompt', sessionId: ref }, { method: 'session/prompt', sessionId: ref }]);
+      return;
+    }
     if (restart === 'worker') {
       expect(await post(`${session}/model-switch`, { verify: true, expectedModel: before.model })).toMatchObject({ state: 'restarting' });
       await expect.poll(() => lines('requested'), { timeout: 40_000 }).toEqual([model]);

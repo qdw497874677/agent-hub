@@ -11,6 +11,7 @@ import {
   listProviders,
   newId,
   parseHubModel,
+  sameModelScope,
   principalOfSubject,
   PROVIDER_PROTOCOLS,
   providerActor,
@@ -27,6 +28,7 @@ import {
   type AccessPolicy,
   type DomainError,
   type ModelProvider,
+  type Principal,
   type ProviderModel,
   type ProviderProtocol,
   type Subject,
@@ -66,6 +68,46 @@ export interface ProviderWiring {
   limits?: ProxyLimits;
   /** 中转句柄的路径前缀（worker 按自己连的 hub 地址补全）。 */
   readonly relayPath?: string;
+  /** Trusted composition-root capability check and current session identity; null disables catalog mode. */
+  hotRelaySupported?(command: Extract<WorkerCommand, { kind: 'start_session' }>): boolean;
+  hotRelayStart?(command: Extract<WorkerCommand, { kind: 'start_session' }>): Promise<HotRelayContext | null>;
+  hotRelayContext?(sessionId: string, workerId: string): Promise<HotRelayContext | null>;
+}
+
+/** Supplied by composition root from current creator and immutable session origin, never client input. */
+export interface HotRelayContext {
+  readonly principal: Principal;
+  readonly taskId: string | null;
+  readonly projectTeamId: string | null;
+  readonly originProjectId: string | null;
+  readonly currentModel: string;
+  readonly supported: boolean;
+}
+interface CatalogProvider {
+  readonly id: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly protocol: ProviderProtocol;
+  readonly models: readonly ProviderModel[];
+}
+
+function catalogModels(models: readonly ProviderModel[]): ProviderModel[] {
+  // Only metadata needed to register the local runtime. Provider-supplied extras
+  // are applied on the Hub; arbitrary extra values must not leak credentials.
+  return models.map(({ id, name, contextWindow, maxTokens }) => ({ id, ...(name ? { name: name.slice(0, 256) } : {}), ...(contextWindow ? { contextWindow } : {}), ...(maxTokens ? { maxTokens } : {}) }));
+}
+
+interface CatalogState {
+  readonly taskId: string | null;
+  readonly originProjectId: string | null;
+  readonly ownerId: string;
+  readonly providers: readonly CatalogProvider[];
+  model: string;
+  pending: { readonly token: string; readonly nextModel: string; validated: boolean } | null;
+  denied: boolean;
+  settling: boolean;
+  revision: number;
+  last: { readonly token: string; readonly action: 'commit' | 'abort' } | null;
 }
 
 interface Handle {
@@ -76,6 +118,7 @@ interface Handle {
   readonly token: Buffer;
   /** 测试句柄：不绑会话，过期即作废。 */
   readonly expiresAt: number | null;
+  readonly catalog?: CatalogState;
 }
 
 export const RELAY_PATH = '/provider-relay';
@@ -265,6 +308,115 @@ export function createProviderWiring(wiring: ProviderWiring) {
     return provider.scope === 'personal' && provider.ownerId ? wiring.userTeam(provider.ownerId) : null;
   }
 
+  // Bound registration, including legacy records that predate provider validation.
+  const MAX_CATALOG_PROVIDERS = 32;
+  const MAX_MODELS_PER_PROVIDER = 100;
+  const MAX_CATALOG_MODELS = 400;
+  const MAX_CATALOG_BYTES = 128 * 1024;
+  async function catalogUsable(provider: ModelProvider, principal: Subject, team: string | null, workerId: string): Promise<boolean> {
+    return canUseProvider(principal, provider, team).ok &&
+      providerUsableIn(provider, team, await ownerTeam(provider)).ok &&
+      await routingFor(deps, provider, workerId) === 'hub';
+  }
+
+  function catalogEntry(sessionId: string, workerId: string): { handle: string; entry: Handle; catalog: CatalogState } | null {
+    const handle = bySession.get(sessionId);
+    const entry = handle ? handles.get(handle) : undefined;
+    if (!handle || !entry?.catalog || entry.workerId !== workerId || wiring.hostOf(sessionId) !== workerId) return null;
+    return { handle, entry, catalog: entry.catalog };
+  }
+
+  async function catalogProvider(entry: Handle, registered: CatalogProvider, principal: Subject, team: string | null): Promise<ModelProvider | null> {
+    const provider = await deps.providers.byId(registered.id);
+    if (!provider || provider.slug !== registered.slug || provider.protocol !== registered.protocol ||
+        !await catalogUsable(provider, principal, team, entry.workerId)) return null;
+    return provider;
+  }
+
+  async function catalogContext(entry: Handle) {
+    const context = await wiring.hotRelayContext?.(entry.sessionId, entry.workerId);
+    if (!context?.supported || !context.principal || !principalOfSubject(context.principal) || context.principal.user.disabledAt !== null || context.principal.user.deletedAt !== null || context.principal.user.id !== entry.catalog?.ownerId || context.taskId !== entry.catalog?.taskId || context.originProjectId !== entry.catalog.originProjectId || wiring.hostOf(entry.sessionId) !== entry.workerId) return null;
+    return { context, team: context.projectTeamId };
+  }
+
+  /** Ordinary same-provider option writes can settle without a fenced cross-provider transaction. */
+  async function reconcileSameProvider(entry: Handle, resolved: NonNullable<Awaited<ReturnType<typeof catalogContext>>>): Promise<boolean> {
+    const state = entry.catalog!;
+    if (state.settling) return false;
+    const before = state.model;
+    const current = parseHubModel(before);
+    const stored = parseHubModel(resolved.context.currentModel);
+    if (!current || !stored || current.slug !== stored.slug) return false;
+    const registered = state.providers.find((p) => p.slug === current.slug);
+    if (!registered || !registered.models.some((m) => m.id === stored.modelId)) return false;
+    const provider = await catalogProvider(entry, registered, resolved.context.principal, resolved.team);
+    if (!provider || !provider.models.some((m) => m.id === stored.modelId) || catalogEntry(entry.sessionId, entry.workerId)?.entry !== entry || state.pending || state.denied || state.model !== before) return false;
+    if (state.model !== resolved.context.currentModel) state.revision++;
+    state.model = resolved.context.currentModel;
+    return true;
+  }
+
+  async function hotRelayModels(sessionId: string, workerId: string, currentModel: string): Promise<string[]> {
+    const found = catalogEntry(sessionId, workerId);
+    if (!found || found.catalog.denied || found.catalog.pending) return [];
+    const resolved = await catalogContext(found.entry);
+    if (!resolved || resolved.context.currentModel !== currentModel) return [];
+    if (found.catalog.model !== currentModel && !await reconcileSameProvider(found.entry, resolved)) return [];
+    if (found.catalog.model === currentModel) found.catalog.settling = false;
+    const revision = found.catalog.revision;
+    const checked: { provider: ModelProvider; registered: CatalogProvider }[] = [];
+    for (const registered of found.catalog.providers) {
+      const provider = await catalogProvider(found.entry, registered, resolved.context.principal, resolved.team);
+      if (!provider) continue;
+      checked.push({ provider, registered });
+    }
+    const finalContext = await catalogContext(found.entry);
+    if (!finalContext || finalContext.context.currentModel !== currentModel || finalContext.team !== resolved.team || catalogEntry(sessionId, workerId)?.entry !== found.entry || found.catalog.pending || found.catalog.denied || found.catalog.revision !== revision || found.catalog.model !== currentModel) return [];
+    return checked.flatMap(({ provider, registered }) => canUseProvider(finalContext.context.principal, provider, finalContext.team).ok ? registered.models.filter((model) => provider.models.some((m) => m.id === model.id)).map((model) => hubModelId(registered.slug, model.id)) : []);
+  }
+
+  async function prepareHotRelay(sessionId: string, workerId: string, currentModel: string, nextModel: string): Promise<string | null> {
+    if (!(await hotRelayModels(sessionId, workerId, currentModel)).includes(nextModel)) return null;
+    const found = catalogEntry(sessionId, workerId);
+    if (!found || found.catalog.pending || found.catalog.denied || found.catalog.model !== currentModel) return null;
+    const token = randomBytes(24).toString('base64url');
+    found.catalog.revision++;
+    found.catalog.pending = { token, nextModel, validated: false };
+    found.catalog.last = null;
+    return token;
+  }
+
+  async function revalidateHotRelay(sessionId: string, workerId: string, token: string): Promise<boolean> {
+    const found = catalogEntry(sessionId, workerId);
+    const pending = found?.catalog.pending;
+    if (!found || !pending || pending.token !== token || found.catalog.denied) return false;
+    pending.validated = false;
+    const parsed = parseHubModel(pending.nextModel);
+    const registered = found.catalog.providers.find((p) => p.slug === parsed?.slug);
+    const resolved = await catalogContext(found.entry);
+    if (!parsed || !registered || !registered.models.some((m) => m.id === parsed.modelId) || !resolved || resolved.context.currentModel !== found.catalog.model) return false;
+    const provider = await catalogProvider(found.entry, registered, resolved.context.principal, resolved.team);
+    const finalContext = await catalogContext(found.entry);
+    if (!provider || !provider.models.some((m) => m.id === parsed.modelId) || !finalContext || finalContext.context.currentModel !== found.catalog.model || finalContext.team !== resolved.team || !canUseProvider(finalContext.context.principal, provider, finalContext.team).ok || catalogEntry(sessionId, workerId)?.entry !== found.entry || found.catalog.pending !== pending || found.catalog.denied) return false;
+    pending.validated = true;
+    return true;
+  }
+
+  function finishHotRelay(sessionId: string, workerId: string, token: string, action: 'commit' | 'abort'): boolean {
+    const found = catalogEntry(sessionId, workerId);
+    if (!found) return false;
+    const state = found.catalog;
+    if (state.last?.token === token) return state.last.action === action;
+    if (!state.pending || state.pending.token !== token || (action === 'commit' && !state.pending.validated)) return false;
+    if (action === 'commit') { state.model = state.pending.nextModel; state.settling = true; }
+    else state.denied = true; // An uncertain/cancelled ACK must never restore a possibly stale grant.
+    state.pending = null;
+    state.last = { token, action };
+    return true;
+  }
+  const commitHotRelay = (sessionId: string, workerId: string, token: string): boolean => finishHotRelay(sessionId, workerId, token, 'commit');
+  const abortHotRelay = (sessionId: string, workerId: string, token: string): boolean => finishHotRelay(sessionId, workerId, token, 'abort');
+
   /** start_session 发出前：选的是 hub-<slug>/… 就配上提供商；不能用就报错（会话以失败收场，不静默换模型）。 */
   async function grantFor(command: WorkerCommand): Promise<Result<WorkerCommand, DomainError>> {
     if (command.kind !== 'start_session') return ok(command);
@@ -278,14 +430,64 @@ export function createProviderWiring(wiring: ProviderWiring) {
     if (!provider) return err(invalid(`没有模型提供商「${parsed.slug}」`));
     // command 是 WorkerCommand，不是 Session：容器判据仍是 taskId === null。
     const projectTeam = command.taskId === null ? null : await wiring.projectTeam(command.taskId);
-    const usable = providerUsableIn(provider, projectTeam, await ownerTeam(provider));
-    if (!usable.ok) return usable;
     const via = await routingFor(deps, provider, command.workerId);
+    const enabled = via === 'hub' && wiring.hotRelaySupported?.(command) === true;
+    const optIn = enabled && wiring.hotRelayContext ? await wiring.hotRelayStart?.(command) : undefined;
+    if (enabled && !optIn) return err(forbidden('模型中转授权无效'));
+    const usable = providerUsableIn(provider, optIn ? optIn.projectTeamId : projectTeam, await ownerTeam(provider));
+    if (!usable.ok) return usable;
     let grant: ProviderGrant;
     if (via === 'hub') {
+      let catalog: CatalogState | undefined;
+      if (optIn && (!optIn.supported || !optIn.principal || !principalOfSubject(optIn.principal) || optIn.principal.user.disabledAt !== null || optIn.principal.user.deletedAt !== null || optIn.taskId !== command.taskId || optIn.currentModel !== model || !await catalogUsable(provider, optIn.principal, optIn.projectTeamId, command.workerId) || !provider.models.some((item) => item.id === parsed.modelId))) return err(forbidden('模型中转授权无效'));
+      if (optIn) {
+        const registered: CatalogProvider[] = [];
+        const registeredProviders = new Map<string, ModelProvider>();
+        let modelCount = 0;
+        let catalogBytes = 2;
+        const register = (item: ModelProvider, selectedId?: string) => {
+          const descriptor: CatalogProvider = { id: item.id, slug: item.slug, name: item.name.slice(0, 256), protocol: item.protocol, models: [] };
+          const selected = selectedId ? item.models.find((m) => m.id === selectedId) : undefined;
+          const ordered = selected ? [selected, ...item.models.filter((m) => m.id !== selectedId)] : item.models;
+          const models: ProviderModel[] = [];
+          let bytes = Buffer.byteLength(JSON.stringify(descriptor)) + 1;
+          for (const model of catalogModels(ordered)) {
+            if (models.length >= MAX_MODELS_PER_PROVIDER || modelCount + models.length >= MAX_CATALOG_MODELS) break;
+            const modelBytes = Buffer.byteLength(JSON.stringify(model)) + 1;
+            if (catalogBytes + bytes + modelBytes > MAX_CATALOG_BYTES && model.id !== selectedId) continue;
+            models.push(model);
+            bytes += modelBytes;
+          }
+          if (!models.length) return;
+          registered.push({ ...descriptor, models });
+          registeredProviders.set(item.id, item);
+          modelCount += models.length;
+          catalogBytes += bytes;
+        };
+        register(provider, parsed.modelId);
+        for (const candidate of await deps.providers.list()) {
+          if (registered.length >= MAX_CATALOG_PROVIDERS || modelCount >= MAX_CATALOG_MODELS || catalogBytes >= MAX_CATALOG_BYTES) break;
+          if (candidate.id === provider.id || !await catalogUsable(candidate, optIn.principal, optIn.projectTeamId, command.workerId)) continue;
+          register(candidate);
+        }
+        // Catalog mode is a one-way decision. Re-read the selected provider and
+        // trusted start context after all registration I/O, never fall back to a
+        // legacy handle if authorization or scope changed during that I/O.
+        const currentProvider = await deps.providers.byId(provider.id);
+        if (!currentProvider || currentProvider.slug !== provider.slug || currentProvider.protocol !== provider.protocol ||
+            !currentProvider.models.some((item) => item.id === parsed.modelId) ||
+            !await catalogUsable(currentProvider, optIn.principal, optIn.projectTeamId, command.workerId)) return err(forbidden('模型中转授权无效'));
+        const current = await wiring.hotRelayStart?.(command);
+        if (!current?.supported || !current.principal || !principalOfSubject(current.principal) || current.principal.user.disabledAt !== null || current.principal.user.deletedAt !== null ||
+            current.principal.user.id !== optIn.principal.user.id || current.taskId !== command.taskId || current.originProjectId !== optIn.originProjectId || current.projectTeamId !== optIn.projectTeamId || current.currentModel !== model ||
+            !canUseProvider(current.principal, currentProvider, current.projectTeamId).ok) return err(forbidden('模型中转授权无效'));
+        const authorized = registered.filter((item) => canUseProvider(current.principal, registeredProviders.get(item.id)!, current.projectTeamId).ok);
+        if (authorized[0]?.id !== provider.id || !authorized[0].models.some((item) => item.id === parsed.modelId)) return err(forbidden('模型中转授权无效'));
+        catalog = { taskId: command.taskId, originProjectId: optIn.originProjectId, ownerId: current.principal.user.id, providers: authorized, model, pending: null, denied: false, settling: false, revision: 0, last: null };
+      }
       revoke(command.sessionId);
-      const issued = issue({ sessionId: command.sessionId, workerId: command.workerId, providerId: provider.id, projectTeam, expiresAt: null });
-      grant = { slug: provider.slug, name: provider.name, protocol: provider.protocol, models: provider.models, via, baseUrl: `${relayPath}/${issued.handle}`, apiKey: issued.token };
+      const issued = issue({ sessionId: command.sessionId, workerId: command.workerId, providerId: provider.id, projectTeam, expiresAt: null, ...(catalog ? { catalog } : {}) });
+      grant = { slug: provider.slug, name: provider.name, protocol: provider.protocol, models: catalog ? catalog.providers[0]!.models : provider.models, via, baseUrl: `${relayPath}/${issued.handle}`, apiKey: issued.token, ...(catalog ? { relayCatalog: catalog.providers.slice(1).map(({ slug, name, protocol, models }) => ({ slug, name, protocol, models })) } : {}) };
     } else {
       const apiKey = await deps.providers.revealKey(provider.id);
       if (!apiKey) return err(invalid('这个模型提供商还没有配置密钥'));
@@ -310,6 +512,7 @@ export function createProviderWiring(wiring: ProviderWiring) {
     }
     // 每个请求重新核对：会话还在这台 worker 上、提供商还在、还启用、作用域仍允许
     if (entry.expiresAt === null && wiring.hostOf(entry.sessionId) !== entry.workerId) return errorResponse(403, '会话不在这台 worker 上');
+    if (entry.catalog) return relayCatalog(c, handle, entry);
     const provider = await deps.providers.byId(entry.providerId);
     if (!provider) return errorResponse(403, '模型提供商已删除');
     const usable = providerUsableIn(provider, entry.projectTeam, await ownerTeam(provider));
@@ -336,6 +539,45 @@ export function createProviderWiring(wiring: ProviderWiring) {
     );
   }
 
+  async function relayCatalog(c: Context, handle: string, entry: Handle): Promise<Response> {
+    const state = entry.catalog!;
+    const found = catalogEntry(entry.sessionId, entry.workerId);
+    if (!found || found.entry !== entry || state.pending || state.denied) return errorResponse(403, '中转授权未生效');
+    const initial = await catalogContext(entry);
+    if (!initial) return errorResponse(403, '会话授权已失效');
+    if (state.model !== initial.context.currentModel && !await reconcileSameProvider(entry, initial)) return errorResponse(403, '模型尚未确认');
+    if (state.model === initial.context.currentModel) state.settling = false;
+    const revision = state.revision;
+    const path = new URL(c.req.url);
+    const prefix = `${relayPath}/${handle}/catalog/`;
+    if (!path.pathname.startsWith(prefix) || path.search) return errorResponse(400, '中转路径不合法');
+    const rest = path.pathname.slice(prefix.length);
+    const slash = rest.indexOf('/');
+    const slug = rest.slice(0, slash);
+    const subpath = rest.slice(slash);
+    const selected = parseHubModel(state.model);
+    const registered = state.providers.find((item) => item.slug === slug);
+    if (slash < 1 || !selected || selected.slug !== slug || !registered || !registered.models.some((m) => m.id === selected.modelId)) return errorResponse(403, '模型未获授权');
+    const paths: Record<ProviderProtocol, readonly string[]> = { 'openai-chat': ['/chat/completions'], 'openai-responses': ['/responses'], anthropic: ['/messages', '/v1/messages'] };
+    if (c.req.method !== 'POST' || !paths[registered.protocol].includes(subpath) || !(c.req.header('content-type') ?? '').toLowerCase().includes('application/json')) return errorResponse(400, '不支持的推理请求');
+    let body: Uint8Array;
+    try { body = await readLimited(c.req.raw.body as unknown as AsyncIterable<Uint8Array> | null, limits.maxRequestBytes); }
+    catch (failure) { return errorResponse(failure instanceof PayloadTooLarge ? 413 : 400, '请求体不合法'); }
+    let request: unknown;
+    try { request = JSON.parse(new TextDecoder().decode(body)); } catch { return errorResponse(400, '请求体不是 JSON'); }
+    if (!request || typeof request !== 'object' || Array.isArray(request) || (request as Record<string, unknown>)['model'] !== selected.modelId) return errorResponse(403, '模型未获授权');
+    const resolved = await catalogContext(entry);
+    if (!resolved) return errorResponse(403, '会话授权已失效');
+    const provider = await catalogProvider(entry, registered, resolved.context.principal, resolved.team);
+    if (!provider || !provider.models.some((m) => m.id === selected.modelId)) return errorResponse(403, '模型提供商已失效');
+    const apiKey = await deps.providers.revealKey(provider.id);
+    const freshProvider = await catalogProvider(entry, registered, resolved.context.principal, resolved.team);
+    const freshKey = freshProvider ? await deps.providers.revealKey(freshProvider.id) : null;
+    const finalContext = await catalogContext(entry);
+    if (!apiKey || apiKey !== freshKey || !freshProvider || freshProvider.baseUrl !== provider.baseUrl || !freshProvider.models.some((m) => m.id === selected.modelId) || !finalContext || finalContext.context.currentModel !== state.model || finalContext.team !== resolved.team || !canUseProvider(finalContext.context.principal, freshProvider, finalContext.team).ok || catalogEntry(entry.sessionId, entry.workerId)?.entry !== entry || state.pending || state.denied || state.revision !== revision || state.model !== hubModelId(slug, selected.modelId)) return errorResponse(403, '中转授权已失效');
+    return forwardProvider({ method: 'POST', subpath, headers: { get: (name) => c.req.header(name) ?? null }, body }, { baseUrl: freshProvider.baseUrl, apiKey, protocol: freshProvider.protocol, models: freshProvider.models }, limits, (outcome) => void deps.providers.addUsage(freshProvider.id, { requests: 1, errors: outcome.ok ? 0 : 1, bytesIn: outcome.bytesIn, bytesOut: outcome.bytesOut }, deps.now()).catch(() => undefined));
+  }
+
   /** 派生 / 分叉时核对选的 hub 模型。 */
   async function checkModel(principal: Subject | null, model: string | undefined, taskId: string): Promise<Result<ModelProvider['protocol'] | null, DomainError>> {
     if (!parseHubModel(model)) return ok(null);
@@ -343,14 +585,9 @@ export function createProviderWiring(wiring: ProviderWiring) {
     return checked.ok ? ok(checked.value?.protocol ?? null) : checked;
   }
 
-  /**
-   * 换模型是否要重启进程：只有当「hub 提供商变了」或者「hub 模型 ↔ 原生模型」时。
-   * 同一个 hub 提供商里换模型、或者 agent 自己的原生模型之间互换，都能热改。
-   */
+  /** 只比较模型地址来源；能否热切换由运行时授权和状态另行判断。 */
   function crossesProviders(currentModel: string, nextModel: string): boolean {
-    const before = parseHubModel(currentModel)?.slug ?? null;
-    const after = parseHubModel(nextModel)?.slug ?? null;
-    return before !== after;
+    return !sameModelScope(currentModel, nextModel);
   }
 
   /** 换提供商前校验新模型能不能用（Hub 模型看团队/权限/密钥；原生模型交给运行时）。 */
@@ -360,11 +597,11 @@ export function createProviderWiring(wiring: ProviderWiring) {
     return checked.ok ? ok(true) : checked;
   }
 
-  /** D3 的修正：换提供商要重启进程（`switchSessionModel`），但不再禁止换。 */
+  /** 跨来源切换仍需走安全切换流程。 */
   function optionAllowed(currentModel: string, optionId: string, value: unknown): Result<true, DomainError> {
     if (optionId !== 'model' || typeof value !== 'string') return ok(true);
     if (crossesProviders(currentModel, value)) {
-      return err(invalid('换模型提供商要走切换（会重启会话进程），不能当成普通选项改动'));
+      return err(invalid('跨来源切换请使用安全模型切换入口，不能当成普通选项改动'));
     }
     return ok(true);
   }
@@ -606,7 +843,7 @@ export function createProviderWiring(wiring: ProviderWiring) {
     });
   }
 
-  return { deps, grantFor, relay, revoke, checkModel, optionAllowed, crossesProviders, modelSwitchable, install, probe, testProvider, removeProvider, updateManaged, setKeyManaged, asInput: (input: Record<string, unknown>) => ({ slug: textOf(input['slug']), name: textOf(input['name']), protocol: textOf(input['protocol'], 'openai-chat') as ModelProvider['protocol'], baseUrl: textOf(input['baseUrl']), models: Array.isArray(input['models']) ? (input['models'] as unknown[]).flatMap(asModel) : [], routing: textOf(input['routing'], 'direct') as ProviderRouting, enabled: input['enabled'] !== false }), activeHandles: () => handles.size };
+  return { deps, grantFor, relay, revoke, checkModel, optionAllowed, crossesProviders, modelSwitchable, hotRelayModels, prepareHotRelay, revalidateHotRelay, commitHotRelay, abortHotRelay, install, probe, testProvider, removeProvider, updateManaged, setKeyManaged, asInput: (input: Record<string, unknown>) => ({ slug: textOf(input['slug']), name: textOf(input['name']), protocol: textOf(input['protocol'], 'openai-chat') as ModelProvider['protocol'], baseUrl: textOf(input['baseUrl']), models: Array.isArray(input['models']) ? (input['models'] as unknown[]).flatMap(asModel) : [], routing: textOf(input['routing'], 'direct') as ProviderRouting, enabled: input['enabled'] !== false }), activeHandles: () => handles.size };
 }
 
 export type ProviderWiringApi = ReturnType<typeof createProviderWiring>;
