@@ -29,7 +29,24 @@ export interface BotV2View extends Omit<BotV2ListItem, 'needsYou' | 'chats'> {
 }
 export interface BotV2Doc { readonly path: string; readonly version: number; readonly body: string; readonly updatedBy: string; readonly updatedAt: number }
 export interface BotV2Chat { readonly id: string; readonly botId: string; readonly kind: string; readonly sessionId: string; readonly askerUserId: string | null; readonly origin: string | null; readonly title: string | null; readonly archivedAt: number | null; readonly createdAt: number; readonly updatedAt: number }
-export interface BotV2NeedsYou { readonly kind: 'asker-request'; readonly botId: string; readonly handle: string; readonly id: string; readonly title: string; readonly text: string; readonly at: number }
+export interface BotV2NeedsYou {
+  readonly kind: 'asker-request' | 'item' | 'approval'; readonly botId: string; readonly handle: string; readonly id: string; readonly title: string; readonly text: string; readonly at: number;
+  readonly item?: number; readonly choices?: readonly string[]; readonly chatId?: string | null; readonly sessionId?: string; readonly projectId?: string | null;
+}
+export type BotV2ItemStatus = 'planned' | 'working' | 'waiting' | 'needs_you' | 'done' | 'canceled';
+export interface BotV2Item {
+  readonly uid: string; readonly number: number; readonly title: string; readonly description: string | null; readonly doneMeans: string | null;
+  readonly status: BotV2ItemStatus; readonly waitingOn: string | null; readonly question: string | null; readonly choices: readonly string[];
+  readonly chatId: string | null; readonly stale: boolean; readonly snoozedUntil: number | null; readonly createdAt: number; readonly updatedAt: number;
+}
+export interface BotV2ItemDetail extends BotV2Item {
+  readonly events: readonly { id: string; kind: string; actor: string; data: Record<string, unknown>; at: number }[];
+  readonly links: readonly { kind: string; ref: string }[];
+}
+export interface BotV2Work {
+  readonly id: string; readonly projectId: string; readonly taskId: string; readonly sessionId: string; readonly state: string; readonly prUrl: string | null;
+  readonly report: string | null; readonly item: number | null; readonly sessionStatus: string | null; readonly updatedAt: number;
+}
 export interface BotV2Receipt { readonly chatId: string; readonly receipt: { sessionId: string; requestId: string; seq: number; turn: number; deliveryId: string } }
 export interface BotV2CreateInput { handle: string; displayName: string; color?: BotV2Color; purpose?: string; runtime: string; model?: string; homeProjectId: string; homeWorkdirId?: string | null }
 export type BotV2Patch = Partial<{ displayName: string; color: BotV2Color; runtime: string; model: string | null; permissionMode: BotV2PermissionMode | null; paused: boolean; settings: Partial<BotV2Settings>; homeProjectId: string; homeWorkdirId: string | null; firstRun: false }>;
@@ -54,5 +71,11 @@ export const botsV2Api = {
   newHome: (id: string) => post<{ archived: string | null }>(`${b(id)}/chats`, { kind: 'home', fresh: true }),
   events: (id: string, chatId: string, after: number) => call<{ chat: BotV2Chat; entries: JournalEntryDto[] }>(`${b(id)}/chats/${encodeURIComponent(chatId)}/events?after=${after}`),
   send: (id: string, requestId: string, text: string) => post<BotV2Receipt>(`${b(id)}/messages`, { requestId, text }),
-  needsYou: () => call<BotV2NeedsYou[]>('/api/v2/needs-you')
+  needsYou: () => call<BotV2NeedsYou[]>('/api/v2/needs-you'),
+  items: (id: string, status: 'open' | 'all' = 'open') => call<BotV2Item[]>(`${b(id)}/items?status=${status}`),
+  item: (id: string, n: number) => call<BotV2ItemDetail>(`${b(id)}/items/${n}`),
+  updateItem: (id: string, n: number, patch: { status?: BotV2ItemStatus; answer?: string; snoozeDays?: number }) =>
+    call<BotV2ItemDetail>(`${b(id)}/items/${n}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  commentItem: (id: string, n: number, text: string) => post<BotV2ItemDetail>(`${b(id)}/items/${n}/comments`, { text }),
+  work: (id: string) => call<BotV2Work[]>(`${b(id)}/work`)
 };

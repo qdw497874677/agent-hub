@@ -2,6 +2,8 @@ import { invalid, type DomainError } from '../errors.ts';
 import type { ToolContext, ToolDescriptor, ToolProvider } from '../ports/tool-provider.ts';
 import { err, type Result } from '../result.ts';
 import { BOT_DOC_MAX, MEMORY_LINE_MAX } from '../bots/model.ts';
+import { CHOICES_MAX, ITEM_LINK_KINDS, ITEM_STATUSES, ITEM_TEXT_MAX, ITEM_TITLE_MAX } from '../bots/items.ts';
+import { notImplemented } from '../errors.ts';
 
 /**
  * Bot v2 工具（ADR 0040 §4.2）：只签给 bot_chats 里登记的会话（scope 'bot'）。
@@ -14,7 +16,13 @@ export interface BotToolsPort {
   memoryForget(sessionId: string, fact: string, now: number): Promise<Result<unknown, DomainError>>;
   memoryRead(sessionId: string, path: string): Promise<Result<unknown, DomainError>>;
   newChat(sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
+  /** 待办（P2）：op = add | set | done | cancel | comment | link | list | show。 */
+  item?(op: BotItemOp, args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
+  /** 派 worker（P2）：op = start | list | message | stop。 */
+  work?(op: BotWorkOp, args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
 }
+export type BotItemOp = 'add' | 'set' | 'done' | 'cancel' | 'comment' | 'link' | 'list' | 'show';
+export type BotWorkOp = 'start' | 'list' | 'message' | 'stop';
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
@@ -40,8 +48,40 @@ export const BOT_TOOLS: readonly ToolDescriptor[] = [
     description: 'Read MEMORY.md, SOUL.md or memory/<topic>.md.',
     inputSchema: obj({ path: { type: 'string', minLength: 1, maxLength: 100, default: 'MEMORY.md' } })
   },
-  { name: 'bot.new_chat', version: 1, scope: 'bot', perMinute: 5, description: 'End this Home Chat and start a fresh one that re-reads SOUL and MEMORY. Owner turns only.', inputSchema: obj({}) }
+  { name: 'bot.new_chat', version: 1, scope: 'bot', perMinute: 5, description: 'End this Home Chat and start a fresh one that re-reads SOUL and MEMORY. Owner turns only.', inputSchema: obj({}) },
+  ...BOT_ITEM_TOOLS(),
+  ...BOT_WORK_TOOLS()
 ];
+
+function BOT_ITEM_TOOLS(): ToolDescriptor[] {
+  const item = { type: 'integer', minimum: 1, description: 'Item number (#n).' };
+  const status = { type: 'string', enum: [...ITEM_STATUSES] };
+  return [
+    { name: 'bot.item.add', version: 1, scope: 'bot', perMinute: 20, description: 'Create a to-do item for something you promised. Returns its #number.',
+      inputSchema: obj({ title: { type: 'string', minLength: 1, maxLength: ITEM_TITLE_MAX }, description: { type: 'string', maxLength: ITEM_TEXT_MAX }, done_means: { type: 'string', maxLength: 500 }, status }, ['title']) },
+    { name: 'bot.item.set', version: 1, scope: 'bot', perMinute: 30, description: 'Change an item: status (needs_you requires question, optional choices[]; waiting requires waiting_on) or title.',
+      inputSchema: obj({ item, status, title: { type: 'string', maxLength: ITEM_TITLE_MAX }, waiting_on: { type: 'string', maxLength: 300 }, question: { type: 'string', maxLength: ITEM_TEXT_MAX }, choices: { type: 'array', maxItems: CHOICES_MAX, items: { type: 'string', maxLength: 80 } } }, ['item']) },
+    { name: 'bot.item.done', version: 1, scope: 'bot', perMinute: 30, description: 'Mark an item done, with a short conclusion.', inputSchema: obj({ item, note: { type: 'string', maxLength: ITEM_TEXT_MAX } }, ['item']) },
+    { name: 'bot.item.cancel', version: 1, scope: 'bot', perMinute: 30, description: 'Cancel an item, with why.', inputSchema: obj({ item, note: { type: 'string', maxLength: ITEM_TEXT_MAX } }, ['item']) },
+    { name: 'bot.item.comment', version: 1, scope: 'bot', perMinute: 30, description: 'Add a comment (conclusions, frozen heads) to an item.', inputSchema: obj({ item, text: { type: 'string', minLength: 1, maxLength: ITEM_TEXT_MAX } }, ['item', 'text']) },
+    { name: 'bot.item.link', version: 1, scope: 'bot', perMinute: 30, description: 'Link an item to a work id, PR URL, URL or artifact.',
+      inputSchema: obj({ item, kind: { type: 'string', enum: [...ITEM_LINK_KINDS] }, ref: { type: 'string', minLength: 1, maxLength: 500 } }, ['item', 'kind', 'ref']) },
+    { name: 'bot.item.list', version: 1, scope: 'bot', perMinute: 30, description: 'List your items (open by default).', inputSchema: obj({ status: { type: 'string', enum: ['open', 'all', ...ITEM_STATUSES] } }) },
+    { name: 'bot.item.show', version: 1, scope: 'bot', perMinute: 60, description: 'Show one item with its events and links.', inputSchema: obj({ item }, ['item']) }
+  ];
+}
+
+function BOT_WORK_TOOLS(): ToolDescriptor[] {
+  const work = { type: 'string', minLength: 1, maxLength: 80, description: 'Work id from bot.work.start / list.' };
+  return [
+    { name: 'bot.work.start', version: 1, scope: 'bot', perMinute: 4,
+      description: 'Hand code work to a worker session in a granted project: a new task and a temporary git worktree; the worker opens a PR with git.pr and its report comes back to this chat. Check bot.work.list first.',
+      inputSchema: obj({ project: { type: 'string', minLength: 1, maxLength: 120, description: 'Granted project id (see bot.self).' }, spec: { type: 'string', minLength: 1, maxLength: 16000 }, item: { type: 'integer', minimum: 1 }, existing_workdir: { type: 'boolean', description: 'Run in the project long-lived workdir instead of a temporary worktree.' } }, ['project', 'spec']) },
+    { name: 'bot.work.list', version: 1, scope: 'bot', perMinute: 30, description: 'List work you handed out, with state and PR.', inputSchema: obj({}) },
+    { name: 'bot.work.message', version: 1, scope: 'bot', perMinute: 10, description: 'Send follow-up instructions to a worker you started.', inputSchema: obj({ work, text: { type: 'string', minLength: 1, maxLength: 16000 } }, ['work', 'text']) },
+    { name: 'bot.work.stop', version: 1, scope: 'bot', perMinute: 10, description: 'Stop a worker you started.', inputSchema: obj({ work }, ['work']) }
+  ];
+}
 
 const rec = (input: unknown): Record<string, unknown> => (input && typeof input === 'object' && !Array.isArray(input) ? (input as Record<string, unknown>) : {});
 const str = (value: unknown): string | undefined => (typeof value === 'string' && value.trim() !== '' ? value : undefined);
@@ -72,7 +112,9 @@ export function createBotToolProvider(port: BotToolsPort): ToolProvider {
         }
         case 'bot.memory.read': return port.memoryRead(sessionId, str(args.path) ?? 'MEMORY.md');
         case 'bot.new_chat': return port.newChat(sessionId, ctx.now);
-        default: return err(invalid(`未知工具 ${name}`));
+        default:
+          if (name.startsWith('bot.item.')) return port.item ? port.item(name.slice(9) as BotItemOp, args, sessionId, ctx.now) : err(notImplemented('待办'));
+          if (name.startsWith('bot.work.')) return port.work ? port.work(name.slice(9) as BotWorkOp, args, sessionId, ctx.now) : err(notImplemented('派 worker')); return err(invalid(`未知工具 ${name}`));
       }
     }
   };

@@ -43,7 +43,7 @@ export type Route =
   | { readonly page: 'admin'; readonly tab: AdminTab }
   | { readonly page: 'memory'; readonly scope: string | null }
   | { readonly page: 'bots'; readonly projectId: string | null; readonly memberId?: string; readonly section?: 'settings' | 'new' | 'work' }
-  | { readonly page: 'bot'; readonly botId: string | null; readonly chatId?: string; readonly section?: 'new' | 'settings'; readonly settingsTab?: BotSettingsTab }
+  | { readonly page: 'bot'; readonly botId: string | null; readonly chatId?: string; readonly section?: 'new' | 'settings' | 'items'; readonly settingsTab?: BotSettingsTab }
   | { readonly page: 'messages'; readonly projectId: string | null; readonly groupId: string | null }
   | { readonly page: 'observe'; readonly source: string | null; readonly id: string | null }
   | { readonly page: 'project'; readonly projectId: string; readonly view: View; readonly sessionId: string | null; readonly target?: 'messages' | 'timeline'; /** 草稿会话（设计 04）：`#/p/:project/focus/draft/:taskId`，发第一句时才建会话 */ readonly draftTaskId?: string };

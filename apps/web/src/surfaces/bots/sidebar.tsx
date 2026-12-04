@@ -42,7 +42,7 @@ export function BotsSidebarSection({ onNavigate }: { onNavigate?: () => void }) 
             </a>
             {open && bot.canAsk ? (
               <div className="ml-[18px] border-l border-hair pl-1.5">
-                {bot.needsYou > 0 ? <a href={formatRoute({ page: 'bot', botId: bot.botId, section: 'settings', settingsTab: 'askers' })} onClick={onNavigate} className={`${rowBase} text-secondary`}>
+                {bot.needsYou > 0 ? <a href={formatRoute({ page: 'bot', botId: bot.botId, section: 'items' })} onClick={onNavigate} data-testid="sidebar-bot-needs-row" className={`${rowBase} text-secondary`}>
                   <span className="size-1.5 shrink-0 rounded-full bg-[#d98a1c]" /><span className="min-w-0 flex-1 truncate">等你</span><span className="text-meta tabular-nums text-tertiary">{bot.needsYou}</span></a> : null}
                 <a href={formatRoute({ page: 'bot', botId: bot.botId })} onClick={onNavigate} aria-current={!activeChat || activeChat === home?.id ? 'page' : undefined} className={`${rowBase} text-secondary aria-[current=page]:bg-selected aria-[current=page]:text-primary`}>
                   <Icon name="home" size={13} className="shrink-0 text-tertiary" /><span className="min-w-0 flex-1 truncate">Home</span>

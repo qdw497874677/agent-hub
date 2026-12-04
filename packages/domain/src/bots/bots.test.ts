@@ -66,3 +66,20 @@ test('文档路径白名单与按轮规则', () => {
   assert.ok(canStartNewChat({ kind: 'home', byOwner: true, firstRun: false }));
   assert.ok(!canStartNewChat({ kind: 'home', byOwner: false, firstRun: false }));
 });
+
+test('待办：needs_you 要问题、waiting 要写在等什么、终态不能改；搁置；PR 链接；分支名', async () => {
+  const { applyItemPatch, isStaleItem, extractPrUrl, workBranch } = await import('./items.ts');
+  const item = { uid: 'u', botId: 'b', number: 3, title: '修 CI', description: null, doneMeans: null, status: 'working' as const, assignee: 'bot', chatId: null, waitingOn: null, question: null, choices: [], snoozedUntil: null, createdAt: 0, updatedAt: 0 };
+  assert.equal(applyItemPatch(item, { status: 'needs_you' }, 1).ok, false);
+  const asked = applyItemPatch(item, { status: 'needs_you', question: '合并吗？', choices: ['合并', '再等等'] }, 1);
+  assert.ok(asked.ok && asked.item.choices.length === 2);
+  assert.equal(applyItemPatch(item, { status: 'waiting' }, 1).ok, false);
+  const done = applyItemPatch(item, { status: 'done' }, 1);
+  assert.ok(done.ok && done.item.question === null);
+  assert.equal(applyItemPatch(done.ok ? done.item : item, { status: 'working' }, 2).ok, false);
+  const day = 86_400_000;
+  assert.equal(isStaleItem({ ...item, updatedAt: 0 }, 5, 6 * day), true);
+  assert.equal(isStaleItem({ ...item, status: 'planned', updatedAt: 0 }, 5, 6 * day), false);
+  assert.equal(extractPrUrl('开好了 https://github.com/o/r/pull/12 。'), 'https://github.com/o/r/pull/12');
+  assert.equal(workBranch('ci', 4, 'Fix flaky 测试\nmore'), 'bot/ci/4-fix-flaky');
+});

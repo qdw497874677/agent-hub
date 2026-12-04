@@ -119,7 +119,7 @@ import { createBotConversationService } from './bot-conversation.ts';
 import { createBotWorkService } from './bot-work.ts';
 import { createSqliteBotWork, createSqliteModelFavorites, migrateBotsToV2 } from '@agent-hub/storage-sqlite';
 import { createBotsV2Service, type BotsV2Service } from './bots/service.ts';
-import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG } from '@agent-hub/domain';
+import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG, type BotToolsPort } from '@agent-hub/domain';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
 import { createModelResume } from './model-resume.ts';
@@ -1064,14 +1064,13 @@ toolGateway = wireTools({
       return cap && botsV2?.isBound(session.id) ? [...cap, BOT_TOOL_SCOPE] : cap;
     }
     : projectSessionGrant.toolScopeCap,
-  ...(botsV2Enabled ? { botTools: createBotToolProvider({
-    self: (...a) => botsV2!.tools.self(...a),
-    soulUpdate: (...a) => botsV2!.tools.soulUpdate(...a),
-    memoryAdd: (...a) => botsV2!.tools.memoryAdd(...a),
-    memoryForget: (...a) => botsV2!.tools.memoryForget(...a),
-    memoryRead: (...a) => botsV2!.tools.memoryRead(...a),
-    newChat: (...a) => botsV2!.tools.newChat(...a)
-  }) } : {})
+  // 懒转发：botsV2 在工具装配之后才建；每次调用时再取，后续阶段加的工具方法也自动跟上。
+  ...(botsV2Enabled ? { botTools: createBotToolProvider(new Proxy({} as BotToolsPort, {
+    get: (_target, key) => {
+      const fn = botsV2 ? (botsV2.tools as unknown as Record<string | symbol, unknown>)[key] : undefined;
+      return typeof fn === 'function' ? (...a: unknown[]) => (fn as (...x: unknown[]) => unknown).apply(botsV2!.tools, a) : undefined;
+    }
+  })) } : {})
 });
 // ADR 0016 迁移：老资产记到 hub 管理员名下（全局 / 项目级，已发布）；幂等，重启不重复。
 {
@@ -1662,7 +1661,14 @@ const botDeps = {
   contextSettings: store.contextSettings,
   detach: (actor: Parameters<typeof groupChat.detachAgent>[0], projectId: Parameters<typeof groupChat.detachAgent>[1], name: string) => groupChat.detachAgent(actor, projectId, name)
 };
-if (botsV2Enabled) botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access });
+if (botsV2Enabled) {
+  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db) });
+  // P2：worker 回合结束 → 报告回到派活的 chat。
+  const v2 = botsV2;
+  hub.stream.subscribe((frame) => {
+    if (frame.event?.kind === 'ended') void v2.onEnded(frame.sessionId, frame.seq, frame.event.outcome).catch((error: unknown) => log(`Bot worker 报告失败：${String(error)}`));
+  });
+}
 // 隔离探测只能在不运行本机 Agent 的 Hub 上显式启用。旧的 Worker Git 路径不认识专用密钥名。
 const projectGitProbe = await setupProjectGitProbe({
   readEnv,

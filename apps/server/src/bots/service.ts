@@ -9,6 +9,8 @@ import {
 } from '@agent-hub/domain';
 import { migrateBotsToV2, type SqliteStore } from '@agent-hub/storage-sqlite';
 import { loadActor } from '../role-session.ts';
+import { homedir } from 'node:os';
+import { createBotItemsService, type BotsCore, type PendingRecords } from './items.ts';
 
 type R<T> = Result<T, DomainError>;
 type Store = Pick<SqliteStore, 'botsV2' | 'users' | 'access' | 'bots'>;
@@ -33,7 +35,7 @@ export interface PatchBotInput {
  * Bot v2 服务（ADR 0040）：建 / 改 / 删、SOUL 与记忆、谁能问、Home Chat 受理、投递闸门、bot 工具。
  * 唯一的写入口：Home Chat 不走通用 prompt 路由（botDirect.isBound 会拒）。
  */
-export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDeps) {
+export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDeps, extras: { pending?: PendingRecords; home?: () => string } = {}) {
   const v2 = store.botsV2;
   const now = () => deps.now();
   const actorFor = (userId: string) => loadActor(store.users, store.access, userId, 'bots-v2');
@@ -241,8 +243,39 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
     return err(changed());
   }
 
+  /** 往已有 chat 里排一条（主人回答 / worker 报告）。和 admit 同一把锁、同一个事务。 */
+  async function postToChat(chat: BotChat, input: Parameters<BotsCore['post']>[1]): Promise<R<unknown>> {
+    if (!REQUEST_ID.test(input.requestId)) return err(invalid('requestId 不合法'));
+    for (let i = 0; i < ADMIT_ATTEMPTS; i++) {
+      const out = await deps.queue.run(chat.sessionId, async (): Promise<R<unknown> | null> => {
+        const version = v2.version();
+        const current = await v2.chat(chat.id);
+        if (!current || current.archivedAt !== null) return err(conflict('这条对话已归档'));
+        const prior = v2.original(chat.sessionId, input.requestId);
+        if (prior) return ok({ chatId: chat.id, receipt: prior.receipt, replay: true });
+        const event = { kind: 'prompt' as const, text: input.text, promptActor: input.promptActor, clientMessageId: input.requestId, author: input.author };
+        const result = v2.admit({ version, chat: current, candidate: null, event: event as never, deliveryText: input.text, requestId: input.requestId, deliveryId: `dlv_${newId()}`, authorUserId: input.authorUserId, now: now() });
+        if (result.kind === 'changed') return null;
+        if (result.kind === 'conflict') return err(reused());
+        if (result.kind === 'accepted') deps.stream.publish({ sessionId: chat.sessionId as never, seq: result.receipt.seq as Session['lastSeq'], event: result.event, status: result.status });
+        return ok({ chatId: chat.id, receipt: result.receipt });
+      });
+      if (out) return out;
+    }
+    return err(changed());
+  }
+  const core: BotsCore = {
+    turnOf, actorFor, visible: (a, id) => visible(a, id), profilesOf: (teamId) => v2.profilesByTeam(teamId),
+    chat: (id) => v2.chat(id), chats: (botId) => v2.chats(botId, false), post: postToChat, home: extras.home ?? homedir
+  };
+  const itemsSvc = createBotItemsService(deps as unknown as Deps, v2.items, core, extras.pending ?? null);
+  tools.item = itemsSvc.toolItem;
+  tools.work = itemsSvc.toolWork;
+
   return {
     tools,
+    items: itemsSvc,
+    onEnded: (sessionId: string, seq: number, outcome: string) => itemsSvc.onEnded(sessionId, seq, outcome),
     async list(actor: Principal | null) {
       if (!actor || actor.via) return err(forbidden('要以账号身份使用 Bot'));
       // flag 打开期间经旧入口新建的 Bot 也补上档案（幂等，只插缺的）。
@@ -253,7 +286,7 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
       for (const profile of await v2.profilesByTeam(teamId)) {
         const askers = await v2.askers(profile.botId);
         const decision = decideAsk(profile, askers, { kind: 'user', userId: actor.user.id, teamId }, true);
-        const pending = profile.ownerUserId === actor.user.id ? (await v2.askerRequests(profile.botId, true)).length : 0;
+        const pending = profile.ownerUserId === actor.user.id ? (await v2.askerRequests(profile.botId, true)).length + v2.items.list(profile.botId, ['needs_you'], 50).length : 0;
         out.push({ botId: profile.botId, handle: profile.handle, displayName: profile.displayName, avatar: profile.avatar, ownerUserId: profile.ownerUserId,
           isOwner: profile.ownerUserId === actor.user.id, canAsk: decision.allow, paused: profile.paused, firstRun: profile.firstRun, needsYou: pending,
           chats: decision.allow ? (await v2.chats(profile.botId, false)).filter((c) => profile.ownerUserId === actor.user.id || c.askerUserId === actor.user.id).map((c) => ({ id: c.id, kind: c.kind, title: c.title, updatedAt: c.updatedAt })) : [] });
@@ -335,6 +368,7 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
       const removed = await removeBotUseCase(botDeps, actor, botId);
       if (!removed.ok) return removed;
       await v2.removeProfile(botId);
+      itemsSvc.removeBot(botId);
       return ok({ removed: botId });
     },
     async doc(actor: Principal | null, botId: string, path: string) {
@@ -447,7 +481,8 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
         if (profile.ownerUserId !== actor.user.id) continue;
         for (const r of await v2.askerRequests(profile.botId, true)) out.push({ kind: 'asker-request', botId: profile.botId, handle: profile.handle, id: r.id, title: `${r.label} 想问 @${profile.handle}`, text: r.text, at: r.createdAt });
       }
-      return ok(out.sort((a, b) => b.at - a.at));
+      const merged: { kind: string; botId: string; at: number }[] = [...out, ...(await itemsSvc.needsYou(actor, actor.user.teamId ?? ''))];
+      return ok(merged.sort((a, b) => b.at - a.at));
     },
     /** 投递闸门：主人还在、没暂停、作者仍在名单里、名单里有别人时运行时必须能审批。 */
     isBound: (sessionId: string) => !!v2.chatBySessionSync(sessionId),

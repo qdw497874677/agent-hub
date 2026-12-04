@@ -8,6 +8,7 @@ import { toSession } from '../mappers.ts';
 import { inTransaction } from '../tx.ts';
 import { admittedPrompt } from '../admitted-prompt.ts';
 import { BOTS_V2_SCHEMA } from './schema.ts';
+import { createBotItemsStore } from './items.ts';
 
 type Row = Record<string, unknown>;
 const s = (v: unknown) => (v === null || v === undefined ? null : String(v));
@@ -145,6 +146,8 @@ export function createBotsV2Store(db: DatabaseSync, saveSession: (s: Session) =>
       });
     },
     putDocSync,
+    /** P2：待办和派出去的活。 */
+    items: createBotItemsStore(db),
     db
   };
 }
