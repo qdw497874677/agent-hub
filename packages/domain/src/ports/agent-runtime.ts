@@ -88,6 +88,10 @@ export interface RuntimeSession {
    * 不认识 / 已收尾的 id 返回 invalid。超时当拒绝由运行时侧自己计时（见 createApprovalGate）。
    */
   respondApproval?(id: string, decision: 'allow' | 'deny', author?: { readonly id: string; readonly name: string }): Promise<Result<void, DomainError>>;
+  /** Exact active delivery owning this pending approval, only with native runtime proof. */
+  approvalDeliveryId?(approvalId: string): string | null;
+  inspectThreadSteer?(deliveryId:string,model:string):boolean;
+  steerThreadTurn?(deliveryId:string,model:string,messageId:string,text:string):Promise<'accepted'|'not_sent'|'unknown'>;
 }
 
 /** A branch start is authoritative only when its agent reference is proven. */

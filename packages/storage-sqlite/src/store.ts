@@ -2,6 +2,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { upsertSql } from './upsert.ts';
 import { inTransaction } from './tx.ts';
 import { createBotConversations } from './bot-conversations.ts';
+import { createThreadLaunch } from './thread-launch.ts';
+import { createSqliteThreadDispatch } from './thread-dispatch.ts';
+import { createSqliteThreadEvents } from './thread-events.ts';
 import type {
   Artifact,
   CanvasLayout,
@@ -67,6 +70,9 @@ import type { RepositorySet } from './mappers.ts';
 
 export interface SqliteStore extends RepositorySet {
   readonly botConversations: ReturnType<typeof createBotConversations>;
+  readonly threadLaunch: ReturnType<typeof createThreadLaunch>;
+  readonly threadDispatch: ReturnType<typeof createSqliteThreadDispatch>;
+  readonly threadEvents: ReturnType<typeof createSqliteThreadEvents>;
   readonly plannedWorktrees: import('@agent-hub/domain').PlannedWorktreeStore;
   readonly workdirTerminals: import('@agent-hub/domain').WorkdirTerminalStore;
   readonly workdirSafety: import('@agent-hub/domain').WorkdirSafety;
@@ -685,6 +691,9 @@ export function openSqliteStore(file: string): SqliteStore {
     agentProfiles: createSqliteAgentProfiles(db),
     bots: createSqliteBotRepository(db),
     botConversations: createBotConversations(db, saveSession),
+    threadLaunch: createThreadLaunch(db, saveSession),
+    threadDispatch: createSqliteThreadDispatch(db, saveSession),
+    threadEvents: createSqliteThreadEvents(db),
     workerAgents: createSqliteWorkerAgents(db),
     search: createSearch(db),
     metadataSearch: createMetadataSearch(db),

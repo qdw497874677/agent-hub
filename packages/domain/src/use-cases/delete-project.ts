@@ -14,6 +14,7 @@ import { authorizeProject, projectAsResource } from './authorization.ts';
 import { can } from '../access.ts';
 
 export interface DeleteProjectDeps extends Pick<Deps, 'projects' | 'sessions' | 'now' | 'access'> {
+  readonly threadWriter?: Pick<NonNullable<Deps['threadWriter']>, 'ownsProject'>;
   readonly workdirSafety?: Deps['workdirSafety'];
   readonly toolGrants: Pick<ToolGrantRepository, 'revokeSession'>;
   readonly audit: AuditLog;
@@ -60,6 +61,8 @@ export async function deleteProjectUseCase(
   if (!allowed.ok) return allowed;
   const project = allowed.value;
   if (command.confirmName !== project.name) return err(invalid('输入的项目名不对'));
+  // The legacy task/session sweep does not own taskless Thread executions.
+  if (deps.threadWriter?.ownsProject(project.id)) return err(conflict('项目还有对话，不能通过旧入口删除'));
   const sessions = await deps.sessions.listByProject(project.id);
   const running = sessions.filter(isBusy);
   if (running.length > 0) return err(conflict(`还有 ${running.length} 个会话在运行，先停止再删除`));
@@ -102,6 +105,7 @@ export async function purgeProjectUseCase(
   const allowed = await authorizeProject(deps.access, who.value, await deps.projects.byId(command.projectId), 'project.purge');
   if (!allowed.ok) return allowed;
   if (command.confirmName !== allowed.value.name) return err(invalid('输入的项目名不对'));
+  if (deps.threadWriter?.ownsProject(command.projectId)) return err(conflict('项目还有对话，不能通过旧入口彻底删除'));
   await deps.projects.remove(allowed.value.id);
   await record(deps, who.value, 'project.purge', allowed.value, '彻底删除；工作空间的目录都保留');
   return ok(allowed.value);

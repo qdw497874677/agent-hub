@@ -87,6 +87,19 @@ async function world(overrides: Parameters<typeof inMemoryDeps>[0] = {}) {
 
 type World = Awaited<ReturnType<typeof world>>;
 
+test('真人 Thread 拒绝旧 prompt 入口，在写 journal 或派发前返回', async () => {
+  const w = await world();
+  const session = (await w.deps.sessions.byId(w.sid))!;
+  const deps = { ...w.deps, threadWriter: {
+    isBound: (id: string) => id === w.sid,
+    ownsProject: () => true, allowDelivery: async () => ok(undefined)
+  } };
+  const result = await promptSessionUseCase(deps, { sessionId: w.sid, text: '不能双写' });
+  assert.equal(!result.ok && result.error.code, 'conflict');
+  assert.equal((await deps.sessions.byId(w.sid))!.lastSeq, session.lastSeq);
+  assert.deepEqual(await deps.deliveries.pendingFor(w.sid), []);
+});
+
 test('human admission honors atomic send decision and does not attempt a follower', async () => {
   const w = await world({ queue: serialQueue() });
   const session = (await w.deps.sessions.byId(w.sid))!;

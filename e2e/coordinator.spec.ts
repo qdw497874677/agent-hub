@@ -128,7 +128,7 @@ test('专注页：标题是「主会话」，缺任务的动作禁用并说清�
   await page.getByTestId('session-more-actions').click();
   const side = page.getByTestId('session-side-open');
   await expect(side).toBeDisabled();
-  await expect(side).toContainText('先派工到任务');
+  await expect(side).toContainText('暂不能开侧聊');
   await page.keyboard.press('Escape');
 
   // 派生要落在任务上：没有任务的会话不提供「发完再开一条」

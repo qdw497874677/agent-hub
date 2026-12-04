@@ -1,0 +1,87 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { Hono } from 'hono';
+import { asAgentId, createAccessPolicy, createProject, newWorkspace, ok, seedAccount, type AgentDescriptor, type DomainError, type Result } from '@agent-hub/domain';
+import { inMemoryAccounts, inMemoryDeps } from '@agent-hub/domain/testing';
+import { openSqliteStore, createSqliteThreadDrafts, createSqliteThreadOrganization, createSqliteThreadTurns } from '@agent-hub/storage-sqlite';
+import { createSessionQueue } from './session-queue.ts';
+import { createThreadLaunchService } from './thread-launch.ts';
+import { createThreadOrganizationService } from './thread-organization.ts';
+import { installThreadOrganizationRoutes } from './thread-organization-routes.ts';
+import { installAuth } from './auth.ts';
+import { createRequestGuard } from './request-guard.ts';
+
+function value<T>(r:Result<T,DomainError>):T {assert.ok(r.ok,JSON.stringify(r));return r.value;}
+
+test('private organization honors original access and only changes personal metadata',async t=>{
+  const accounts=inMemoryAccounts(Date.now);
+  await seedAccount(accounts,{email:'a@example.test',password:'a password long',role:'owner',displayName:'Alice'});
+  await seedAccount(accounts,{email:'b@example.test',password:'a password long',role:'viewer',displayName:'Bob'});
+  const a=(await accounts.users.byEmail('a@example.test'))!,b=(await accounts.users.byEmail('b@example.test'))!;
+  const dir=mkdtempSync(join(tmpdir(),'thread-org-')),store=openSqliteStore(join(dir,'hub.db'));
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  await store.users.save(a);await store.users.save({...b,teamId:a.teamId});
+  const project=value(createProject({name:'p',now:1,teamId:a.teamId,createdBy:a.id}));await store.projects.save(project);
+  const ws=value(newWorkspace({projectId:project.id,workerId:'w1',path:join(dir,'work'),kind:'long_lived',source:'linked',now:1}));await store.workspaces.save(ws);
+  const w=inMemoryDeps();w.agents.push({id:asAgentId('fake'),label:'Fake',models:['m1'],defaultModel:'m1',options:[],capabilities:{prompt:{state:'available'}} as AgentDescriptor['capabilities']});
+  w.workers.push({workerId:'w1',label:'one',origin:'remote',state:'online',agentIds:['fake'],agentModels:[{agentId:'fake',models:['m1'],defaultModel:'m1',readiness:{state:'ready'}}]});
+  const access=createAccessPolicy({users:store.users,settings:store.settings,enrollment:store.enrollment,gateway:w.deps.gateway});
+  const deps={...w.deps,projects:store.projects,sessions:store.sessions,workspaces:store.workspaces,tasks:store.tasks,access,queue:createSessionQueue(),now:Date.now};
+  const launch=createThreadLaunchService(deps,store,async()=>ok(null)),records=createSqliteThreadTurns(store.db),org=createSqliteThreadOrganization(store.db);
+  const body={projectId:project.id,workspaceId:ws.id,workerId:'w1',agentId:'fake',model:'m1',options:{},text:'first',attachmentIds:[]};
+  createSqliteThreadDrafts(store.db).put(a.id,'draft',0,body);
+  const principal={user:a,loginId:'login' as never};
+  const thread=value(await launch.launch(principal,{...body,draftId:'draft',commandId:'first',revision:1})).receipt.threadId;
+  const service=createThreadOrganizationService(deps,store,records,org),app=new Hono();
+  app.use('/api/me/thread-organization*',async(c,next)=>{c.header('cache-control','no-store');await next();});
+  const guard=createRequestGuard(['hub']);
+  app.use('/api/*',async(c,next)=>{if(c.req.method!=='GET'&&!guard.originAllowed(c.req.header('origin'),new URL(c.req.url).host))return c.json({error:'origin'},403);await next();});
+  const {principalOf}=installAuth(app,{accounts});installThreadOrganizationRoutes(app,service,principalOf);
+  function client(){const jar=new Map<string,string>();return async(path:string,method='GET',data?:unknown,csrf=true,origin?:string)=>{
+    const headers:Record<string,string>={'content-type':'application/json'};
+    if(jar.size)headers.cookie=[...jar].map(([k,v])=>`${k}=${v}`).join('; ');
+    if(csrf&&jar.has('hub_csrf'))headers['x-hub-csrf']=jar.get('hub_csrf')!;
+    if(origin)headers.origin=origin;
+    const res=await app.request(`http://hub${path}`,{method,headers,...(data===undefined?{}:{body:JSON.stringify(data)})});
+    for(const c of res.headers.getSetCookie()){const [k,v]=c.split(';')[0]!.split('=');if(v)jar.set(k!,v);else jar.delete(k!);}
+    return {status:res.status,cache:res.headers.get('cache-control'),body:await res.json() as any};
+  };}
+  const one=client(),two=client(),other=client(),anonymous=client();
+  const base='/api/me/thread-organization',path=`${base}/${thread}`,list=`${base}?projectId=${project.id}`;
+  assert.equal((await anonymous(path)).status,401);assert.equal((await anonymous(path)).cache,'no-store');
+  for(const [c,email] of [[one,'a@example.test'],[two,'a@example.test'],[other,'b@example.test']] as const)assert.equal((await c('/api/auth/login','POST',{email,password:'a password long'})).status,200);
+  const before=store.db.prepare('SELECT * FROM sessions').all(),turns=store.db.prepare('SELECT * FROM human_thread_turns').all(),deliveries=store.db.prepare('SELECT * FROM message_delivery').all();
+  assert.deepEqual((await one(list)).body.threads.map((x:any)=>x.threadId),[thread]);
+  assert.equal((await one(path,'PUT',{title:'Mine',pinned:true,archived:false},false)).status,403);
+  assert.equal((await one(path,'PUT',{title:'Mine',pinned:true,archived:false},true,'http://evil.test')).status,403);
+  assert.equal((await one(path,'PUT',{title:'Mine',pinned:true,archived:false})).status,200);
+  assert.equal((await two(path)).body.organization.title,'Mine');
+  assert.equal((await other(path)).body.organization.title,null);
+  assert.equal((await other(path,'PUT',{title:'Other',pinned:false,archived:false})).status,200);
+  assert.equal((await two(path)).body.organization.title,'Mine');
+  const aliceRow=(await one(list)).body.threads[0],bobRow=(await other(list)).body.threads[0];
+  assert.equal(aliceRow.title,'Mine');assert.equal(bobRow.title,'Other');
+  assert.equal(aliceRow.canonicalTitle,'first');assert.equal(bobRow.canonicalTitle,'first');
+  assert.equal((await one(path,'PUT',{title:'Mine',pinned:true,archived:true})).status,200);
+  assert.deepEqual((await one(list)).body.threads,[]);
+  assert.equal((await one(`${list}&archived=1`)).body.threads[0].threadId,thread);
+  assert.equal((await other(list)).body.threads.length,1);
+  assert.equal((await one(path,'PUT',{title:null,pinned:false,archived:false})).status,200);
+  assert.equal((await one(list)).body.threads.length,1);
+  assert.equal((await one(path,'PUT',{title:'x'.repeat(121),pinned:false,archived:false})).status,400);
+  assert.equal((await one(path,'PUT',{title:null,pinned:false,archived:false,userId:b.id})).status,400);
+  assert.equal((await one(`${base}/missing`)).status,403);
+  assert.equal((await one(`${base}/missing`,'PUT',{title:'x',pinned:false,archived:false})).status,403);
+  store.db.prepare('UPDATE sessions SET origin_project_id=?').run('wrong-project');
+  assert.deepEqual((await one(list)).body.threads,[]);assert.equal((await one(path)).status,403);
+  store.db.prepare('UPDATE sessions SET origin_project_id=?').run(project.id);
+  store.db.prepare('DELETE FROM human_thread_launch_receipts WHERE thread_id=?').run(thread);
+  assert.equal((await one(path)).status,403);assert.deepEqual((await one(list)).body.threads,[]);
+  assert.deepEqual(store.db.prepare('SELECT * FROM sessions').all(),before);assert.deepEqual(store.db.prepare('SELECT * FROM human_thread_turns').all(),turns);assert.deepEqual(store.db.prepare('SELECT * FROM message_delivery').all(),deliveries);
+  await store.users.save({...b,disabledAt:Date.now()});
+  assert.equal((await other(path)).status,403);
+  assert.equal((await one('/api/auth/logout','POST')).status,200);assert.equal((await one(path)).status,401);
+});

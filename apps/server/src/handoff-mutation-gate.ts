@@ -7,7 +7,7 @@ import { fail } from './http-error.ts';
  * Install after authentication and access checks, before the matching routes. */
 export function installHandoffMutationGate(app: Hono<any>, deps: Deps, prefix: '/api' | '/openapi/v1', subjectOf: (c: Context) => Subject | null): void {
   app.use(`${prefix}/*`, async (c, next) => {
-    if ((!deps.agentHandoffs && !deps.modelResumes) || ['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) return next();
+    if ((!deps.agentHandoffs && !deps.modelResumes && !deps.threadWriter) || ['GET', 'HEAD', 'OPTIONS'].includes(c.req.method)) return next();
     const path = c.req.path;
     const root = `${prefix}/sessions`;
     const ids: string[] = [];
@@ -37,6 +37,12 @@ export function installHandoffMutationGate(app: Hono<any>, deps: Deps, prefix: '
     }
     for (const id of new Set(ids)) {
       try {
+        if (deps.threadWriter?.isBound(id)) {
+          const session = await deps.sessions.byId(id as Parameters<typeof deps.sessions.byId>[0]);
+          const allowed = await authorizeSession(deps.access, subjectOf(c), session ? await projectOfSessionOrigin(deps, session) : null, session, 'session.read');
+          if (!allowed.ok) return fail(c, allowed.error);
+          return fail(c, conflict('请从对话操作，不能直接更改执行段'));
+        }
         if (await deps.modelResumes?.byId(id)) {
           const session = await deps.sessions.byId(id as Parameters<typeof deps.sessions.byId>[0]);
           const allowed = await authorizeSession(deps.access, subjectOf(c), session ? await projectOfSessionOrigin(deps, session) : null, session, 'session.read');
@@ -58,14 +64,14 @@ export function installHandoffMutationGate(app: Hono<any>, deps: Deps, prefix: '
     }
     // These routes have their own handoff-specific gates, but none may mutate a
     // quarantined model resume. The dedicated recovery endpoint is the exception.
-    if (route.length >= 2 && route[1] !== 'model-switch' && !ids.includes(decode(route[0]!))) {
+    if (route.length >= 2 && !ids.includes(decode(route[0]!))) {
       const id = decode(route[0]!);
       try {
-        if (await deps.modelResumes?.byId(id)) {
+        if (deps.threadWriter?.isBound(id) || (route[1] !== 'model-switch' && await deps.modelResumes?.byId(id))) {
           const session = await deps.sessions.byId(id as Parameters<typeof deps.sessions.byId>[0]);
           const allowed = await authorizeSession(deps.access, subjectOf(c), session ? await projectOfSessionOrigin(deps, session) : null, session, 'session.read');
           if (!allowed.ok) return fail(c, allowed.error);
-          return fail(c, conflict('模型重启尚未确认，请先恢复原模型'));
+          return fail(c, conflict(deps.threadWriter?.isBound(id) ? '请从对话操作，不能直接更改执行段' : '模型重启尚未确认，请先恢复原模型'));
         }
       } catch { return fail(c, conflict('无法确认模型重启状态')); }
     }

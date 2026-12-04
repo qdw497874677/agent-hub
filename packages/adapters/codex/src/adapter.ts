@@ -1,4 +1,5 @@
 import type { RuntimeAdapter } from '@agent-hub/domain';
+import { execProbe } from '@agent-hub/node-kit';
 import { createCodexRuntime } from './codex-runtime.ts';
 import { discoverCodexModels } from './discover-models.ts';
 import { codexReadiness } from './readiness.ts';
@@ -13,10 +14,16 @@ export function codexAdapter(): RuntimeAdapter {
     async prepare(ctx) {
       const codex = ctx.command('codex', 'CODEX_COMMAND', 'codex');
       const catalog = await discoverCodexModels(codex.command);
+      // Queue remains available on every version. Mid-turn steering has a
+      // protocol and acceptance receipt verified against this native release.
+      const steerVersion = ctx.env.WORKER_CODEX_STEER === '1' ?
+        await execProbe(codex.command,['--version'],5_000) : null;
+      const enableThreadSteer = steerVersion?.kind === 'ok' && steerVersion.stdout.trim() === 'codex-cli 0.168.0';
       return [
         {
           runtime: createCodexRuntime({
             command: codex.command,
+            enableThreadSteer,
             models: catalog.models,
             defaultModel: catalog.defaultModel,
             defaultEffort: catalog.defaultEffort,

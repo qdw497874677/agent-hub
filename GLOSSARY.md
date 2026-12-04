@@ -11,11 +11,14 @@
 它是**工作型会话**的来源：一个 Task 可以派生多个 Session；群角色与 bot 的常驻会话不属于任务（见「容器会话」）。
 _Avoid_: 任务单、Ticket、Issue、Job
 
-**Session**：
+**Thread（真人对话）**：
+用户在同一地址持续谈论的一个话题。按 [ADR 0040](docs/adr/0040-human-thread-and-execution.md) 逐步引入；不同话题可以使用同一份代码，同一话题也可以依次交给不同 Agent。私人草稿不是 Thread；只有首条消息被 Hub 受理才创建正式对话。不是 Codex 原生 thread 或群聊 `GroupThread`。
+
+**Session**（旧工作台的会话；在 Thread 模型中是执行段的载体）：
 一次持续的对话，承载消息、工具调用、审批、停止与产出。
 它**可以**属于一个 Task（工作），也可以不属于（容器会话：群角色、bot 私聊）。
 Session 是可恢复的：关闭客户端后重新打开，历史与运行状态仍在。
-_Avoid_: 会话（作动词时含糊）、Chat、Conversation、Thread
+_Avoid_: 把执行段等同于跨 Agent 的真人话题，或用“就绪”代替投递已完成。
 
 **Agent（智能体）**：
 上位词：运行时（Runtime）+ 模型 + 选项构成的执行者。按**职责**分两类（ADR 0037）：

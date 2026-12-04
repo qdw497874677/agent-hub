@@ -24,6 +24,14 @@ function principal(id: string, role: 'owner' | 'admin' | 'member' | 'viewer'): P
 
 const actor = principal('u1', 'member');
 
+test('真人 Thread 的执行段不能从旧删除入口清理', async () => {
+  const w = await world();
+  const deps = { ...w.deps, threadWriter: { isBound: (id: string) => id === w.session.id } };
+  const r = await deleteSessionUseCase(deps, actor, w.session.id, { removeWorktree: true });
+  assert.equal(!r.ok && r.error.code, 'conflict');
+  assert.ok(await w.deps.sessions.byId(w.session.id));
+});
+
 async function world(options: { status?: 'running' | 'stopped'; lastSeq?: number; createdBy?: string; projectCreatedBy?: string; teamId?: string } = {}) {
   const { deps } = inMemoryDeps({ access: policy });
   const project = createProject({ name: 'demo', now: 1, teamId: options.teamId ?? 't1', createdBy: options.projectCreatedBy ?? 'u1' });

@@ -89,6 +89,21 @@ test('从没发过话、只是挂着 running 的会话不挡删除', async () =>
   assert.ok((await w.deps.projects.byId(w.project.id))?.deletedAt);
 });
 
+test('旧项目清理不能跳过真人 Thread 的执行归属或遗留外键', async () => {
+  const w = await world();
+  const deps = { ...w.deps, threadWriter: { ownsProject: (id: string) => id === w.project.id } };
+  const cmd = { projectId: w.project.id, confirmName: 'demo' };
+  const trash = await deleteProjectUseCase(deps, actor, cmd);
+  assert.equal(!trash.ok && trash.error.code, 'conflict');
+  assert.equal((await deps.projects.byId(cmd.projectId))?.deletedAt, null);
+  await deps.projects.save({ ...w.project, deletedAt: 4 });
+  const purge = await purgeProjectUseCase(deps, actor, cmd);
+  assert.equal(!purge.ok && purge.error.code, 'conflict');
+  assert.equal((await deps.projects.byId(cmd.projectId))?.deletedAt, 4);
+  assert.deepEqual(w.revoked, []);
+  assert.deepEqual(w.audit, []);
+});
+
 test('回收站：还原后回到列表；彻底删除要再输一次名字，之后真没了', async () => {
   const w = await world();
   assert.ok((await deleteProjectUseCase(w.deps, actor, { projectId: w.project.id, confirmName: 'demo' })).ok);

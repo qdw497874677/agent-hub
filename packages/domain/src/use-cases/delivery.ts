@@ -20,7 +20,7 @@ import type { TurnModelHead, TurnModelSelection } from '../turn-model.ts';
  * 送达（ADR 0031 D2）。只有「依赖不在线」（unavailable）才重试：
  * 别的错误（权限、参数）重试也没用，照旧当场收尾。
  */
-export type DeliveryDeps = Pick<Deps,'botDirect'> & Pick<
+export type DeliveryDeps = Pick<Deps,'botDirect' | 'threadWriter'> & Pick<
   Deps,
   'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workspaceGroups' | 'bots'
 > & Pick<Deps, 'branchAttempts' | 'agentHandoffs' | 'modelResumes' | 'turnModels'> & { readonly deliveries: DeliveryQueue; readonly random?: () => number };
@@ -159,10 +159,12 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
     return ok(undefined);
   };
   if (hasSelection && (!modelHead || !deps.turnModels || !deps.gateway.sessionStartReadiness)) return block('无法确认消息模型，消息未送达');
-  if (deps.botDirect?.isBound(sessionId)) {
+  const threadBound = deps.threadWriter?.isBound(sessionId);
+  const writer = threadBound ? deps.threadWriter : deps.botDirect?.isBound(sessionId) ? deps.botDirect : null;
+  if (writer) {
     const head = (await deps.deliveries.pendingFor(sessionId))[0];
     if (head?.id !== delivery.id || (head.state !== 'queued' && head.state !== 'undelivered')) return ok(undefined);
-    const allowed = await deps.botDirect.allowDelivery(sessionId, delivery.id);
+    const allowed = await writer.allowDelivery(sessionId, delivery.id);
     if (!allowed.ok) {
       // Never mark an in-flight turn as unsent. This is an unclaimed FIFO head
       // under the session lock. Keep its journal; no automatic permission retry.
@@ -240,7 +242,7 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
       const hostSession = modelHead ? await deps.sessions.byId(sessionId) : session;
       if (!hostSession) return block('会话不存在，消息未送达');
       const hostDeps = modelHead && deps.turnModels?.allowIngress(sessionId) ? { ...deps, modelResumes: undefined } : deps;
-      const hosted = await ensureHosted(hostDeps, hostSession, { requireFresh: before.state === 'untracked' && deps.hosting.has(sessionId) });
+      const hosted = await ensureHosted(hostDeps, hostSession, { requireFresh: before.state === 'untracked' && deps.hosting.has(sessionId), ...(threadBound ? {threadDeliveryId:delivery.id} : {}) });
       if (!hosted.ok) {
         // No prompt has been claimed or sent. Start failures are not delivery failures.
         const now = deps.now();
@@ -279,12 +281,13 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
       && deps.gateway.supportsTurnReceipt?.(sessionId, placedWorkerId, startAttemptId)
       ? { workerId: placedWorkerId, startAttemptId, dispatchAttemptId: globalThis.crypto.randomUUID(), afterSeq: currentSession.lastSeq } : undefined;
     if (modelHead && (!binding || !deps.gateway.supportsTurnModel?.(sessionId, binding.workerId, binding.startAttemptId))) return block('运行环境不支持精确模型绑定，消息未送达');
+    if (!binding && deps.threadWriter?.requiresReceipt?.(sessionId)) return block('这台机器无法确认对话的原回合，消息未送达');
     if (!(await deps.deliveries.claimSend(delivery.id, deps.now(), binding))) return ok(undefined);
     // Once claimed, loss of the exact connection is uncertain; never send or retry on another socket.
     if (pendingHandoff && !matchesStart()) return ok(undefined);
     if (!session) failure = notFound('会话不存在');
     else if (!failure && !readiness) {
-      const hosted = await ensureHosted(deps, session);
+      const hosted = await ensureHosted(deps, session, threadBound ? {threadDeliveryId:delivery.id} : {});
       if (!hosted.ok) failure = hosted.error;
     }
     if (!failure && session) {

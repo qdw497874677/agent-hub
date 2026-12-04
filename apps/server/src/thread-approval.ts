@@ -1,0 +1,112 @@
+import { asProjectId, asSessionId, authorizeProject, authorizeSession, conflict, err, forbidden, invalid, newId, ok, type Deps, type Principal } from '@agent-hub/domain';
+import type { SqliteStore, createSqliteThreadTurns } from '@agent-hub/storage-sqlite';
+import type { ThreadLaunchService } from './thread-launch.ts';
+import { loadActor } from './role-session.ts';
+
+export type ThreadApprovalInput = { decision:'allow'|'deny'; sourceSeq:number; turnId:string; deliveryId:string };
+export type ThreadApprovalSource = (threadId:string, bindingId:string, turnId:string, deliveryId:string) => {sessionId:string; projectId:string; accountId:string; seq:number} | null;
+export type ThreadApprovalActionLookup = {
+  turnForDelivery(sessionId:string,deliveryId:string): {threadId:string;bindingId:string;turnId:string} | null;
+  /** Must attest this exact journal occurrence against the current Worker and its runtime; never infer from event order. */
+  approvalEvidence(input:{sessionId:string;approvalId:string;sourceSeq:number;deliveryId:string;startAttemptId:string;dispatchAttemptId:string;workerId:string}):Promise<boolean>;
+};
+const validId=(id:string)=>/^[a-zA-Z0-9_.:-]{1,128}$/.test(id);
+const denied=()=>forbidden('无权访问此线程');
+const changed=()=>conflict('批准请求或回合已变化');
+
+export function createThreadApprovalService(
+  deps:Pick<Deps,'access'|'projects'|'sessions'|'deliveries'|'queue'|'gateway'|'now'>,
+  store:Pick<SqliteStore,'users'|'access'|'threadLaunch'|'audit'>,
+  launch:ThreadLaunchService,
+  records:Pick<ReturnType<typeof createSqliteThreadTurns>,'byThread'>,
+  source:ThreadApprovalSource,
+  actionLookup?:ThreadApprovalActionLookup
+) {
+  type Query={threadId:string;bindingId:string;sessionId?:string;approvalId:string;sourceSeq:number;turnId:string;deliveryId:string};
+  async function resolve(principal:Principal|null,q:Query) {
+    const {threadId,bindingId,approvalId,sourceSeq,turnId,deliveryId}=q;
+    if (!validId(threadId) || !validId(bindingId) || !validId(turnId) || !validId(deliveryId)
+      || !approvalId || approvalId.length>256 || !Number.isSafeInteger(sourceSeq) || sourceSeq<1) return err(invalid('批准参数不合法'));
+    if (!principal || principal.via || !deps.access || !deps.deliveries) return err(denied());
+    const initial=records.byThread(threadId);
+    if (!initial || initial.bindingId!==bindingId || initial.accountId!==principal.user.id || (q.sessionId!==undefined && q.sessionId!==initial.sessionId)) return err(denied());
+    const version=store.threadLaunch.version();
+    const actor=await loadActor(store.users,store.access,principal.user.id,'thread-approval');
+    if (!actor) return err(denied());
+    const project=await authorizeProject(deps.access,actor,await deps.projects.byId(asProjectId(initial.projectId)),'session.read');
+    if (!project.ok) return project;
+    const session=await deps.sessions.byId(asSessionId(initial.sessionId));
+    if (!session || session.originProjectId!==initial.projectId) return err(denied());
+    const allowed=await authorizeSession(deps.access,actor,project.value,session,'session.prompt');
+    if (!allowed.ok) return allowed;
+    const check=await launch.check(initial,deliveryId); if (!check.ok) return check;
+    let proof:ReturnType<ThreadApprovalSource>;
+    try { proof=source(threadId,bindingId,turnId,deliveryId); } catch { return err(changed()); }
+    if (!proof || proof.sessionId!==initial.sessionId || proof.projectId!==initial.projectId || proof.accountId!==initial.accountId || !Number.isSafeInteger(proof.seq) || proof.seq>=sourceSeq) return err(changed());
+    const events=await deps.sessions.eventsAfter(session.id,0 as never);
+    const matching=events.filter(e=>e.event.kind==='approval' && e.event.id===approvalId);
+    if (matching.length!==1 || matching[0]!.seq!==sourceSeq || matching[0]!.event.kind!=='approval'
+      || matching[0]!.event.phase!=='request' || typeof matching[0]!.event.expiresAt!=='number' || matching[0]!.event.expiresAt<=deps.now()) return err(changed());
+    const delivery=await deps.deliveries.inFlight(initial.sessionId);
+    const dispatch=await deps.deliveries.dispatchBinding(deliveryId);
+    if (!delivery || delivery.id!==deliveryId || !dispatch || dispatch.workerId!==initial.workerId
+      || !dispatch.startAttemptId || !dispatch.dispatchAttemptId || !deps.gateway.supportsTurnApproval?.(session.id,initial.workerId,dispatch.startAttemptId)) return err(changed());
+    const expires=Math.min(Infinity,...(actor.grants??[]).map(g=>g.expiresAt??Infinity));
+    if (store.threadLaunch.version()!==version || deps.now()>=expires || !check.value() || matching[0]!.event.expiresAt<=deps.now()) return err(changed());
+    return ok({initial,actor,project:project.value,session,dispatch,version,check:check.value,expires,requestExpires:matching[0]!.event.expiresAt});
+  }
+  return {
+    async respond(principal:Principal|null,threadId:string,bindingId:string,approvalId:string,input:ThreadApprovalInput) {
+      if (!validId(threadId) || !validId(bindingId) || !validId(input.turnId) || !validId(input.deliveryId)
+        || !approvalId || approvalId.length>256 || !Number.isSafeInteger(input.sourceSeq) || input.sourceSeq<1
+        || (input.decision!=='allow' && input.decision!=='deny')) return err(invalid('批准参数不合法'));
+      if (!principal || principal.via || !deps.access || !deps.deliveries) return err(denied());
+      const initial=records.byThread(threadId);
+      if (!initial || initial.bindingId!==bindingId || initial.accountId!==principal.user.id) return err(denied());
+      return deps.queue.run(initial.sessionId,async()=>{
+        const authority=await resolve(principal,{threadId,bindingId,sessionId:initial.sessionId,approvalId,...input});
+        if (!authority.ok) return authority;
+        const {initial:binding,actor,project,session,dispatch,version,check,expires}=authority.value;
+        const latest=await deps.sessions.eventsAfter(session.id,0 as never);
+        const requests=latest.filter(e=>e.event.kind==='approval' && e.event.id===approvalId);
+        const active=await deps.deliveries!.inFlight(binding.sessionId);
+        const current=await deps.deliveries!.dispatchBinding(input.deliveryId);
+        if (requests.length!==1 || requests[0]!.seq!==input.sourceSeq || requests[0]!.event.kind!=='approval'
+          || requests[0]!.event.phase!=='request' || typeof requests[0]!.event.expiresAt!=='number'
+          || requests[0]!.event.expiresAt<=deps.now() || active?.id!==input.deliveryId || !current
+          || current.workerId!==dispatch.workerId || current.startAttemptId!==dispatch.startAttemptId
+          || current.dispatchAttemptId!==dispatch.dispatchAttemptId || !deps.gateway.supportsTurnApproval?.(session.id,binding.workerId,dispatch.startAttemptId)) return err(changed());
+        if (store.threadLaunch.version()!==version || deps.now()>=expires || !check() || requests[0]!.event.expiresAt<=deps.now()) return err(changed());
+        const sent=await deps.gateway.dispatch({kind:'approval',sessionId:session.id,approvalId,decision:input.decision,
+          author:{id:actor.user.id,name:actor.user.displayName || actor.user.email},
+          expectedTurnApproval:{deliveryId:input.deliveryId,startAttemptId:dispatch.startAttemptId,dispatchAttemptId:dispatch.dispatchAttemptId}});
+        if (!sent.ok) return sent;
+        await store.audit.append({id:newId(),actorId:actor.user.id,actorEmail:actor.user.email,action:'session.approval.respond',target:session.id,
+          detail:`Thread approval forwarded (${input.decision}); runtime outcome unknown`,at:deps.now(),teamId:project.teamId??null});
+        return ok({requested:true as const});
+      });
+    },
+    async actionFor(principal:Principal|null,input:{threadId:string;bindingId:string;sessionId:string;sourceSeq:number;approvalId:string}) {
+      if (!actionLookup || !principal || principal.via || !validId(input.threadId) || !validId(input.bindingId)
+        || !validId(input.sessionId) || !input.approvalId || input.approvalId.length>256 || !Number.isSafeInteger(input.sourceSeq) || input.sourceSeq<1 || !deps.deliveries) return null;
+      try {
+        const active=await deps.deliveries.inFlight(input.sessionId); if (!active || !validId(active.id)) return null;
+        const turn=actionLookup.turnForDelivery(input.sessionId,active.id);
+        if (!turn || turn.threadId!==input.threadId || turn.bindingId!==input.bindingId || !validId(turn.turnId)) return null;
+        const q={...input,turnId:turn.turnId,deliveryId:active.id};
+        const auth=await resolve(principal,q); if (!auth.ok) return null;
+        const {initial,dispatch,session,version,check,expires,requestExpires}=auth.value;
+        const evidence=await actionLookup.approvalEvidence({sessionId:input.sessionId,approvalId:input.approvalId,sourceSeq:input.sourceSeq,deliveryId:active.id,startAttemptId:dispatch.startAttemptId!,dispatchAttemptId:dispatch.dispatchAttemptId!,workerId:initial.workerId});
+        if (!evidence) return null;
+        const latest=await deps.sessions.eventsAfter(session.id,input.sourceSeq as never);
+        const current=await deps.deliveries.inFlight(input.sessionId), currentDispatch=await deps.deliveries.dispatchBinding(active.id);
+        if (latest.some(e=>e.event.kind==='approval' && e.event.id===input.approvalId) || current?.id!==active.id || !currentDispatch
+          || currentDispatch.workerId!==dispatch.workerId || currentDispatch.startAttemptId!==dispatch.startAttemptId || currentDispatch.dispatchAttemptId!==dispatch.dispatchAttemptId
+          || !deps.gateway.supportsTurnApproval?.(session.id,initial.workerId,dispatch.startAttemptId!) || store.threadLaunch.version()!==version
+          || !check() || deps.now()>=expires || deps.now()>=requestExpires) return null;
+        return {bindingId:input.bindingId,approvalId:input.approvalId,turnId:turn.turnId,deliveryId:active.id,sourceSeq:input.sourceSeq};
+      } catch { return null; }
+    }
+  };
+}
+export type ThreadApprovalService=ReturnType<typeof createThreadApprovalService>;

@@ -34,6 +34,8 @@ export const SURFACES: readonly Surface[] = [workbenchSurface, imSurface];
 
 export type Route =
   | { readonly page: 'home' }
+  | { readonly page: 'thread-drafts'; readonly draftId: string | null }
+  | { readonly page: 'thread'; readonly threadId: string }
   | SettingsRoute
   | { readonly page: 'workspaces' }
   | { readonly page: 'access' }
@@ -48,6 +50,8 @@ export type Route =
 
 /** 壳自己的页（跨形态的基础设施：工作目录、记忆、资产市场、可观测、运营后台）。 */
 function parseShellRoute(parts: readonly string[]): Route | null {
+  if (parts[0] === 'thread-drafts') return { page: 'thread-drafts', draftId: parts[1] ?? null };
+  if (parts[0] === 'threads' && parts[1]) return { page: 'thread', threadId: parts[1] };
   if (parts[0] === 'settings') return parseSettingsRoute(parts);
   if (parts[0] === 'admin') return { page: 'admin', tab: ADMIN_TABS.find((tab) => tab === parts[1]) ?? 'overview' };
   if (parts[0] === 'workspaces') return { page: 'workspaces' };
@@ -84,6 +88,8 @@ export function parseRoute(hash: string): Route | null {
 }
 
 export function formatRoute(route: Route): string {
+  if (route.page === 'thread-drafts') return route.draftId ? `#/thread-drafts/${encodeURIComponent(route.draftId)}` : '#/thread-drafts';
+  if (route.page === 'thread') return `#/threads/${encodeURIComponent(route.threadId)}`;
   if (route.page === 'settings') return formatSettingsRoute(route);
   for (const surface of SURFACES) {
     const href = surface.format(route);

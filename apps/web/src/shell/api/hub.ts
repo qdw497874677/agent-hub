@@ -58,7 +58,7 @@ export type DeriveFirstPromptResult = { ok: true; seq: number; deliveryId: strin
 export interface WorkdirTerminal { id: string; title: string; state: 'pending' | 'running' | 'closing' | 'ended'; createdAt: number }
 
 import type { BotContainer } from '../bot-container.ts';
-type SessionReadDto = SessionDto & { readonly botContainer?: BotContainer };
+type SessionReadDto = SessionDto & { readonly botContainer?: BotContainer; readonly humanThread?: { readonly threadId: string; readonly projectId: string }; readonly legacyThread?: { readonly threadId: string; readonly readOnly: true } };
 
 export type HubCredentialDetails = {
   readonly binding: { readonly credentialId: string; readonly name: string; readonly version: number } | null;

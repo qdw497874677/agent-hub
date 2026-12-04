@@ -109,7 +109,7 @@ export function CoordinatorDialog({
       }
     >
       <p className="mb-3 text-meta text-secondary">
-        在项目的长期工作目录里开一条不归任何任务的会话。派工时从这里发起，执行会话会有自己的目录。
+        在项目的长期工作目录里开一条不归任何任务的会话。
       </p>
       <div className="mb-3 grid grid-cols-1 gap-x-3 sm:grid-cols-2">
         <div>

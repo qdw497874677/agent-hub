@@ -68,6 +68,16 @@ export interface AgentCatalog {
  * 所以不进 Deps——等调度/下发真的落地时再接进来，不提前养空实现。
  */
 export interface Deps {
+  /** A managed execution accepts human input only from its Thread queue. Never infer ownership from taskId or a route. */
+  readonly threadWriter?: {
+    isBound(sessionId: string): boolean;
+    ownsProject(projectId: string): boolean;
+    /** A multi-binding Thread cannot rotate on an unkeyed or unverifiable terminal. */
+    requiresReceipt?(sessionId: string): boolean;
+    /** Options explicitly admitted for this binding. Runtime observations are not launch authority. */
+    startOptions?(sessionId: string, deliveryId: string): Readonly<Record<string,string|boolean>> | null;
+    allowDelivery(sessionId: string, deliveryId: string): Promise<Result<void, DomainError>>;
+  };
   readonly humanPrompts?: HumanPromptStore;
   readonly turnModels?: TurnModels;
   /** Only durable human→Bot bindings use a dedicated account ingress and live grant check. */

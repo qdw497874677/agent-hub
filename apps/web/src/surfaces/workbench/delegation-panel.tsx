@@ -42,17 +42,15 @@ function StateBadge({ record }: { record: DelegationDto }) {
 export function DelegationPanel({
   coordinatorSessionId,
   tasks,
-  onOpenSession,
-  onStart
+  onOpenSession
 }: {
   coordinatorSessionId: string;
   /** 项目里的任务，只用来把 taskId 翻成名字。 */
   tasks: readonly { readonly id: string; readonly title: string }[];
   onOpenSession: (sessionId: string) => void;
-  onStart: () => void;
 }) {
   const client = useQueryClient();
-  const { rows, loading, error, reload } = useDelegations(coordinatorSessionId);
+  const { rows, loading, error } = useDelegations(coordinatorSessionId);
   const [publishing, setPublishing] = useState<DelegationDto | null>(null);
   const [evidence, setEvidence] = useState<DelegationDto | null>(null);
   const [confirming, setConfirming] = useState<string | null>(null);
@@ -80,28 +78,6 @@ export function DelegationPanel({
       aria-label="派工"
       data-testid="delegation-panel"
     >
-      <div className="flex items-center gap-2">
-        <p className="min-w-0 flex-1 text-meta text-tertiary">
-          派工{rows.length > 0 ? ` · ${rows.length} 条` : ''}
-        </p>
-        <button
-          type="button"
-          className="rounded-sm px-1.5 text-meta text-tertiary hover:text-primary"
-          onClick={reload}
-          data-testid="delegation-reload"
-        >
-          刷新
-        </button>
-        <button
-          type="button"
-          className="min-h-9 rounded-control border border-hair px-2 text-meta text-secondary hover:border-strong hover:text-primary"
-          onClick={onStart}
-          data-testid="delegation-start"
-        >
-          派工到任务…
-        </button>
-      </div>
-
       {error !== null ? (
         <p role="alert" className="mt-1 text-meta text-rust" data-testid="delegation-error">
           {error}
@@ -116,7 +92,7 @@ export function DelegationPanel({
       {loading ? <p className="mt-1 text-meta text-tertiary">正在读派工记录…</p> : null}
       {!loading && error === null && rows.length === 0 ? (
         <p className="mt-1 text-meta text-tertiary" data-testid="delegation-empty">
-          还没有派工。派工时由你选任务、仓库和基线，执行会话在自己的独立目录里跑。
+          没有历史派工记录。
         </p>
       ) : null}
 

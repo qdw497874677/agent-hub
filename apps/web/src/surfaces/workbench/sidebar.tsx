@@ -19,6 +19,8 @@ import { COORDINATOR_TITLE } from '../../atoms/session-groups.ts';
 import { useCoordinators } from '../../shell/coordinators.ts';
 import { projectWorkspaceGroups, workspaceWorkerLabel } from './list-workspaces.ts';
 import { useWorkspaceViews } from './workspace-chooser.tsx';
+import { newThreadDraft } from './thread-draft-storage.ts';
+import { ThreadOrganizationList } from './thread-organization-list.tsx';
 
 /** 平台修饰键（⌘ / Ctrl）：提示写对，快捷键本身两个都收。 */
 const MOD = modKeyLabel();
@@ -344,7 +346,7 @@ export function ProjectSidebar({
     location.current = 'done';
   }, [drawer, canvas, selectedId, foldedWorkspaces, showSettled]);
   const onListKey = (event: ReactKeyboardEvent<HTMLElement>) => {
-    if ((event.target as HTMLElement).closest('[data-sidebar-derive]')) return;
+    if ((event.target as HTMLElement).closest('[data-sidebar-derive], [data-thread-organization]')) return;
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
     const rows = [...(listRef.current?.querySelectorAll<HTMLElement>('[data-nav-row]') ?? [])];
     if (rows.length === 0) return;
@@ -360,6 +362,8 @@ export function ProjectSidebar({
   const projectActions = (
     <div className="space-y-0.5 px-2 pb-2">
       <button className={ROW} onClick={onHome}><Icon name="home" className="text-tertiary" />总览</button>
+      <button type="button" className={ROW} onClick={() => { if (account?.id) navigate({ page: 'thread-drafts', draftId: newThreadDraft(account.id, project.id) }); }}><Icon name="plus" className="text-tertiary" />新对话</button>
+      <button type="button" className={ROW} onClick={() => navigate({ page: 'thread-drafts', draftId: null })}><Icon name="chat" className="text-tertiary" />我的草稿</button>
       <div ref={newMenuRef} className="relative">
         <button type="button" className={`${ghostControl} flex min-h-[44px] w-full items-center gap-2 border border-strong bg-selected px-2 text-left text-sub font-medium text-fg lg:pointer-fine:min-h-[34px]`} aria-expanded={newOpen} aria-haspopup="menu" onClick={() => setNewOpen((open) => !open)}><Icon name="plus" /><span className="flex-1">新建</span><Icon name="chevron-down" size={14} /></button>
         {newOpen ? <div role="menu" className="absolute left-0 right-0 top-full z-30 mt-1 rounded-md border border-hair bg-panel p-1 shadow-lg">
@@ -422,6 +426,7 @@ export function ProjectSidebar({
       {projectActions}
 
       <nav ref={listRef} onKeyDown={onListKey} className={drawer ? 'shrink-0 border-t border-hair px-2 py-0.5' : 'min-h-0 flex-1 overflow-y-auto border-t border-hair px-2 py-2'} aria-label="任务与会话">
+        {account?.id ? <ThreadOrganizationList key={`${account.id}:${project.id}`} projectId={project.id} accountId={account.id} onClose={onClose} /> : null}
         <h2 className={`${sectionLabel} px-2 py-1`}>工作空间</h2>
         {workspaceViews.isLoading ? <p role="status" className="px-2 py-2 text-meta text-tertiary">正在读取工作目录…</p> : null}
         {workspaceViews.isError ? <p role="alert" className="px-2 py-2 text-meta text-rust">工作目录读取失败 <button type="button" className="underline" onClick={() => void workspaceViews.refetch()}>重试</button></p> : null}

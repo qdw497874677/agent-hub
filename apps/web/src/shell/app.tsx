@@ -51,13 +51,20 @@ import { WorkbenchDraftProvider, useWorkbenchDrafts } from '../atoms/workbench-d
 import { ScrollPositionProvider } from '../atoms/scroll-position-context.tsx';
 import { createScrollPositionStore } from '../atoms/scroll-position-store.ts';
 import { GlobalMenuButton, WorkbenchShell } from './workbench-shell.tsx';
+import { ThreadDraftPage } from '../surfaces/workbench/thread-drafts.tsx';
+import { ThreadDeviceOutbox } from '../surfaces/workbench/thread-device-outbox-view.tsx';
+import { LegacyThreadPage } from '../surfaces/workbench/legacy-thread.tsx';
+import { threadRequest } from '../surfaces/workbench/thread-draft-storage.ts';
 import { Icon } from '../atoms/icons.tsx';
 import { forgetWorkbenchLocation, readWorkbenchLocation, rememberWorkbenchLocation, type ProjectLocation } from './workbench-location.ts';
 
 /** 运营后台与工作台互不相干：分开渲染，各自的数据各自拉。 */
 export function App() {
   const account = useAccount();
-  return <AccountWorkbench key={account?.id ?? 'anonymous'} accountId={account?.id} />;
+  return <>
+    <ThreadDeviceOutbox accountId={account?.emailVerified ? account.id : null} />
+    <AccountWorkbench key={account?.id ?? 'anonymous'} accountId={account?.id} />
+  </>;
 }
 
 function AccountWorkbench({ accountId }: { accountId: string | undefined }) {
@@ -127,6 +134,8 @@ type WorkbenchPageProps = {
 };
 
 function AppPage({ route, ...workbench }: WorkbenchPageProps) {
+  if (route?.page === 'thread-drafts') return <ThreadDraftPage key={route.draftId ?? 'list'} draftId={route.draftId} />;
+  if (route?.page === 'thread') return <ThreadPage key={route.threadId} threadId={route.threadId} {...workbench} />;
   if (route?.page === 'machines') return <MachinesPage workerId={route.workerId} tab={route.tab} />;
   if (route?.page === 'workspaces') return <TeamWorkspacesPage />;
   if (route?.page === 'memory') return <MemoryPage scope={route.scope} />;
@@ -141,6 +150,30 @@ function AppPage({ route, ...workbench }: WorkbenchPageProps) {
   return route?.page === 'admin' ? <AdminPage tab={route.tab} /> : <Workspace route={route} {...workbench} />;
 }
 
+export interface ThreadIdentity { threadId: string; projectId: string; sessionId: string; agentId: string; model: string; canSend: boolean; managed?: boolean; bindingId?: string }
+function ThreadPage({ threadId, ...workbench }: Omit<WorkbenchPageProps, 'route'> & { threadId: string }) {
+  const account = useAccount();
+  // Keep the opened workspace/document host anchored while the server changes
+  // execution binding. Its Session is independently checked below; current
+  // recipient information still comes from the fresh Thread detail.
+  const anchorSession = useRef<string | null>(null);
+  const thread = useQuery({ queryKey: ['thread', account?.id, threadId], queryFn: async ({ signal }) => {
+    if (!account?.id) throw new Error('请先登录');
+    const response = await threadRequest<{ thread: ThreadIdentity }>(`/api/threads/${encodeURIComponent(threadId)}`, { signal, headers:{'X-Hub-Expected-Account':account.id} });
+    // The Thread API intentionally returns 403 for absent bindings too. The
+    // legacy endpoint performs its own independent owner/Session ACL check.
+    if (response.status === 403 || response.status === 404) return null;
+    if (response.status !== 200 || response.data.thread?.threadId !== threadId || !response.data.thread.projectId || !response.data.thread.sessionId) throw new Error('不可用');
+    return response.data.thread;
+  }, retry: false });
+  if (thread.isError) return <div role="alert" className="p-6 text-sub text-secondary">对话不存在或无权访问。</div>;
+  if (thread.isPending) return <div role="status" className="p-6 text-sub text-secondary">正在读取对话…</div>;
+  if (thread.data === null) return <LegacyThreadPage key={`${account?.id}:${threadId}`} threadId={threadId} />;
+  if (!thread.data) return null;
+  if (!anchorSession.current) anchorSession.current = thread.data.sessionId;
+  return <Workspace {...workbench} thread={thread.data} route={{ page: 'project', projectId: thread.data.projectId, view: 'focus', sessionId: thread.data.managed ? anchorSession.current : thread.data.sessionId }} />;
+}
+
 function RedirectToMachines() {
   const [, navigate] = useRoute();
   useEffect(() => {
@@ -149,7 +182,7 @@ function RedirectToMachines() {
   return null;
 }
 
-function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation }: WorkbenchPageProps) {
+function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation, thread }: WorkbenchPageProps & { thread?: ThreadIdentity }) {
   const [, navigate] = useRoute();
   const account = useAccount();
   const workdirWorkers = useWorkers();
@@ -187,7 +220,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
   // 草稿会话（设计 04）：还没有会话，发第一句时才建。
   const draftTaskId = projectRoute?.view === 'focus' ? projectRoute.draftTaskId ?? null : null;
   const projectHash = projectRoute ? formatRoute(projectRoute) : null;
-  const isProjectRouteActive = () => projectHash !== null && currentRouteHash() === projectHash;
+  const isProjectRouteActive = () => thread ? currentRouteHash() === formatRoute({ page: 'thread', threadId: thread.threadId }) : projectHash !== null && currentRouteHash() === projectHash;
   // Workspace 在首页和项目之间复用；离开项目或切换项目时不要把旧抽屉带回来。
   useEffect(() => { setSidebarOpen(false); }, [projectRoute?.projectId]);
   // 切到有固定侧栏的宽屏时，不能让手机抽屉挡住桌面入口。
@@ -539,7 +572,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
   const sideSession = useQuery({
     queryKey: ['session', selected, 'route-read', account?.id, projectRoute?.projectId],
     queryFn: () => api.session(selected ?? ''),
-    enabled: selected !== null && canvas.data !== undefined && inCanvas === null,
+    enabled: selected !== null && canvas.data !== undefined,
     retry: false
   });
   const outsideSession = sideSession.isSuccess ? sideSession.data : null;
@@ -548,9 +581,12 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
   const outsideBelongsHere = outsideSession !== null && outsideSession.id === selected && (
     (outsideSession.taskId && canvas.data?.tasks.some((task) => task.id === outsideSession.taskId)) ||
     (outsideSession.kind === 'side' && canvas.data?.sessions.some((session) => session.id === outsideSession.parentSessionId)) ||
+    (projectRoute?.view === 'focus' && outsideSession.humanThread?.projectId === projectRoute.projectId && !!outsideSession.humanThread.threadId) ||
     routeBotContainer !== null
   );
-  const selectedSession = inCanvas ?? (outsideBelongsHere ? outsideSession : null);
+  const selectedSession = thread
+    ? outsideSession?.id === (thread.managed ? selected : thread.sessionId) && outsideSession.humanThread?.threadId === thread.threadId && outsideSession.humanThread.projectId === thread.projectId ? outsideSession : null
+    : sideSession.isSuccess ? inCanvas ?? (outsideBelongsHere ? outsideSession : null) : null;
   const sessionOutsideProject = Boolean(outsideSession && !outsideBelongsHere && !sideSession.isFetching && !canvas.isFetching);
 
   useEffect(() => {
@@ -798,7 +834,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
           standaloneGlobalNav={globalMenu}
           standaloneProjectNav={<>{reopenTree}{openMobileTree}</>}
           renderSession={(id, navigation) => selectedSession?.id === id ? <FocusView
-            key={id} documentTabs={navigation} independentWorkdir documentHost={workdirHost}
+            key={id} documentTabs={navigation} independentWorkdir documentHost={workdirHost} legacyThread={outsideSession?.id === id ? outsideSession.legacyThread : undefined} thread={outsideSession?.humanThread ? { ...outsideSession.humanThread, sessionId: id, agentId: selectedSession.agentId, model: '', canSend: false } : undefined}
             globalNav={globalMenu} projectNav={reopenTree} streamState={stream}
             isOriginActive={() => isProjectRouteActive() && activeWorkdirSelection.current?.host === projectHash && activeWorkdirSelection.current?.sessionId === id}
             canvas={canvas.data!} session={selectedSession}
@@ -845,7 +881,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
             </div>
           </div>
         </div>} renderSession={(id, navigation) => selectedSession?.id === id ? <FocusView
-          key={`${id}:${projectRoute?.target ?? ""}`} initialTarget={projectRoute?.target} directBotId={routeBotContainer?.direct === true ? routeBotContainer.botId : undefined} documentTabs={navigation} documentHost="focus"
+          key={thread?.managed ? `thread:${thread.threadId}` : `${id}:${projectRoute?.target ?? ""}`} initialTarget={projectRoute?.target} directBotId={routeBotContainer?.direct === true ? routeBotContainer.botId : undefined} documentTabs={navigation} documentHost="focus" legacyThread={outsideSession?.id === id ? outsideSession.legacyThread : undefined} thread={thread ?? (outsideSession?.humanThread ? { ...outsideSession.humanThread, sessionId: id, agentId: selectedSession.agentId, model: '', canSend: false } : undefined)}
           globalNav={globalMenu} projectNav={reopenTree} streamState={stream} isOriginActive={isProjectRouteActive}
           canvas={canvas.data}
           session={selectedSession}

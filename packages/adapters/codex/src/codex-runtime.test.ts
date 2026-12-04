@@ -116,9 +116,60 @@ test('native ref follows the confirmed resumed thread and excludes placeholders'
   }
 });
 
+test('native steer is opt-in, bound to live confirmed delivery and exact model, and never starts another prompt', async () => {
+  const root=workdir();
+  const enabled=createCodexRuntime({command:process.execPath,args:[fakeServer],models:MODELS,defaultModel:MODELS[0],enableThreadSteer:true});
+  try {
+    await withSession(makeRuntime(),spec(root),async session=>{
+      await session.prompt(keyedPrompt('hang','d'));
+      assert.equal(session.inspectThreadSteer?.('d',MODELS[0]!),false);
+    });
+    await withSession(enabled,spec(root),async(session,_pid,events)=>{
+      assert.ok((await session.prompt(keyedPrompt('hang','d'))).ok);
+      assert.equal(session.inspectThreadSteer?.('wrong',MODELS[0]!),false);
+      assert.equal(session.inspectThreadSteer?.('d',MODELS[1]!),false);
+      assert.equal(session.inspectThreadSteer?.('d',MODELS[0]!),true);
+      assert.equal(await session.steerThreadTurn?.('d',MODELS[0]!,'msg-1','hello'),'accepted');
+       assert.equal(await session.steerThreadTurn?.('d',MODELS[0]!,'msg-2','wrong-response'),'unknown');
+       assert.equal(await session.steerThreadTurn?.('d',MODELS[0]!,'msg-missing','missing-response'),'unknown');
+       assert.equal(await session.steerThreadTurn?.('wrong',MODELS[0]!,'msg-wrong','hello'),'not_sent');
+       assert.equal(await session.steerThreadTurn?.('d',MODELS[0]!,'msg-finish','finish-before-response'),'accepted');
+       await waitFor(events,'ended',e=>e.kind==='ended');
+      assert.equal(session.inspectThreadSteer?.('d',MODELS[0]!),false);
+      assert.equal(await session.steerThreadTurn?.('d',MODELS[0]!,'msg-3','late'),'not_sent');
+    });
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
 function endedEvents(events: readonly SessionEvent[]): Extract<SessionEvent, { kind: 'ended' }>[] {
   return events.filter((event): event is Extract<SessionEvent, { kind: 'ended' }> => event.kind === 'ended');
 }
+
+test('approval ownership requires confirmed exact native thread and turn and never reuses a native request id', async () => {
+  const root = workdir();
+  try {
+    for (const mode of ['good', 'wrong-thread', 'missing-thread', 'wrong-turn', 'missing-turn', 'early']) {
+      await withSession(makeRuntime(), spec(root), async (session, _pid, events) => {
+        const result = await session.prompt(keyedPrompt(`approval-proof:${mode}`, `delivery-${mode}`));
+        assert.ok(result.ok);
+        const request = await waitFor(events, mode, e => e.kind === 'approval' && e.phase === 'request');
+        assert.equal(request.kind, 'approval');
+        assert.equal(session.approvalDeliveryId!(request.id), mode === 'good' ? `delivery-${mode}` : null, mode);
+        assert.ok((await session.respondApproval!(request.id, 'deny')).ok);
+        await waitFor(events, 'ended', e => e.kind === 'ended');
+        assert.equal(session.approvalDeliveryId!(request.id), null);
+        if (mode === 'good') {
+          assert.ok((await session.prompt(keyedPrompt('approval-proof:good', 'delivery-next'))).ok);
+          const deadline = Date.now() + 5000;
+          while (events.filter(e => e.kind === 'approval' && e.phase === 'request').length < 2 && Date.now() < deadline) await sleep(10);
+          const requests = events.filter((e): e is Extract<SessionEvent, {kind:'approval'}> => e.kind === 'approval' && e.phase === 'request');
+          assert.equal(requests.length, 2);
+          assert.equal(session.approvalDeliveryId!(requests[1]!.id), null);
+        }
+      });
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 /** 起一条会话跑用例；无论断言成败都 dispose 并确认进程退出，测试之间不留进程。 */
 async function withSession(

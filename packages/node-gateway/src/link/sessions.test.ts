@@ -180,6 +180,54 @@ test('model bound prompts require exact fresh proof and fence model changes unti
   } finally { release(); await sessions.closeAll(); ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test('bound approval requires exact active receipt, runtime proof, generation and socket capability', async () => {
+  const root=mkdtempSync(join(tmpdir(),'approval-fence-'));
+  const queue=new AsyncQueue<SessionEvent>(); let calls=0; let proof:string|null='delivery';
+  const runtime:AgentRuntime={descriptor:descriptor(),async start(){return {ok:true,value:{...fakeSession('s','x',[]),events:()=>queue,
+    approvalDeliveryId:(id)=>id==='a'?proof:null,async respondApproval(){calls++;return {ok:true,value:undefined};},async dispose(){queue.close();}}};}};
+  const {ctx,sessions,handlers}=setup(runtime); ctx.turnOutbox=new TurnOutbox(root,'ws://hub/worker','w');
+  ctx.turnReceiptAccepted=true;ctx.turnApprovalAccepted=true;ctx.turnApprovalInspectAccepted=true;ctx.socket=Object.assign(new EventEmitter(),{readyState:1}) as typeof ctx.socket;
+  const expectedTurnApproval={deliveryId:'delivery',startAttemptId:'start',dispatchAttemptId:'dispatch'};
+  const approve=(extra:Partial<typeof expectedTurnApproval>={})=>sessions.run({kind:'approval',sessionId:'s',approvalId:'a',decision:'allow',expectedTurnApproval:{...expectedTurnApproval,...extra}});
+  const inspect=(extra:Partial<typeof expectedTurnApproval & {approvalId:string;sessionId:string}>={})=>handlers.get('session.turn_approval_inspect')!({sessionId:'s',approvalId:'a',...expectedTurnApproval,...extra},{signal:new AbortController().signal});
+  try {
+    assert.deepEqual(await inspect(),{matched:false});
+    await sessions.run(startCommand('s','/tmp',{startAttemptId:'start'}));
+    await sessions.run({kind:'prompt',sessionId:'s',text:'',parts:[],startAttemptId:'start',dispatchAttemptId:'dispatch',deliveryId:'delivery'});
+    assert.deepEqual(await inspect(),{matched:true});assert.equal(calls,0);
+    assert.deepEqual(await inspect({startAttemptId:'other'}),{matched:false});assert.deepEqual(await inspect({dispatchAttemptId:'other'}),{matched:false});
+    assert.deepEqual(await inspect({deliveryId:'other'}),{matched:false});assert.deepEqual(await inspect({approvalId:'other'}),{matched:false});
+    ctx.granted=[];assert.deepEqual(await inspect(),{matched:false});ctx.granted=null;
+    ctx.turnApprovalInspectAccepted=false;assert.deepEqual(await inspect(),{matched:false});ctx.turnApprovalInspectAccepted=true;
+    proof=null;assert.deepEqual(await inspect(),{matched:false});proof='delivery';
+    await approve({deliveryId:'other'});await approve({startAttemptId:'other'});await approve({dispatchAttemptId:'other'});
+    proof=null;await approve();proof='delivery';ctx.turnApprovalAccepted=false;await approve();ctx.turnApprovalAccepted=true;
+    ctx.granted=[];await approve();ctx.granted=null;assert.equal(calls,0);
+    await approve();assert.equal(calls,1);
+    queue.push({kind:'ended',outcome:'done',deliveryId:'delivery'});await new Promise<void>(resolve=>setImmediate(resolve));
+    await approve();assert.equal(calls,1);assert.deepEqual(await inspect(),{matched:false});
+    await sessions.run({kind:'approval',sessionId:'s',approvalId:'a',decision:'deny'});assert.equal(calls,2);
+  } finally {await sessions.closeAll();ctx.turnOutbox.close();rmSync(root,{recursive:true,force:true});}
+});
+
+test('steer requires current durable receipt and native target, and reserves each message once',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'steer-fence-'));const queue=new AsyncQueue<SessionEvent>();let calls=0,active=true;
+  const runtime:AgentRuntime={descriptor:{...descriptor(),id:asAgentId('codex')},async start(){return {ok:true,value:{...fakeSession('s','x',[]),events:()=>queue,
+    inspectThreadSteer:(delivery,model)=>active && delivery==='d' && model==='m',async steerThreadTurn(){calls++;return 'accepted' as const;},async dispose(){queue.close();}}};}};
+  const {ctx,sessions,handlers}=setup(runtime);ctx.turnOutbox=new TurnOutbox(root,'ws://hub/worker','w');ctx.accepted=true;ctx.turnReceiptAccepted=true;ctx.threadSteerAccepted=true;ctx.socket=Object.assign(new EventEmitter(),{readyState:1}) as typeof ctx.socket;
+  const target={sessionId:'s',startAttemptId:'start',dispatchAttemptId:'dispatch',deliveryId:'d',agentId:'codex',model:'m'};
+  const inspect=(x:object={})=>handlers.get('session.thread_steer_inspect')!({...target,...x},{signal:new AbortController().signal});
+  const write=(messageId:string,x:object={})=>handlers.get('session.thread_steer')!({...target,messageId,text:'hello',...x},{signal:new AbortController().signal});
+  try {
+    assert.deepEqual(await inspect(),{matched:false});await sessions.run(startCommand('s','/tmp',{agentId:'codex',startAttemptId:'start'}));
+    await sessions.run({kind:'prompt',sessionId:'s',text:'',parts:[],startAttemptId:'start',dispatchAttemptId:'dispatch',deliveryId:'d'});
+    assert.deepEqual(await inspect(),{matched:true});assert.deepEqual(await inspect({model:'wrong'}),{matched:false});assert.deepEqual(await inspect({dispatchAttemptId:'wrong'}),{matched:false});
+    assert.deepEqual(await write('1'),{outcome:'accepted'});assert.deepEqual(await write('1'),{outcome:'unknown'});assert.equal(calls,1);
+    active=false;assert.deepEqual(await write('2'),{outcome:'not_sent'});active=true;queue.push({kind:'ended',outcome:'done',deliveryId:'d'});await new Promise<void>(r=>setImmediate(r));
+    assert.deepEqual(await inspect(),{matched:false});assert.deepEqual(await write('3'),{outcome:'not_sent'});assert.deepEqual(await write('1'),{outcome:'unknown'});assert.equal(calls,1);
+  } finally {await sessions.closeAll();ctx.turnOutbox.close();rmSync(root,{recursive:true,force:true});}
+});
+
 test('tagged dispatch reserves before adapter and only matching definitive runtime ended becomes receipt', async () => {
   const root = mkdtempSync('/tmp/opencode/receipt-session-');
   const queue = new AsyncQueue<SessionEvent>();

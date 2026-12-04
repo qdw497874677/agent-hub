@@ -8,6 +8,17 @@ const key = { sessionId: 's', startAttemptId: 'start', dispatchAttemptId: 'dispa
 const event = { kind: 'ended' as const, deliveryId: 'delivery', outcome: 'done' as const };
 function temp(): string { return mkdtempSync('/tmp/opencode/turn-outbox-'); }
 
+test('steer claims survive reopening and never recycle', () => {
+  const root=temp();
+  try {
+    let box=new TurnOutbox(root,'ws://hub/worker','w');
+    assert.equal(box.claimSteer('message'),'claimed');box.close();
+    box=new TurnOutbox(root,'ws://hub/worker','w');
+    assert.equal(box.hasSteerClaim('message'),true);
+    assert.equal(box.claimSteer('message'),'duplicate');box.close();
+  } finally {rmSync(root,{recursive:true,force:true});}
+});
+
 test('wire schemas preserve negotiated identity and reject unbounded receipt', () => {
   assert.equal(WORKER_CAPABILITY_TURN_RECEIPT_V1, 'turn_receipt_v1');
   assert.deepEqual(serverToWorkerSchema.parse({ kind: 'prompt', text: '', parts: [], ...key }), { kind: 'prompt', text: '', parts: [], ...key });

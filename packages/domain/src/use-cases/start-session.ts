@@ -41,6 +41,7 @@ export function startCommand(
 
 /** 一条已经落库、落好机器的会话，配齐启动所需的一切。 */
 export interface StartPlan {
+  readonly threadDeliveryId?: string;
   readonly session: Session & { readonly workerId: string };
   /** 工作目录：会话在工作空间里就是工作空间根，否则空串（Worker 自己决定）。 */
   readonly workspaceRoot: string;
@@ -92,7 +93,7 @@ async function startSessionAdmitted(
     plan.branch,
     plan.branchAttemptId
   );
-  const dispatched = await deps.gateway.dispatch(command);
+  const dispatched = await deps.gateway.dispatch(plan.threadDeliveryId ? { ...command, threadDeliveryId: plan.threadDeliveryId } : command);
   if (!dispatched.ok) {
     if (plan.markFailed !== false) {
       await deps.sessions.save({ ...session, status: 'failed', updatedAt: deps.now() });

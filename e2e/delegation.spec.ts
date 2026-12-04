@@ -118,45 +118,24 @@ const json = (route: Route, body: unknown, status = 200) =>
 
 test.use({ viewport: { width: 390, height: 844 } });
 
-test('派工表单：失败重试只发一个 requestKey，请求体里没有选项杂物', async ({ page, baseURL }) => {
+test('主会话不再提供新派工入口，但保留历史记录入口', async ({ page, baseURL }) => {
   await loginByApi(page);
   const h = await headers(page, baseURL);
   const seedValue = await seed(page, h);
-
-  const bodies: Array<Record<string, unknown>> = [];
-  await page.route('**/api/coordinators/*/delegations', async (route) => {
-    if (route.request().method() !== 'POST') return route.fallback();
-    bodies.push(JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>);
-    if (bodies.length === 1) return json(route, { error: { code: 'internal', message: '假装失败' } }, 500);
-    return json(route, { created: true, claimed: true, delegation: delegation(seedValue) }, 201);
-  });
-
   await page.goto(`/#/p/${seedValue.projectId}/focus/${seedValue.sessionId}`);
+  await expect(page.getByTestId('delegation-panel')).toHaveCount(0);
   await page.getByTestId('session-more-trigger').click();
   await page.getByTestId('session-more-actions').click();
-  await page.getByTestId('session-delegate').click();
-
-  const dialog = page.getByTestId('delegate-dialog');
-  await expect(dialog).toBeVisible();
-  // 任务默认选中同项目里唯一那条；仓库是绑定的那个
-  await expect(page.getByTestId('delegate-task')).toHaveValue(seedValue.taskId);
-  await expect(page.getByTestId('delegate-repo')).toHaveValue(seedValue.repoId);
-  await page.getByTestId('delegate-instructions').fill('把首页的空态文案改短一点，跑一次 typecheck');
-
-  await page.getByTestId('delegate-submit').click();
-  await expect(page.getByTestId('delegate-hint')).toContainText('假装失败');
-  await page.getByTestId('delegate-submit').click();
-  await expect(dialog).toHaveCount(0);
-
-  expect(bodies).toHaveLength(2);
-  expect(bodies[0]!.requestKey).toBe(bodies[1]!.requestKey);
-  // 人写的部分逐项对上，且不许夹带 options（提议/确认阶段不回传选项）
-  expect(bodies[1]!.taskId).toBe(seedValue.taskId);
-  expect(bodies[1]!.repoId).toBe(seedValue.repoId);
-  expect(bodies[1]!.baseBranch).toBe('main');
-  expect(bodies[1]!.instructions).toBe('把首页的空态文案改短一点，跑一次 typecheck');
-  expect('options' in bodies[1]!).toBe(false);
+  await expect(page.getByTestId('session-delegate')).toHaveCount(0);
+  await page.getByRole('menuitem', { name: '历史派工记录' }).click();
+  await expect(page.getByTestId('delegation-panel')).toBeVisible();
 });
+
+async function openDelegationHistory(page: Page) {
+  await page.getByTestId('session-more-trigger').click();
+  await page.getByTestId('session-more-actions').click();
+  await page.getByRole('menuitem', { name: '历史派工记录' }).click();
+}
 
 test('提议：只有服务端说 canConfirm 的才给确认按钮，确认只发这一条提议的 id', async ({ page, baseURL }) => {
   await loginByApi(page);
@@ -184,6 +163,7 @@ test('提议：只有服务端说 canConfirm 的才给确认按钮，确认只�
   });
 
   await page.goto(`/#/p/${seedValue.projectId}/focus/${seedValue.sessionId}`);
+  await openDelegationHistory(page);
   const panel = page.getByTestId('delegation-panel');
   await expect(panel).toBeVisible();
   await expect(panel.getByTestId('delegation-row')).toHaveCount(3);
@@ -292,6 +272,7 @@ test('发布：完整 SHA、必须勾选、同一次批准重试复用批准键�
   });
 
   await page.goto(`/#/p/${seedValue.projectId}/focus/${seedValue.sessionId}`);
+  await openDelegationHistory(page);
   await page.getByTestId('delegation-publish-open').click();
 
   const dialog = page.getByTestId('delegation-publish');
@@ -348,6 +329,7 @@ test('拿不到工作区 HEAD 时不给发布按钮，并说明原因', async ({
   );
 
   await page.goto(`/#/p/${seedValue.projectId}/focus/${seedValue.sessionId}`);
+  await openDelegationHistory(page);
   await page.getByTestId('delegation-publish-open').click();
 
   await expect(page.getByTestId('delegation-publish')).toBeVisible();
@@ -406,6 +388,7 @@ test('发布：HEAD 换了就作废上次勾选，重新核对之前不能发', 
   });
 
   await page.goto(`/#/p/${seedValue.projectId}/focus/${seedValue.sessionId}`);
+  await openDelegationHistory(page);
   await page.getByTestId('delegation-publish-open').click();
   const dialog = page.getByTestId('delegation-publish');
   await expect(dialog).toBeVisible();

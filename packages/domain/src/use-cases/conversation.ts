@@ -160,7 +160,7 @@ async function peerBriefingFor(
 }
 
 /** 发消息：先记下「用户说了什么」，再确保有人托管，最后才叫 agent。 */
-type PromptSessionDeps = Pick<Deps,'botDirect'> & Pick<
+type PromptSessionDeps = Pick<Deps,'botDirect' | 'threadWriter'> & Pick<
   Deps,
   'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workspaceGroups' | 'bots'
 > & Partial<Pick<Deps, 'workLog' | 'memoryGuidance' | 'sessionInstructions' | 'deliveries' | 'links' | 'peerBriefing' | 'branchAttempts' | 'agentHandoffs' | 'plannedWorktreeGuard' | 'modelResumes' | 'humanPrompts' | 'turnModels'>>;
@@ -171,6 +171,7 @@ export async function promptSessionUseCase(
   admission?: (input: { event: Extract<SessionEvent, { kind: 'prompt' }>; payload: Delivery['payload']; now: number }) => Promise<Result<{ ack: PromptAck; publishedSession: Session | null; publishedEvent?: Extract<SessionEvent, { kind: 'prompt' }> }, DomainError>>
 ): Promise<Result<PromptAck, DomainError>> {
   const deliveryDeps = deps;
+  if (deps.threadWriter?.isBound(command.sessionId)) return err(conflict('请从对话发送，不支持直接向执行段写入'));
   if (command.modelSelection && (!command.humanIdentity || !deps.humanPrompts || !deps.turnModels || !deps.deliveries)) return err(unavailable('模型选择暂不可用'));
   if (command.humanIdentity && command.clientMessageId?.startsWith('diff-review:')) return err(invalid('clientMessageId 使用了保留前缀'));
   if (deps.botDirect?.isBound(command.sessionId)) return err(forbidden('请通过本人获准的 Bot 项目会话发送'));

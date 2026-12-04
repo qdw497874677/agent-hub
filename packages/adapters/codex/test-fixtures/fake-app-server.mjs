@@ -286,6 +286,16 @@ function handleRequest(message) {
       const text = String(params.input?.[0]?.text ?? '');
       const turnId = `turn_${++state.turnSeq}`;
       state.activeTurn = turnId;
+      if (text.startsWith('approval-proof:')) {
+        const mode = text.slice('approval-proof:'.length);
+        const ask = () => requestApproval('item/commandExecution/requestApproval', {
+          itemId: 'proof_item', threadId: mode === 'wrong-thread' ? 'wrong' : mode === 'missing-thread' ? '' : state.threadId,
+          turnId: mode === 'wrong-turn' ? 'wrong' : mode === 'missing-turn' ? '' : turnId, command: 'true'
+        }).then(() => finishTurn(turnId, 'completed'));
+        if (mode === 'early') { void ask(); setTimeout(() => reply(id, { turn: { id: turnId } }), 100); }
+        else { reply(id, { turn: { id: turnId } }); setTimeout(() => void ask(), 20); }
+        return;
+      }
       if (text.startsWith('marker:')) {
         const mode = text.slice('marker:'.length);
         const delta = (overrides = {}) => notify('item/agentMessage/delta', {
@@ -380,6 +390,15 @@ function handleRequest(message) {
         });
       });
       return;
+    }
+    case 'turn/steer': {
+      if (params.threadId !== state.threadId || params.expectedTurnId !== state.activeTurn || !params.clientUserMessageId || params.input?.length !== 1 || params.input[0].type !== 'text') {
+        replyError(id,-32602,'bad steer'); return;
+      }
+      const text = params.input[0].text, turnId = state.activeTurn;
+      if (text === 'finish-before-response') { finishTurn(turnId, 'completed'); reply(id,{turnId}); return; }
+      if (text === 'missing-response') { reply(id,{}); return; }
+      reply(id,{turnId:text === 'wrong-response' ? 'wrong' : turnId}); return;
     }
     case 'turn/interrupt': {
       reply(id, {});

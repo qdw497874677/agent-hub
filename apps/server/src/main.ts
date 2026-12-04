@@ -37,6 +37,8 @@ import { authenticateWorker, canInvoke, withToolAccess,
   recordServiceStateUseCase,
   createMemoryService,
   checkProviderModel,
+  canUseProvider,
+  hubModelId,
   invalid,
   ok,
   handoffCapFromEnv,
@@ -119,7 +121,17 @@ import { createWorkerEnroll } from './worker-enroll.ts';
 import { loadActor } from './role-session.ts';
 import { createBotConversationService } from './bot-conversation.ts';
 import { createBotWorkService } from './bot-work.ts';
-import { createSqliteBotWork, createSqliteModelFavorites } from '@agent-hub/storage-sqlite';
+import { createSqliteBotWork, createSqliteModelFavorites, createSqliteThreadApprovalTurnLookup, createSqliteThreadDrafts, createSqliteThreadOrganization, createSqliteThreadSteer, createSqliteThreadTurns } from '@agent-hub/storage-sqlite';
+import { createThreadLaunchService } from './thread-launch.ts';
+import { createThreadTurnsService } from './thread-turns.ts';
+import { createThreadDispatchService, type ThreadDispatchAdapters } from './thread-dispatch.ts';
+import { createThreadEventsService } from './thread-events.ts';
+import { createThreadApprovalService } from './thread-approval.ts';
+import { createThreadOrganizationService } from './thread-organization.ts';
+import { createThreadSteerService } from './thread-steer.ts';
+import { threadHistoryPolicy } from './thread-history-policy.ts';
+import { lookupLegacyThread, lookupLegacyThreadById, readLegacyThreadPage } from '@agent-hub/storage-sqlite';
+import { createLegacyThreadView } from './legacy-thread-view.ts';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
 import { createModelResume } from './model-resume.ts';
@@ -297,6 +309,26 @@ const workdirSafetyRequired = workdirIngress !== null || workdirTerminalsEnabled
 const workdirHeldWorkersAtBoot = new Set(store.workdirTerminals.listNonEnded().map((row) => row.workerId));
 
 const deps: Deps = {
+  threadWriter: {
+    isBound: id => !!store.threadLaunch.bySession(id),
+    startOptions(id,deliveryId) {
+      const binding = store.threadLaunch.bySession(id);
+      return binding && store.threadLaunch.ownsDelivery(id,deliveryId) ? binding.options : null;
+    },
+    requiresReceipt(id) {
+      const binding = store.threadLaunch.bySession(id);
+      return !!binding && store.threadDispatch.managed(binding.threadId);
+    },
+    ownsProject: id => !!store.db.prepare('SELECT 1 FROM human_threads WHERE project_id=? LIMIT 1').get(id),
+    async allowDelivery(id, deliveryId) {
+      const binding = store.threadLaunch.bySession(id);
+      if (!binding) return err(unavailable('无法核实对话执行段'));
+      const result = store.threadDispatch.managed(binding.threadId)
+        ? await threadDispatch.check(binding, deliveryId) : await threadLaunch.check(binding, deliveryId);
+      if (!result.ok) return result;
+      return result.value() ? ok(undefined) : err(unavailable('对话授权已变化'));
+    }
+  },
   botDirect: {
     isBound: id => !!store.botConversations.bySession(id),
     async allowDelivery(id,deliveryId) {
@@ -345,6 +377,10 @@ const deps: Deps = {
     probe: async (workerId) => serverGateway?.gateway.probe?.(workerId) ?? false,
     sessionStartReadiness: startReadiness,
     supportsTurnReceipt: (sessionId, workerId, startAttemptId) => serverGateway?.gateway.supportsTurnReceipt?.(sessionId, workerId, startAttemptId) ?? false,
+    supportsTurnApproval: (sessionId, workerId, startAttemptId) => serverGateway?.gateway.supportsTurnApproval?.(sessionId, workerId, startAttemptId) ?? false,
+    inspectTurnApproval: async input => await serverGateway?.gateway.inspectTurnApproval?.(input) ?? false,
+    inspectThreadSteer: async input => await serverGateway?.gateway.inspectThreadSteer?.(input) ?? false,
+    steerThreadTurn: async input => await serverGateway?.gateway.steerThreadTurn?.(input) ?? 'not_sent',
     supportsTurnModel: (sessionId, workerId, startAttemptId) => serverGateway?.gateway.supportsTurnModel?.(sessionId, workerId, startAttemptId) ?? false,
     supportsOpenCodeRelayCatalog: (workerId) => serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(workerId) ?? false,
     sessionStartConnection: (workerId) => serverGateway?.gateway.sessionStartConnection?.(workerId) ?? null,
@@ -361,6 +397,14 @@ const deps: Deps = {
     dispatch: async (command) => {
       const gateway = serverGateway?.gateway;
       if (!gateway) return err(unavailable('worker 通道尚未就绪'));
+      const threadBinding = store.threadLaunch.bySession(command.sessionId);
+      const threadDeliveryId = command.kind === 'start_session' ? command.threadDeliveryId : command.kind === 'prompt' ? command.deliveryId : undefined;
+      if (threadBinding && (command.kind === 'start_session' || command.kind === 'prompt')) {
+        if (!threadDeliveryId || !store.threadLaunch.ownsDelivery(command.sessionId, threadDeliveryId) ||
+          (command.kind === 'start_session' && !threadLaunch.matchesStart(threadBinding, command))) return err(unavailable('对话执行段不接受独立启动或发送'));
+      }
+      if (threadBinding && command.kind === 'set_option') return err(unavailable('请在对话里选择下一回合的运行选项'));
+      if (threadBinding && command.kind === 'approval' && !command.expectedTurnApproval) return err(unavailable('请核对原回合的批准请求'));
       const guard = modelResumes.byId(command.sessionId);
       if (command.kind === 'set_option' && command.optionId === 'model' && await modelResume.holdsTurn(command.sessionId)) return err(unavailable('消息模型派发正在准备'));
       if (guard && !(command.kind === 'start_session' && command.requireModelResume === true && guard.state === 'claimed' && command.startAttemptId === guard.attemptId && command.expectedStartConnectionId === guard.connectionId && command.workerId === guard.workerId && command.resume?.agentSessionRef === guard.ref && command.options.model === guard.target)) return err(unavailable('模型重启尚未确认'));
@@ -471,6 +515,23 @@ const deps: Deps = {
       // verification, so another durable claim cannot slip into the interval.
       const dispatchGuard = modelResumes.byId(command.sessionId);
       if (dispatchGuard && !(command.kind === 'start_session' && command.requireModelResume === true && dispatchGuard.state === 'claimed' && command.startAttemptId === dispatchGuard.attemptId && command.expectedStartConnectionId === dispatchGuard.connectionId)) return err(unavailable('模型重启尚未确认'));
+      if (threadBinding && (effective.kind === 'start_session' || effective.kind === 'prompt')) {
+        const delivery = threadDeliveryId && await store.deliveries.byId(threadDeliveryId);
+        if (!delivery || delivery.sessionId !== command.sessionId ||
+          (effective.kind === 'prompt' ? delivery.state !== 'sending' : delivery.state !== 'queued' && delivery.state !== 'undelivered') ||
+          (effective.kind === 'start_session' && !threadLaunch.matchesStart(threadBinding, effective))) return err(unavailable('对话队首或执行落点已变化'));
+        if (effective.kind === 'prompt' && (!delivery.payload || typeof delivery.payload !== 'object' ||
+          !('text' in delivery.payload) || delivery.payload.text !== effective.text || effective.parts.length !== 0)) {
+          return err({...unavailable('消息与已受理内容不一致，未发送'), deliveryDeferred:true as const});
+        }
+        const managed = store.threadDispatch.managed(threadBinding.threadId);
+        const allowed = managed ? await threadDispatch.check(threadBinding, delivery.id) : await threadLaunch.check(threadBinding, delivery.id);
+        if (!allowed.ok || !allowed.value()) return err({...unavailable('对话的权限或落点已变化，消息未发送'), ...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
+        if (managed && (!store.threadDispatch.allows(threadBinding.sessionId, delivery.id) ||
+          (effective.kind === 'prompt' && (!effective.startAttemptId || !effective.dispatchAttemptId || !gateway.supportsTurnReceipt?.(asSessionId(threadBinding.sessionId), threadBinding.workerId, effective.startAttemptId))))) {
+          return err({...unavailable('对话的执行授权已变化'), ...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
+        }
+      }
       gatewayInvoked = true;
       const sent = await gateway.dispatch(effective);
       if (command.kind === 'prompt' && command.turnModel) modelResume.finishTurn(command.turnModel.head, command.turnModel.generation);
@@ -669,6 +730,55 @@ schedules.every(3_600_000, () => void filesService.sweepCheckpoints().catch(() =
 // 记忆适配器都经注册表装配（memory.md §16）：来源、提炼、检索 / 排序、维护任务、治理各是一个端口。
 const providerRepo = createSqliteProviders(store.db, secretKey);
 const projectTeamOf = async (projectId: string) => (await store.projects.byId(projectId as ProjectId))?.teamId ?? null;
+const checkThreadProvider: ThreadDispatchAdapters['checkProvider'] = async (actor, projectId, model) => {
+  const checked = await checkProviderModel({ providers: providerRepo }, actor, model, await projectTeamOf(projectId));
+  return checked.ok ? ok(checked.value?.protocol ?? null) : checked;
+};
+const threadLaunch = createThreadLaunchService(deps, store, checkThreadProvider,
+  readEnv('HUB_THREAD_MULTI_BINDING') === '1' ? input => store.threadDispatch.enroll(input) : undefined);
+const threadDescriptors: ThreadDispatchAdapters['readyDescriptors'] = async workerId => {
+  if (!deps.gateway.sessionStartConnection?.(workerId)) return null;
+  return catalog.list().flatMap(({id}) => {
+    const descriptor = catalog.descriptorOn?.(workerId, id);
+    return descriptor ? [descriptor] : [];
+  });
+};
+const threadTargetWindow: ThreadDispatchAdapters['targetWindow'] = async (workerId, agentId, model) => {
+  const option = catalog.descriptorOn?.(workerId, asAgentId(agentId))?.options.find(({category}) => category === 'model');
+  const size = option && optionValues(option).find(row => row.value === model)?.metadata?.contextWindow;
+  return typeof size === 'number' && Number.isSafeInteger(size) && size > 0 ? size : null;
+};
+const threadDispatch = createThreadDispatchService(deps, store, threadLaunch, store.threadDispatch, {
+  checkProvider: checkThreadProvider, readyDescriptors: threadDescriptors, targetWindow: threadTargetWindow,
+  hubModels: async (actor, projectId) => {
+    const project = await store.projects.byId(asProjectId(projectId));
+    if (!project) return [];
+    return (await providerRepo.list())
+      .filter(provider => canUseProvider(actor, provider, project.teamId ?? null).ok)
+      .flatMap(provider => provider.models.map(model => hubModelId(provider.slug,model.id)));
+  },
+  history: (source, cursor) => store.agentHandoffs.historyFor(source, cursor),
+  actualPayloadText: async (sessionId, id) => {
+    const delivery = await store.deliveries.byId(id);
+    const p = delivery?.payload;
+    return delivery?.sessionId === sessionId && p && typeof p === 'object' && 'text' in p && typeof p.text === 'string' ? p.text : null;
+  },
+  historyPolicy: threadHistoryPolicy(readEnv('HUB_THREAD_HISTORY_RECIPIENTS') ?? undefined)
+});
+// Turning off new enrollments does not restore independent Session writers for
+// previously managed topics. Reconcile committed heads after a process restart.
+schedules.every(1_000, () => { void threadDispatch.reconcile().catch(() => log('对话队首未推进，已保留原消息')); });
+const threadTurnRows = createSqliteThreadTurns(store.db);
+const threadApprovals = createThreadApprovalService(deps, store, threadLaunch, threadTurnRows, (thread, binding, turn, delivery) => {
+  const row = store.db.prepare(`SELECT t.session_id AS sessionId,b.account_id AS accountId,b.project_id AS projectId,t.seq
+    FROM human_thread_turns t JOIN human_thread_bindings b ON b.id=t.binding_id AND b.thread_id=t.thread_id AND b.session_id=t.session_id
+    WHERE t.thread_id=? AND t.binding_id=? AND t.id=? AND t.delivery_id=?`).get(thread, binding, turn, delivery);
+  return row ? {sessionId:String(row.sessionId),accountId:String(row.accountId),projectId:String(row.projectId),seq:Number(row.seq)} : null;
+}, {
+  turnForDelivery: createSqliteThreadApprovalTurnLookup(store.db),
+  approvalEvidence: async ({sessionId,workerId,startAttemptId,dispatchAttemptId,deliveryId,approvalId}) =>
+    await deps.gateway.inspectTurnApproval?.({sessionId:asSessionId(sessionId),workerId,startAttemptId,dispatchAttemptId,deliveryId,approvalId}) ?? false
+});
 const workspaceSweeps = createSqliteWorkspaceSweeps(store.db);
 // 清理（ADR 0027 阶段 3）：按 PR 合并 / 任务结束判断，删工作空间时一起删检查点 ref
 deps.cleanup = {
@@ -1172,13 +1282,7 @@ const agentHandoff = createAgentHandoffService({
     return !!project && project.deletedAt == null && setupNotReady(workspace, project.worktree?.setup?.waitForSetup ?? true) === null;
   },
   workerUseAllowed: async (actor, workerId) => (await authorizeWorker(deps.access, actor, workerId)).ok,
-  readyDescriptors: async (workerId) => {
-    if (!deps.gateway.sessionStartConnection?.(workerId)) return null;
-    return catalog.list().flatMap(({ id }) => {
-      const descriptor = catalog.descriptorOn?.(workerId, id);
-      return descriptor ? [descriptor] : [];
-    });
-  },
+  readyDescriptors: threadDescriptors,
   providerAllowed: async (_actor, workerId, descriptor, model) => {
     // First release supports native, advertised models only. A Hub provider changes startup wiring.
     if (parseHubModel(model)) return false;
@@ -1189,11 +1293,7 @@ const agentHandoff = createAgentHandoffService({
     return !choice || choice.metadata?.selectable !== false;
   },
   history: (id, cursor) => store.agentHandoffs.historyFor(id, cursor),
-  targetWindow: async (workerId, agentId, model) => {
-    const option = catalog.descriptorOn?.(workerId, asAgentId(agentId))?.options.find(({ category }) => category === 'model');
-    const size = option && optionValues(option).find(({ value }) => value === model)?.metadata?.contextWindow;
-    return typeof size === 'number' && Number.isSafeInteger(size) && size > 0 ? size : null;
-  },
+  targetWindow: threadTargetWindow,
   startupState: handoffStartup.metadataState,
   firstCompleted: (record) => handoffFirstEnded(deps, record),
   now: deps.now,
@@ -1670,6 +1770,26 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
   botConversations,
   botWork,
   modelFavorites: createSqliteModelFavorites(store.db),
+  threadDrafts: createSqliteThreadDrafts(store.db),
+  humanThreads: {
+    organization: createThreadOrganizationService(deps,store,threadTurnRows,createSqliteThreadOrganization(store.db)),
+    steer: createThreadSteerService(deps,store,threadLaunch,createSqliteThreadSteer(store.db),deps.gateway),
+    launch: threadLaunch,
+    turns: createThreadTurnsService(deps, store, threadLaunch, threadTurnRows),
+    dispatch: threadDispatch,
+    events: createThreadEventsService(deps, store, store.threadEvents,threadApprovals),
+    approvals: threadApprovals,
+    legacy: createLegacyThreadView(deps, store, {
+      bySession: id => lookupLegacyThread(store.db, id),
+      byThread: id => lookupLegacyThreadById(store.db, id),
+      page: (id, after, limit) => readLegacyThreadPage(store.db, id, after, limit),
+      version: store.threadLaunch.version
+    }),
+    identify: id => {
+      const binding = store.threadLaunch.bySession(id);
+      return binding ? { threadId: binding.threadId, projectId: binding.projectId } : null;
+    }
+  },
   terminalBridge,
   developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port, browser: developmentBrowser, ingress: browserIngress },
   ...(browserIngress.remoteOrigin ? { browserOriginHost: new URL(browserIngress.remoteOrigin).host } : {}),

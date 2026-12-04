@@ -39,7 +39,7 @@ export class TurnOutbox {
     const fileStat = lstatSync(file);
     if (!fileStat.isFile() || (fileStat.mode & 0o077) !== 0 || (process.getuid && fileStat.uid !== process.getuid())) throw new Error('receipt database must be private and owned by worker');
     this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS receipts (session_id TEXT NOT NULL, start_id TEXT NOT NULL, dispatch_id TEXT NOT NULL, delivery_id TEXT NOT NULL, frame TEXT, PRIMARY KEY(session_id,start_id,dispatch_id,delivery_id));');
+    this.db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS receipts (session_id TEXT NOT NULL, start_id TEXT NOT NULL, dispatch_id TEXT NOT NULL, delivery_id TEXT NOT NULL, frame TEXT, PRIMARY KEY(session_id,start_id,dispatch_id,delivery_id)); CREATE TABLE IF NOT EXISTS steer_claims (message_id TEXT PRIMARY KEY);');
   }
   reserve(key: Key): 'reserved' | 'full' | 'duplicate' {
     if (Buffer.byteLength(JSON.stringify(key)) > 2048) return 'full';
@@ -66,6 +66,21 @@ export class TurnOutbox {
   }
   hasDelivery(deliveryId: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM receipts WHERE delivery_id = ?').get(deliveryId);
+  }
+  hasActive(key:Key):boolean {
+    return !!this.db.prepare('SELECT 1 FROM receipts WHERE session_id=? AND start_id=? AND dispatch_id=? AND delivery_id=? AND frame IS NULL').get(key.sessionId,key.startAttemptId,key.dispatchAttemptId,key.deliveryId);
+  }
+  hasSteerClaim(messageId:string):boolean {
+    return !!this.db.prepare('SELECT 1 FROM steer_claims WHERE message_id=?').get(messageId);
+  }
+  claimSteer(messageId:string):'claimed'|'duplicate'|'full' {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const count=this.db.prepare('SELECT count(*) AS n FROM steer_claims').get() as {n:number};
+      if (this.db.prepare('SELECT 1 FROM steer_claims WHERE message_id=?').get(messageId)) {this.db.exec('ROLLBACK');return 'duplicate';}
+      if (count.n>=10000) {this.db.exec('ROLLBACK');return 'full';}
+      this.db.prepare('INSERT INTO steer_claims VALUES (?)').run(messageId);this.db.exec('COMMIT');return 'claimed';
+    } catch (error) {try {this.db.exec('ROLLBACK');} catch {} throw error;}
   }
   ack(key: Key): void {
     this.db.prepare('DELETE FROM receipts WHERE session_id = ? AND start_id = ? AND dispatch_id = ? AND delivery_id = ? AND frame IS NOT NULL').run(key.sessionId, key.startAttemptId, key.dispatchAttemptId, key.deliveryId);

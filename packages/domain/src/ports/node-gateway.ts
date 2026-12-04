@@ -14,6 +14,8 @@ import type { WorkspaceGit } from './workspace-git.ts';
 import type { WorkspaceGroupGit } from './workspace-group-git.ts';
 import type { BranchSpec } from './agent-runtime.ts';
 
+export type ThreadSteerTarget = {sessionId:SessionId;workerId:string;startAttemptId:string;dispatchAttemptId:string;deliveryId:string;agentId:string;model:string};
+
 /**
  * Server → Worker 指令。从第一天就是双向的：只够回传执行事件的通道，
  * 将来做「自动下发安装」时要重构成双向（定位 §5 特别说明）。
@@ -21,6 +23,8 @@ import type { BranchSpec } from './agent-runtime.ts';
 export type WorkerCommand =
   | {
       readonly kind: 'start_session';
+      /** Hub-only ownership evidence for starting a Thread's FIFO head. Not projected to wire. */
+      readonly threadDeliveryId?: string;
       readonly sessionId: SessionId;
       /** 落点：交给哪台 Worker。后续 prompt / interrupt 都按会话跟着它走。 */
       readonly workerId: string;
@@ -95,6 +99,7 @@ export type WorkerCommand =
       readonly sessionId: SessionId;
       readonly approvalId: string;
       readonly decision: 'allow' | 'deny';
+      readonly expectedTurnApproval?: { readonly startAttemptId: string; readonly dispatchAttemptId: string; readonly deliveryId: string };
       readonly author?: { readonly id: string; readonly name: string };
     }
   | { readonly kind: 'dispose'; readonly sessionId: SessionId };
@@ -156,11 +161,15 @@ export interface NodeGateway {
   supportsOpenCodeRelayCatalog?(workerId: string): boolean;
   supportsTurnReceipt?(sessionId: SessionId, workerId: string, startAttemptId: string): boolean;
   supportsTurnModel?(sessionId: SessionId, workerId: string, startAttemptId: string): boolean;
+  supportsTurnApproval?(sessionId: SessionId, workerId: string, startAttemptId: string): boolean;
   /** Opaque identity of the current eligible connection, or null if unavailable. */
   sessionStartConnection?(workerId: string): string | null;
   sessionModelResumeConnection?(workerId: string, requireReverify?: boolean): string | null;
   sessionModelResumeInspectionConnection?(workerId: string): string | null;
   inspectModelResume?(input: { sessionId: SessionId; workerId: string; connectionId: string; workspaceRoot: string; agentSessionRef: string; model: string }): Promise<Result<{ state: 'matched'; generation: string } | { state: 'absent' | 'busy' | 'unverified' | 'mismatch' }, DomainError>>;
+  inspectTurnApproval?(input:{sessionId:SessionId;workerId:string;startAttemptId:string;dispatchAttemptId:string;deliveryId:string;approvalId:string}):Promise<boolean>;
+  inspectThreadSteer?(input:ThreadSteerTarget):Promise<boolean>;
+  steerThreadTurn?(input:ThreadSteerTarget & {messageId:string;text:string}):Promise<'accepted'|'not_sent'|'unknown'>;
   prepareModelResume?(command: Extract<WorkerCommand, { kind: 'start_session' }>, phase: 'reserve' | 'cutover'): Promise<Result<void, DomainError>>;
   /** Release the provisional generation only after the application has committed its proof. */
   acceptModelResume?(sessionId: SessionId, workerId: string, attemptId: string, connectionId: string): boolean;

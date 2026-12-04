@@ -15,7 +15,9 @@ export interface DeleteSessionDeps extends Pick<Deps, 'sessions' | 'tasks' | 'pr
   // 容器会话没有任务：按组合工作空间 / bot 找回项目（#221 步骤 7）。
   Pick<Deps, 'workspaceGroups' | 'bots' | 'workspaces'>,
   Partial<Pick<SessionWorktreeDeps, 'gateway' | 'git' | 'now' | 'workdirSafety'>>,
-  Partial<Pick<Deps, 'cleanup'>> {}
+  Partial<Pick<Deps, 'cleanup'>> {
+  readonly threadWriter?: Pick<NonNullable<Deps['threadWriter']>, 'isBound'>;
+}
 
 export interface DeleteSessionOptions {
   /** 同时拆独占的临时 worktree。不传则按项目规则 deleteWorktreeOnSessionDelete（默认关）。 */
@@ -46,6 +48,7 @@ export async function deleteSessionUseCase(
   const project = await projectOfSessionOrigin(deps, session);
   const allowed = await authorizeSession(deps.access, who.value, project, session, 'session.delete');
   if (!allowed.ok) return allowed;
+  if (deps.threadWriter?.isBound(sessionId)) return err(conflict('此执行属于对话，不能单独删除'));
   if (isBusy(allowed.value)) return err(conflict('会话还在跑，先停止再删除'));
   let removeWorktree = options.removeWorktree;
   if (removeWorktree === undefined && project) {

@@ -64,9 +64,9 @@ export async function admitPlannedPlacement(
  */
 export async function ensureHosted(
   deps: Pick<Deps, 'hosting' | 'tasks' | 'taskGate' | 'projects' | 'gateway' | 'sessions' | 'workspaces' | 'bots' | 'workspaceGroups' | 'now'> &
-    Partial<Pick<Deps, 'toolGrants' | 'environment' | 'branchAttempts' | 'agentHandoffs' | 'deliveries' | 'plannedWorktreeGuard' | 'modelResumes'>>,
+    Partial<Pick<Deps, 'toolGrants' | 'environment' | 'branchAttempts' | 'agentHandoffs' | 'deliveries' | 'plannedWorktreeGuard' | 'modelResumes' | 'threadWriter'>>,
   session: Session,
-  options: { readonly requireFresh?: boolean } = {}
+  options: { readonly requireFresh?: boolean; readonly threadDeliveryId?: string } = {}
 ): Promise<Result<void, DomainError>> {
   const handoff = await handoffRecord(deps, session.id);
   if (!handoff.ok) return handoff;
@@ -79,9 +79,9 @@ export async function ensureHosted(
 
 async function ensureHostedAdmitted(
   deps: Pick<Deps, 'hosting' | 'tasks' | 'projects' | 'gateway' | 'sessions' | 'workspaces' | 'bots' | 'workspaceGroups' | 'now'> &
-    Partial<Pick<Deps, 'toolGrants' | 'environment' | 'plannedWorktreeGuard'>>,
+    Partial<Pick<Deps, 'toolGrants' | 'environment' | 'plannedWorktreeGuard' | 'threadWriter'>>,
   session: Session,
-  options: { readonly requireFresh?: boolean }
+  options: { readonly requireFresh?: boolean; readonly threadDeliveryId?: string }
 ): Promise<Result<void, DomainError>> {
   // 托管会发出真实命令，不能靠公用工作空间的登记项目认领会话（包括已有进程的快路径）。
   const project = await projectOfSessionOrigin(deps, session);
@@ -105,6 +105,8 @@ async function ensureHostedAdmitted(
       if (!deps.toolGrants || grant !== null) return admitPlannedPlacement(deps, session, { verify: false });
     }
   }
+  const frozenOptions = options.threadDeliveryId ? deps.threadWriter?.startOptions?.(session.id,options.threadDeliveryId) : undefined;
+  if (options.threadDeliveryId && !frozenOptions) return err(conflict('无法核实该回合的启动配置'));
   const admission = await admitPlannedPlacement(deps, session);
   if (!admission.ok) return admission;
   if (deps.hosting.has(session.id)) deps.hosting.drop(session.id);
@@ -148,6 +150,8 @@ async function ensureHostedAdmitted(
   const { root } = await locationOf(deps, project, placed);
   const started = await startSessionUseCase(deps, {
     session: placed,
+    ...(frozenOptions ? { inheritedOptions:frozenOptions } : {}),
+    ...(options.threadDeliveryId ? { threadDeliveryId: options.threadDeliveryId } : {}),
     workspaceRoot: root,
     resume: { agentSessionRef: session.agentSessionRef, cursor: session.lastSeq },
     // 重新托管失败不改写状态：会话可能早就 done，只是这次拉不起来，下一次还能重试。

@@ -5,7 +5,7 @@ import { COORDINATOR_TITLE, UNASSIGNED_TITLE } from '../../atoms/session-groups.
 import { useCoordinators } from '../../shell/coordinators.ts';
 import { useDelegations } from '../../shell/delegations.ts';
 import { DelegationOriginBanner, DelegationPanel } from './delegation-panel.tsx';
-import { DelegateDialog } from './delegate-dialog.tsx';
+import { ManagedThreadChat } from './managed-thread-chat.tsx';
 import { AttentionAutoAck } from '../../atoms/attention.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ArtifactDto, AttachmentInputDto, CanvasDto, SessionDto } from '../../shell/api.ts';
@@ -16,6 +16,7 @@ import { useDisplaySettings } from '../../atoms/display-preferences.tsx';
 import { groupTimeline } from '../../atoms/timeline-groups.ts';
 import { DisplaySettingsDialog } from '../../atoms/display-settings-dialog.tsx';
 import { Composer } from '../../atoms/composer.tsx';
+import { newClientMessageId } from '../../atoms/pending-prompt.ts';
 import { formatRoute } from '../../shell/route.ts';
 import { HandoffGate } from '../../atoms/agent-handoff.tsx';
 import { CONTINUE_DISABLED_HINT, ContinueDialog, canContinueElsewhere } from './continue-elsewhere.tsx';
@@ -80,6 +81,8 @@ import { SessionSwitcher } from './session-switcher.tsx';
 import { useAccount } from '../../shell/account-context.ts';
 import { useScrollPositionStore } from '../../atoms/scroll-position-context.tsx';
 import { workspaceSetup } from './worktree-config.ts';
+import { threadRequest } from './thread-draft-storage.ts';
+import type { ThreadIdentity } from '../../shell/app.tsx';
 
 interface Props {
   readonly canvas: CanvasDto;
@@ -115,6 +118,8 @@ interface Props {
   readonly isOriginActive?: () => boolean;
   readonly initialTarget?: 'messages' | 'timeline';
   readonly directBotId?: string;
+  readonly thread?: ThreadIdentity;
+  readonly legacyThread?: { readonly threadId: string; readonly readOnly: true } | undefined;
 }
 
 /**
@@ -176,7 +181,7 @@ export function FocusView({
   onChangeOption,
   windowChrome,
   independentWorkdir = false,
-  documentTabs, globalNav, projectNav, streamState, documentHost, isOriginActive, initialTarget, directBotId
+  documentTabs, globalNav, projectNav, streamState, documentHost, isOriginActive, initialTarget, directBotId, thread, legacyThread
 }: Props) {
   const account = useAccount();
   const originLife = useRef<object | null>(null);
@@ -492,7 +497,7 @@ export function FocusView({
   // 主会话要在标题上认得出自己；没有登记的无任务会话（bot / 群）不留空标题。
   const { ids: coordinatorIds } = useCoordinators(canvas.project.id);
   const isCoordinatorSession = coordinatorIds.has(session.id);
-  const [delegating, setDelegating] = useState(false);
+  const [delegationHistoryOpen, setDelegationHistoryOpen] = useState(false);
   // 执行会话的来路：只有它的目录确实是从某条登记过的主任目录拉出来的 worktree，
   // 才去问那条主会话的派工记录；能对上 executionSessionId 才算「派工的执行会话」。
   const originBaseWorkspaceId = (() => {
@@ -510,7 +515,7 @@ export function FocusView({
   const delivery = usePromptDelivery({
     sessionId: session.id,
     blocks,
-    send: (text, attachments, clientMessageId, modelSelection) => api.prompt(session.id, text, attachments, clientMessageId, modelSelection)
+    send: (text, attachments, clientMessageId, modelSelection) => thread ? Promise.reject(new Error('请从对话发送消息')) : api.prompt(session.id, text, attachments, clientMessageId, modelSelection)
   });
   const status = live?.status ?? session.status;
   const reason = live?.reason ?? null;
@@ -609,10 +614,10 @@ export function FocusView({
           name: command.name,
           hint: command.description ?? command.hint ?? '运行时命令',
           ...(insert ? { insert } : {}),
-          run: () => api.prompt(session.id, `/${command.name}`, [])
+          run: () => thread ? Promise.reject(new Error('此对话暂不支持运行时命令')) : api.prompt(session.id, `/${command.name}`, [])
         };
       }),
-    [live?.commands, session.id]
+    [live?.commands, session.id, thread]
   );
 
   useEffect(() => {
@@ -1029,6 +1034,7 @@ export function FocusView({
   return (
     <div ref={viewRef} data-focus-view className="flex min-h-0 flex-1 bg-canvas">
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      {legacyThread ? <div className="border-b border-hair px-4 py-2 text-meta text-secondary">这条会话有只读历史。 <a className="text-link underline" href={formatRoute({ page: 'thread', threadId: legacyThread.threadId })}>查看历史对话</a></div> : null}
       <header
         className={`flex h-[48px] min-w-0 shrink-0 items-center gap-0 border-b border-hair px-1 sm:gap-1 md:h-12 md:px-3 ${windowChrome ? 'window-drag cursor-move select-none' : ''}`}
         style={windowChrome?.onSwipe ? { touchAction: 'pan-y' } : undefined}
@@ -1044,7 +1050,7 @@ export function FocusView({
         ) : null}
         {onProjectNavigation ? <button type="button" className="flex size-[44px] shrink-0 items-center justify-center text-tertiary hover:text-primary lg:hidden" aria-label="项目与全部会话" title="项目与全部会话" onClick={onProjectNavigation}>☰</button> : null}
         <div className="min-w-0 flex-1">
-          {renaming ? (
+          {thread?.managed ? <h1 className="truncate text-body text-primary">{session.title || '对话'}</h1> : renaming ? (
             <input
               autoFocus
               value={titleDraft}
@@ -1074,21 +1080,21 @@ export function FocusView({
           )}
 
         </div>
-        <StatusPill
+        {!thread?.managed ? <StatusPill
           status={status}
           uncertain={uncertainTurn}
           reason={reason}
           lastSeq={live?.lastSeq ?? session.lastSeq}
           attention={status === 'done' && answerItem ? { possible: answerItem.possible } : null}
           compact={tightHeader}
-        />
+        /> : null}
         {documentTabs ?? (narrow && !independentWorkdir ? <SessionSwitcher canvas={canvas} session={session} compact status={status} lastSeq={live?.lastSeq ?? session.lastSeq} onOpen={onOpenSession} /> : null)}
         {!veryNarrow ? <div role="toolbar" aria-label="会话工具" data-testid="session-tabs" className="flex min-w-7 shrink items-center gap-0.5 overflow-x-auto">
           {tabs.map((t) => <button key={t} type="button" id={`session-tab-${t}`} data-testid={`session-tab-${t}`} aria-pressed={tab === t} aria-label={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} onClick={() => { setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} className={`min-h-[44px] rounded-sm text-meta ${narrow ? 'min-w-7 px-1' : 'px-2'} ${tab === t ? 'border-b-2 border-sage text-primary' : 'text-tertiary hover:text-primary'}`}>{narrow ? <span aria-hidden>{t === 'files' ? '▤' : t === 'changes' ? '◫' : 'ⓘ'}</span> : sessionTabLabel(t, t === 'changes' ? changeCount : undefined)}</button>)}
         </div> : null}
         {!narrow ? <DevelopmentServicesButton /> : null}
         <span className="flex shrink-0 items-center">
-          <Dropdown key={session.id} label="更多" icon="⋯" triggerRef={moreRef} testId="session-more-trigger" menuClassName="max-h-[min(75dvh,640px)] overflow-y-auto overscroll-contain">
+          {thread?.managed ? (veryNarrow ? <Dropdown label="工具" icon="⋯" triggerRef={moreRef}>{close => <MenuGroup label="工作区工具">{tabs.map(t => <MenuItem key={t} title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} onClick={() => { close(); setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} />)}</MenuGroup>}</Dropdown> : null) : <Dropdown key={session.id} label="更多" icon="⋯" triggerRef={moreRef} testId="session-more-trigger" menuClassName="max-h-[min(75dvh,640px)] overflow-y-auto overscroll-contain">
             {(close) => (
               <SessionMenuPages narrow={narrow}>{(page, navigate) => <>
                 {narrow && page === 'home' ? <MenuGroup label="工具">
@@ -1142,7 +1148,7 @@ export function FocusView({
                   <MenuItem
                     title="开一条侧聊…"
                     hint={session.taskId === null
-                      ? '这条会话还没归到任务：先派工到任务才能开侧聊'
+                      ? '这条会话不属于任务，暂不能开侧聊'
                       : session.kind === 'side' ? '侧聊不能再生侧聊' : '用同一个工作目录和模型，单独问一轮，不打断这条会话'}
                     testId="session-side-open"
                     disabled={session.taskId === null || session.kind === 'side' || !('workspaceId' in session && session.workspaceId !== null)}
@@ -1162,17 +1168,7 @@ export function FocusView({
                       });
                     }}
                   />
-                  {isCoordinatorSession ? (
-                    <MenuItem
-                      title="派工到任务…"
-                      hint="选一个同项目的任务，让它在这个仓库的独立目录里干活，主目录不动"
-                      testId="session-delegate"
-                      onClick={() => {
-                        close();
-                        setDelegating(true);
-                      }}
-                    />
-                  ) : null}
+                  {isCoordinatorSession ? <MenuItem title="历史派工记录" onClick={() => { close(); setDelegationHistoryOpen(true); }} /> : null}
                   <MenuItem
                     title="换个地方继续…"
                     hint={session.taskId === null                      ? '这条会话还没归到任务：换个地方继续要给任务建目录'
@@ -1245,7 +1241,7 @@ export function FocusView({
                 </> : null}
               </>}</SessionMenuPages>
             )}
-          </Dropdown>
+          </Dropdown>}
           {windowChrome?.actions}
         </span>
       </header>
@@ -1266,14 +1262,7 @@ export function FocusView({
       {!provenanceOpen && groupId !== null ? <SessionGroupLine groupId={groupId} attentionOnly /> : null}
       {provenanceOpen ? <Sheet title="会话来历" testId="session-provenance-sheet" onClose={() => setProvenanceOpen(false)}><ProvenanceRow sessionId={session.id} />{!['running', 'failed'].includes(workspaceSetup(workspace)?.state ?? '') ? <WorktreeStatusLine workspace={workspace} projectId={canvas.project.id} /> : null}{groupId !== null ? <SessionGroupLine groupId={groupId} /> : null}</Sheet> : null}
       <AttentionAutoAck sessionId={session.id} />
-      {isCoordinatorSession ? (
-        <DelegationPanel
-          coordinatorSessionId={session.id}
-          tasks={canvas.tasks}
-          onOpenSession={onOpenSession}
-          onStart={() => setDelegating(true)}
-        />
-      ) : originRecord === null ? null : (
+      {originRecord === null ? null : (
         <DelegationOriginBanner
           record={originRecord}
           taskTitle={task?.title ?? null}
@@ -1300,14 +1289,7 @@ export function FocusView({
           onClose={() => setWorkspaceOpen(false)}
         />
       ) : null}
-      {delegating ? (
-        <DelegateDialog
-          canvas={canvas}
-          session={session}
-          onClose={() => setDelegating(false)}
-          onStarted={() => setDelegating(false)}
-        />
-      ) : null}
+      {delegationHistoryOpen ? <Sheet title="历史派工记录" onClose={() => setDelegationHistoryOpen(false)}><DelegationPanel coordinatorSessionId={session.id} tasks={canvas.tasks} onOpenSession={(id) => { setDelegationHistoryOpen(false); onOpenSession(id); }} /></Sheet> : null}
       {subagentPath.length > 0 ? (
         <SubagentPanel
           blocks={blocks}
@@ -1385,6 +1367,7 @@ export function FocusView({
       {/* 会话内搜索：夹在页签和对话区之间，只有对话页签用得上；命中数由它直接写在下面这个滚动容器上 */}
       <div className="flex min-h-0 min-w-0 flex-1">
       <div className={`flex min-h-0 min-w-0 flex-1 flex-col ${tab === 'chat' || (splitAvailable && !expandedChanges) ? '' : 'hidden'}`}>
+      {thread?.managed ? <ManagedThreadChat key={thread.threadId} thread={thread} /> : <>
       <FindInSession open={findOpen && tab === 'chat'} onOpenChange={setFindOpen} scrollerRef={scroller} resetKey={session.id} />
 
       <div className="relative flex min-h-0 flex-1 flex-col">
@@ -1601,7 +1584,7 @@ export function FocusView({
             </p>
           ) : null}
           <ApprovalBar host={viewRef} blocks={approvalBlocks} sessionId={session.id} accountId={account?.id ?? null} />
-          {directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
+          {thread ? <ThreadComposer key={thread.threadId} thread={thread} /> : directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
             large
             disableModelSelection={!!originRecord}
             allowOfflineSend
@@ -1668,6 +1651,7 @@ export function FocusView({
           ) : null}
         </div>
       </div>
+      </>}
       </div>
       {tab !== 'chat' || visited.size > 1 ? <div className={`${tab === 'chat' ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-col ${splitAvailable && !expandedChanges ? 'w-1/2 shrink-0 border-l border-hair' : 'flex-1'}`} data-testid="session-tool-panel" data-active-tool={tab}>
         <div className="flex min-h-10 shrink-0 items-center gap-2 border-b border-hair px-3">
@@ -1760,4 +1744,37 @@ function TurnFrag({ badge, onOpen, children }: { badge: TurnRow | null; onOpen: 
       {children}
     </>
   );
+}
+
+/** Thread turns have their own idempotency key; never fall back to the Session prompt endpoint. */
+function ThreadComposer({ thread }: { thread: ThreadIdentity }) {
+  const account = useAccount();
+  const storageKey = `agent-hub.thread-compose.v1:${encodeURIComponent(account?.id ?? '')}:${encodeURIComponent(thread.threadId)}`;
+  type Pending = { messageId: string; text: string };
+  const [state, setState] = useState<{ text: string; pending: Pending | null }>(() => {
+    try { return JSON.parse(localStorage.getItem(storageKey) ?? '{"text":"","pending":null}'); } catch { return { text: '', pending: null }; }
+  });
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState('');
+  const alive = useRef(true);
+  const controller = useRef(new AbortController());
+  useEffect(() => { alive.current = true; controller.current = new AbortController(); return () => { alive.current = false; controller.current.abort(); }; }, []);
+  const update = (next: typeof state) => { setState(next); try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* in-memory draft remains */ } };
+  const send = async (pending: Pending) => {
+    if (busy || !thread.canSend) return;
+    update({ ...state, pending }); setBusy(true); setStatus('正在提交…');
+    try {
+      const response = await threadRequest<{ receipt?: { threadId: string; sessionId: string; messageId: string } }>(`/api/threads/${encodeURIComponent(thread.threadId)}/turns`, {
+        method: 'POST', signal: controller.current.signal, body: JSON.stringify(pending)
+      });
+      if (!alive.current) return;
+      const receipt = response.data.receipt;
+      if ((response.status === 200 || response.status === 202) && receipt?.threadId === thread.threadId && receipt.sessionId === thread.sessionId && receipt.messageId === pending.messageId) {
+        update({ text: '', pending: null }); setStatus('已提交，正在等待运行结果。');
+      } else setStatus('提交结果未确认，原文已保留；可用同一条消息重试。');
+    } catch { if (alive.current) setStatus('提交结果未知，原文已保留；可用同一条消息重试。'); }
+    finally { if (alive.current) setBusy(false); }
+  };
+  if (!thread.canSend) return <div className="rounded-md border border-hair p-3 text-sub text-secondary">此对话为只读。{thread.model === '' ? <a href={formatRoute({ page: 'thread', threadId: thread.threadId })} className="ml-2 text-link underline">打开对话</a> : null}</div>;
+  return <div className="rounded-md border border-hair bg-panel p-3"><label className="sr-only" htmlFor="thread-continuation">继续对话</label><textarea id="thread-continuation" maxLength={32000} className="min-h-20 w-full resize-y bg-transparent text-body text-primary outline-none" placeholder="继续这段对话…" value={state.text} disabled={busy || !!state.pending} onChange={(event) => update({ ...state, text: event.target.value })} /><div className="flex items-center justify-between gap-3"><p role="status" className="text-meta text-secondary">{status || `当前 Agent：${thread.agentId} · ${thread.model}。暂不支持切换运行时。`}</p><button type="button" className="min-h-11 rounded-control bg-fg px-4 text-sub text-bg disabled:opacity-40" disabled={busy || (!state.pending && !state.text.trim())} onClick={() => void send(state.pending ?? { messageId: `msg_${newClientMessageId()}`, text: state.text })}>{state.pending ? '重试提交' : '发送'}</button></div></div>;
 }

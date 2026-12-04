@@ -203,6 +203,14 @@ import { installBotConversationRoutes } from './bot-conversation-routes.ts';
 import type { BotConversationService } from './bot-conversation.ts';
 import { installBotWorkRoutes } from './bot-work-routes.ts';
 import { installModelFavoritesRoutes } from './model-favorites-routes.ts';
+import { installThreadDraftRoutes } from './thread-draft-routes.ts';
+import { installThreadLaunchRoutes } from './thread-launch-routes.ts';
+import { installThreadTurnsRoutes } from './thread-turns-routes.ts';
+import { installLegacyThreadViewRoutes } from './legacy-thread-view-routes.ts';
+import { installThreadEventsRoutes } from './thread-events-routes.ts';
+import { installThreadApprovalRoutes } from './thread-approval-routes.ts';
+import { installThreadOrganizationRoutes } from './thread-organization-routes.ts';
+import { installThreadSteerRoutes } from './thread-steer-routes.ts';
 import type { BotWorkService } from './bot-work.ts';
 import { agentProfileDto } from './agent-ref-dto.ts';
 import { installMemoryRoutes, type MemoryRouteDeps } from './memory-routes.ts';
@@ -305,6 +313,18 @@ export interface AppOptions {
   readonly botConversations?: BotConversationService;
   readonly botWork?: BotWorkService;
   readonly modelFavorites?: Parameters<typeof installModelFavoritesRoutes>[1];
+  readonly threadDrafts?: Parameters<typeof installThreadDraftRoutes>[1];
+  readonly humanThreads?: {
+    readonly organization: Parameters<typeof installThreadOrganizationRoutes>[1];
+    readonly steer: Parameters<typeof installThreadSteerRoutes>[1];
+    readonly launch: Parameters<typeof installThreadLaunchRoutes>[1];
+    readonly turns: Parameters<typeof installThreadTurnsRoutes>[1];
+    readonly dispatch: NonNullable<Parameters<typeof installThreadTurnsRoutes>[3]>;
+    readonly events: Parameters<typeof installThreadEventsRoutes>[1];
+    readonly approvals: Parameters<typeof installThreadApprovalRoutes>[1];
+    readonly legacy: Parameters<typeof installLegacyThreadViewRoutes>[1];
+    readonly identify: (sessionId: string) => { threadId: string; projectId: string } | null;
+  };
   /** 上下文策略（ADR 0020）。 */
   readonly context?: ContextService;
   /** 工作空间文件浏览（ADR 0025）。 */
@@ -378,6 +398,13 @@ export function createApp(options: AppOptions): Hono {
   installManagedRuntimeAssetCachePolicy(app);
 
   // Include authentication/guard failures in the no-store policy as well.
+  const threadPaths = ['/api/me/thread-drafts', '/api/me/thread-drafts/*', '/api/threads/*', '/api/legacy-threads/*', '/api/projects/:id/threads', '/api/me/thread-organization', '/api/me/thread-organization/*'];
+  for (const path of threadPaths) {
+    app.use(path, async (c, next) => {
+      c.header('Cache-Control', 'no-store');
+      await next();
+    });
+  }
   app.use('/api/sessions/:sessionId/terminal-availability', async (c, next) => {
     c.header('Cache-Control', 'no-store');
     await next();
@@ -433,6 +460,16 @@ export function createApp(options: AppOptions): Hono {
   let subjectOf: SubjectOf = () => NO_AUTH_SUBJECT;
   if (options.auth) {
     ({ principalOf, subjectOf } = installAuth(app, options.auth));
+    // Precondition, not an identity source: a frozen offline operation belongs
+    // to the account that composed it even if another tab replaced the cookie.
+    for (const path of threadPaths) app.use(path, async (c,next) => {
+      const expected = c.req.header('x-hub-expected-account');
+      if (expected !== undefined) {
+        const actor = principalOf(c);
+        if (!actor || actor.via || actor.user.id !== expected) return fail(c,forbidden('当前登录账号已变化，请返回原账号继续'));
+      }
+      await next();
+    });
     // Independent terminals enforce their own cookie-only, project-read and
     // worker shell policy; generic project.update is not their permission.
     options.workdirTerminals?.install(app);
@@ -492,6 +529,16 @@ export function createApp(options: AppOptions): Hono {
     if (options.botConversations) installBotConversationRoutes(app, options.botConversations, principalOf);
     if (options.botWork) installBotWorkRoutes(app, options.botWork, principalOf);
     if (options.modelFavorites) installModelFavoritesRoutes(app, options.modelFavorites, principalOf);
+    if (options.threadDrafts) installThreadDraftRoutes(app, options.threadDrafts, principalOf);
+    if (options.humanThreads) {
+      installThreadOrganizationRoutes(app, options.humanThreads.organization, principalOf);
+      installThreadSteerRoutes(app, options.humanThreads.steer, principalOf);
+      installThreadLaunchRoutes(app, options.humanThreads.launch, principalOf);
+      installThreadTurnsRoutes(app, options.humanThreads.turns, principalOf, options.humanThreads.dispatch);
+      installThreadEventsRoutes(app, options.humanThreads.events, principalOf);
+      installThreadApprovalRoutes(app, options.humanThreads.approvals, principalOf);
+      installLegacyThreadViewRoutes(app, options.humanThreads.legacy, principalOf);
+    }
     if (options.context) installContextRoutes(app, options.context, subjectOf);
     if (options.files) installFilesRoutes(app, options.files, subjectOf);
     if (options.files && options.diffReview) installReviewRoutes(app, deps, options.files, options.diffReview, principalOf);
@@ -1520,6 +1567,21 @@ export function createApp(options: AppOptions): Hono {
     c.header('Cache-Control', 'no-store');
     if (session === null) return fail(c, notFound('会话不存在'));
     const detail = sessionSchema.parse(session);
+    if (options.humanThreads && session.taskId === null && !session.botId && !session.groupId && session.originProjectId) {
+      const humanThread = options.humanThreads.identify(session.id);
+      if (humanThread?.projectId === session.originProjectId) {
+        const actor = principalOf(c);
+        if (!actor || actor.via) return fail(c, notFound('会话不存在'));
+        const origin = await projectOfSessionOrigin(deps, session);
+        const visible = await authorizeSession(deps.access, actor, origin, session, 'session.read');
+        if (!visible.ok) return fail(c, visible.error);
+        return c.json({ ...detail, humanThread });
+      }
+    }
+    if (options.humanThreads && !session.botId && !session.groupId) {
+      const legacyThread = await options.humanThreads.legacy.marker(principalOf(c), session.id);
+      if (legacyThread) return c.json({ ...detail, legacyThread });
+    }
     if (session.taskId !== null || !session.botId || !session.originProjectId || !deps.botDirect) return c.json(detail);
     return c.json({ ...detail, botContainer: {
       projectId: session.originProjectId, botId: session.botId, direct: deps.botDirect.isBound(session.id)

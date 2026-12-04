@@ -18,6 +18,16 @@ const method = <P extends z.ZodType, R extends z.ZodType>(name: string, capabili
   result
 });
 
+/** Read-only native approval ownership proof; journal sequence remains Hub-only. */
+export const turnApprovalInspect = method('session.turn_approval_inspect', 'sessions', z.object({
+  sessionId:z.string().min(1).max(128), startAttemptId:z.string().min(1).max(128),
+  dispatchAttemptId:z.string().min(1).max(128), deliveryId:z.string().min(1).max(128), approvalId:z.string().min(1).max(256)
+}).strict(), z.object({matched:z.boolean()}).strict());
+
+const steerTarget=z.object({sessionId:z.string().min(1).max(128),startAttemptId:z.string().min(1).max(128),dispatchAttemptId:z.string().min(1).max(128),deliveryId:z.string().min(1).max(128),agentId:z.literal('codex'),model:z.string().min(1).max(2048)}).strict();
+export const threadSteerInspect=method('session.thread_steer_inspect','sessions',steerTarget,z.object({matched:z.boolean()}).strict());
+export const threadSteerWrite=method('session.thread_steer','sessions',steerTarget.extend({messageId:z.string().regex(/^[a-zA-Z0-9_.:-]{1,128}$/),text:z.string().min(1).max(65536).refine(s=>new TextEncoder().encode(s).byteLength<=65536 && s.trim().length>0)}).strict(),z.object({outcome:z.enum(['accepted','not_sent','unknown'])}).strict());
+
 /** A socket-bound, short-lived reservation precedes the explicitly accepted idle cutover. */
 export const modelResumePrepare = method('session.model_resume_prepare', 'sessions', z.object({
   phase: z.enum(['reserve', 'cutover']), sessionId: z.string().min(1),

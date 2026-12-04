@@ -908,6 +908,86 @@ test('turn model wire lowering is bound to current eligible socket and hides hea
   } finally { await h.stop(good, old, ...(replacement ? [replacement] : [])); }
 });
 
+test('turn approval requires individually authenticated negotiated current socket and generation', async () => {
+  const h=await harness({gateway:{echoMs:0},authenticate:async({workerId})=>({ok:true,via:'credential',enrollment:{workerId,enrolledBy:'tester',createdAt:1}}),onTurnReceipt:async()=>true,onTurnReceiptRefused:async()=>true});
+  const base=['turn_receipt_v1',WORKER_CAPABILITY_DURABLE_DELIVERY,WORKER_CAPABILITY_SESSION_START_READY];
+  const good=await h.connect('good',{capabilities:[...base,'turn_approval_v1']}),old=await h.connect('old',{capabilities:base});
+  const sessionId=asSessionId('approval-session');let replacement:Wire|undefined;
+  const start={kind:'start_session' as const,sessionId,workerId:'good',taskId:null,agentId:'codex',workspaceRoot:'/tmp',origin:{kind:'derive' as const},resume:null,options:{},startAttemptId:'gen'};
+  const command={kind:'approval' as const,sessionId,approvalId:'a',decision:'allow' as const,expectedTurnApproval:{startAttemptId:'gen',dispatchAttemptId:'dispatch',deliveryId:'delivery'}};
+  try {
+    assert.ok((await h.gateway.gateway.dispatch(start)).ok);
+    good.ws.send(JSON.stringify({type:'session_start_result',sessionId,startAttemptId:'gen',state:'ready'}));
+    await until(()=>h.gateway.gateway.supportsTurnApproval!(sessionId,'good','gen'));
+    assert.equal(h.gateway.gateway.supportsTurnApproval!(sessionId,'good','wrong'),false);
+    assert.equal((await h.gateway.gateway.dispatch({...command,expectedTurnApproval:{...command.expectedTurnApproval,startAttemptId:'wrong'}})).ok,false);
+    assert.ok((await h.gateway.gateway.dispatch(command)).ok);await until(()=>good.frames.some(f=>f.kind==='approval'));
+    const frame=good.frames.find(f=>f.kind==='approval');assert.ok(frame?.kind==='approval');assert.deepEqual(frame.expectedTurnApproval,command.expectedTurnApproval);
+    replacement=await h.connect('good',{capabilities:base});
+    assert.equal(h.gateway.gateway.supportsTurnApproval!(sessionId,'good','gen'),false);
+    assert.equal((await h.gateway.gateway.dispatch(command)).ok,false);
+    const oldSession=asSessionId('old-approval');assert.ok((await h.gateway.gateway.dispatch({...start,sessionId:oldSession,workerId:'old'})).ok);
+    old.ws.send(JSON.stringify({type:'session_start_result',sessionId:oldSession,startAttemptId:'gen',state:'ready'}));
+    await until(()=>h.gateway.gateway.supportsTurnReceipt!(oldSession,'old','gen'));
+    assert.equal((await h.gateway.gateway.dispatch({...command,sessionId:oldSession})).ok,false);
+    assert.ok((await h.gateway.gateway.dispatch({kind:'approval',sessionId:oldSession,approvalId:'a',decision:'deny'})).ok);
+    await until(()=>old.frames.some(f=>f.kind==='approval'));
+  } finally {await h.stop(good,old,...(replacement?[replacement]:[]));}
+});
+
+test('approval inspection needs negotiated enrolled ready socket and rejects replacement', async () => {
+  let drop=false, result:object={matched:true};
+  const h=await harness({gateway:{echoMs:0},authenticate:async({workerId})=>({ok:true,via:'credential',enrollment:{workerId,enrolledBy:'tester',createdAt:1}}),onTurnReceipt:async()=>true,onTurnReceiptRefused:async()=>true,
+    drop:method=>drop && method==='session.turn_approval_inspect',reply:method=>method==='session.turn_approval_inspect'?result:{ok:true}});
+  const caps=['turn_receipt_v1','turn_approval_v1','turn_approval_inspect_v1',WORKER_CAPABILITY_DURABLE_DELIVERY,WORKER_CAPABILITY_SESSION_START_READY];
+  const worker=await h.connect('inspect',{capabilities:caps}),old=await h.connect('old-inspect',{capabilities:caps.filter(c=>c!=='turn_approval_inspect_v1')});
+  let replacement:Wire|undefined;
+  const g=h.gateway.gateway,sessionId=asSessionId('inspect-session');
+  const start={kind:'start_session' as const,sessionId,workerId:'inspect',taskId:null,agentId:'codex',workspaceRoot:'/tmp',origin:{kind:'derive' as const},resume:null,options:{},startAttemptId:'gen'};
+  const input={sessionId,workerId:'inspect',startAttemptId:'gen',dispatchAttemptId:'dispatch',deliveryId:'delivery',approvalId:'approval'};
+  try {
+    assert.equal(await g.inspectTurnApproval!(input),false);
+    assert.ok((await g.dispatch(start)).ok);worker.ws.send(JSON.stringify({type:'session_start_result',sessionId,startAttemptId:'gen',state:'ready'}));
+    await until(()=>g.supportsTurnApproval!(sessionId,'inspect','gen'));
+    assert.equal(await g.inspectTurnApproval!(input),true);
+    assert.equal(await g.inspectTurnApproval!({...input,startAttemptId:'old'}),false);
+    assert.equal(await g.inspectTurnApproval!({...input,workerId:'old-inspect'}),false);
+    result={matched:true,extra:'forged'};assert.equal(await g.inspectTurnApproval!(input),false);
+    result={matched:true};drop=true;const pending=g.inspectTurnApproval!(input);
+    await until(()=>worker.calls.filter(c=>c.method==='session.turn_approval_inspect').length===3);
+    replacement=await h.connect('inspect',{capabilities:caps});assert.equal(await pending,false);
+    assert.equal(await g.inspectTurnApproval!(input),false);
+  } finally {await h.stop(worker,old,...(replacement?[replacement]:[]));}
+});
+
+test('steer RPC fails closed before dispatch and reports unknown after socket replacement', async () => {
+  let drop=false, result:object={outcome:'accepted'};
+  const h=await harness({gateway:{echoMs:0},authenticate:async({workerId})=>({ok:true,via:'credential',enrollment:{workerId,enrolledBy:'tester',createdAt:1}}),onTurnReceipt:async()=>true,onTurnReceiptRefused:async()=>true,
+    drop:method=>drop && method==='session.thread_steer',reply:method=>method==='session.thread_steer_inspect'?{matched:true}:method==='session.thread_steer'?result:{ok:true}});
+  const caps=['turn_receipt_v1','thread_steer_v1',WORKER_CAPABILITY_DURABLE_DELIVERY,WORKER_CAPABILITY_SESSION_START_READY];
+  const worker=await h.connect('steer',{capabilities:caps}),old=await h.connect('old-steer',{capabilities:caps.filter(c=>c!=='thread_steer_v1')});
+  let replacement:Wire|undefined;
+  const g=h.gateway.gateway,sessionId=asSessionId('steer-session');
+  const start={kind:'start_session' as const,sessionId,workerId:'steer',taskId:null,agentId:'codex',workspaceRoot:'/tmp',origin:{kind:'derive' as const},resume:null,options:{},startAttemptId:'gen'};
+  const input={sessionId,workerId:'steer',startAttemptId:'gen',dispatchAttemptId:'dispatch',deliveryId:'delivery',agentId:'codex',model:'m'};
+  try {
+    assert.equal(await g.inspectThreadSteer!(input),false);assert.equal(await g.steerThreadTurn!({...input,messageId:'m',text:'hi'}),'not_sent');
+    assert.ok((await g.dispatch(start)).ok);worker.ws.send(JSON.stringify({type:'session_start_result',sessionId,startAttemptId:'gen',state:'ready'}));
+    await until(()=>g.supportsTurnReceipt!(sessionId,'steer','gen'));
+    assert.equal(await g.inspectThreadSteer!(input),true);
+    assert.equal(await g.inspectThreadSteer!({...input,agentId:'opencode'}),false);
+    assert.equal(await g.inspectThreadSteer!({...input,workerId:'old-steer'}),false);
+    assert.equal(await g.steerThreadTurn!({...input,messageId:'m',text:'hi'}),'accepted');
+    assert.equal(await g.steerThreadTurn!({...input,startAttemptId:'stale',messageId:'m',text:'hi'}),'not_sent');
+    result={outcome:'accepted',extra:'forged'};
+    assert.equal(await g.steerThreadTurn!({...input,messageId:'m2',text:'hi'}),'unknown');
+    drop=true;const pending=g.steerThreadTurn!({...input,messageId:'m3',text:'hi'});
+    await until(()=>worker.calls.filter(c=>c.method==='session.thread_steer').length===3);
+    replacement=await h.connect('steer',{capabilities:caps});assert.equal(await pending,'unknown');
+    assert.equal(await g.steerThreadTurn!({...input,messageId:'m4',text:'hi'}),'not_sent');
+  } finally {await h.stop(worker,old,...(replacement?[replacement]:[]));}
+});
+
 test('start connection identity rejects a replaced socket and is never sent on the wire', async () => {
   const h = await harness({ gateway: { echoMs: 0 } });
   const hello = { capabilities: [WORKER_CAPABILITY_SESSION_START_READY, WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_SESSION_START_NATIVE_REF] };

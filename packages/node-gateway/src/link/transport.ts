@@ -17,6 +17,9 @@ import {
   WORKER_CAPABILITY_OPTION_RECEIPT,
   WORKER_CAPABILITY_TURN_RECEIPT_V1,
   WORKER_CAPABILITY_TURN_MODEL_V1,
+  WORKER_CAPABILITY_TURN_APPROVAL_V1,
+  WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1,
+  WORKER_CAPABILITY_THREAD_STEER_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1,
   WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
@@ -311,7 +314,7 @@ export function installTransport(ctx: LinkCtx): Transport {
             WORKER_CAPABILITY_MODEL_REVERIFY_V2,
             WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
             WORKER_CAPABILITY_OPTION_RECEIPT,
-            ...(ctx.turnOutbox ? [WORKER_CAPABILITY_TURN_RECEIPT_V1, WORKER_CAPABILITY_TURN_MODEL_V1] : []),
+            ...(ctx.turnOutbox ? [WORKER_CAPABILITY_TURN_RECEIPT_V1, WORKER_CAPABILITY_TURN_MODEL_V1, WORKER_CAPABILITY_TURN_APPROVAL_V1, WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1, WORKER_CAPABILITY_THREAD_STEER_V1] : []),
             WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
             ...(options.workdirTerminal ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_V1] : []),
             ...(options.workdirTerminal && options.workdirTerminalManaged ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1] : []),
@@ -345,6 +348,9 @@ export function installTransport(ctx: LinkCtx): Transport {
         ctx.accepted = false;
         ctx.turnReceiptAccepted = false;
         ctx.turnModelAccepted = false;
+        ctx.turnApprovalAccepted = false;
+        ctx.turnApprovalInspectAccepted = false;
+        ctx.threadSteerAccepted = false;
         stopMetrics();
         if (ctx.welcomeTimer) clearTimeout(ctx.welcomeTimer);
       }
@@ -455,6 +461,9 @@ export function installTransport(ctx: LinkCtx): Transport {
         }
         ctx.turnReceiptAccepted = !!ctx.turnOutbox && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) && !denial(ctx, 'sessions');
         ctx.turnModelAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_MODEL_V1);
+        ctx.turnApprovalAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_APPROVAL_V1);
+        ctx.turnApprovalInspectAccepted = ctx.turnApprovalAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1);
+        ctx.threadSteerAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_THREAD_STEER_V1);
         if (ctx.turnReceiptAccepted) {
           try {
             const queued = new Set(outbox.filter((frame) => frame.type === 'turn_receipt_v1').map((frame) => JSON.stringify(frame)));

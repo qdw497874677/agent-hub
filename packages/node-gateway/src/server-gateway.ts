@@ -25,6 +25,11 @@ import {
   WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
   WORKER_CAPABILITY_TURN_RECEIPT_V1,
   WORKER_CAPABILITY_TURN_MODEL_V1,
+  WORKER_CAPABILITY_TURN_APPROVAL_V1,
+  WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1,
+  WORKER_CAPABILITY_THREAD_STEER_V1,
+  turnApprovalInspect,
+  threadSteerInspect, threadSteerWrite,
   modelResumeInspect,
   modelResumePrepare,
   branchAgentSessionRefSchema,
@@ -355,6 +360,9 @@ interface Registered {
   modelLiveInspect: boolean;
   turnReceipts: boolean;
   turnModel: boolean;
+  turnApproval: boolean;
+  turnApprovalInspect: boolean;
+  threadSteer: boolean;
   helloSessions: Set<string>;
   optionReceipt: boolean;
   branchAttempt: boolean;
@@ -699,6 +707,43 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   function supportsTurnModel(sessionId: SessionId, workerId: string, startAttemptId: string): boolean {
     return !!online(workerId)?.turnModel && supportsTurnReceipt(sessionId, workerId, startAttemptId);
   }
+  function supportsTurnApproval(sessionId: SessionId, workerId: string, startAttemptId: string): boolean {
+    return !!online(workerId)?.turnApproval && supportsTurnReceipt(sessionId, workerId, startAttemptId);
+  }
+  async function inspectTurnApproval(input: {sessionId: SessionId; workerId: string; startAttemptId: string; dispatchAttemptId: string; deliveryId: string; approvalId: string}): Promise<boolean> {
+    const {sessionId, workerId, startAttemptId, dispatchAttemptId, deliveryId, approvalId} = input;
+    const entry = online(workerId);
+    if (!entry?.turnApprovalInspect || !entry.socket || !entry.channel || !supportsTurnApproval(sessionId, workerId, startAttemptId)) return false;
+    const socket = entry.socket, channel = entry.channel, start = starts.get(sessionId);
+    try {
+      const result = await channel.request(turnApprovalInspect, {sessionId, startAttemptId, dispatchAttemptId, deliveryId, approvalId}, {timeoutMs: 5000});
+      return result.ok && result.value.matched && registry.get(workerId) === entry && entry.socket === socket
+        && entry.channel === channel && socket.readyState === WebSocket.OPEN && starts.get(sessionId) === start
+        && entry.turnApprovalInspect && supportsTurnApproval(sessionId, workerId, startAttemptId);
+    } catch { return false; }
+  }
+  type SteerTarget={sessionId:SessionId;workerId:string;startAttemptId:string;dispatchAttemptId:string;deliveryId:string;agentId:string;model:string};
+  async function steerRpc(input:SteerTarget & {messageId?:string;text?:string},write:boolean):Promise<'accepted'|'not_sent'|'unknown'> {
+    const {sessionId,workerId,startAttemptId,dispatchAttemptId,deliveryId,agentId,model}=input, entry=online(workerId);
+    if (!entry?.threadSteer || !entry.socket || !entry.channel || !supportsTurnReceipt(sessionId,workerId,startAttemptId) || agentId!=='codex') return 'not_sent';
+    const target={sessionId,startAttemptId,dispatchAttemptId,deliveryId,agentId,model} as const;
+    const readParams=threadSteerInspect.params.safeParse(target);
+    const writeParams=write ? threadSteerWrite.params.safeParse({...target,messageId:input.messageId,text:input.text}) : null;
+    if (!readParams.success || (write && !writeParams?.success)) return 'not_sent';
+    const socket=entry.socket, channel=entry.channel, start=starts.get(sessionId);
+    try {
+      const result=write
+        ? await channel.request(threadSteerWrite,writeParams!.data!,{timeoutMs:35_000})
+        : await channel.request(threadSteerInspect,readParams.data,{timeoutMs:5_000});
+      if (registry.get(workerId)!==entry || entry.socket!==socket || entry.channel!==channel || socket.readyState!==WebSocket.OPEN
+        || starts.get(sessionId)!==start || !entry.threadSteer || !supportsTurnReceipt(sessionId,workerId,startAttemptId)) return write ? 'unknown' : 'not_sent';
+      if (!result.ok) return write ? 'unknown' : 'not_sent';
+      if ('outcome' in result.value) return result.value.outcome;
+      return result.value.matched ? 'accepted' : 'not_sent';
+    } catch { return write ? 'unknown' : 'not_sent'; }
+  }
+  async function inspectThreadSteer(input:SteerTarget):Promise<boolean> {return (await steerRpc(input,false))==='accepted';}
+  async function steerThreadTurn(input:SteerTarget & {messageId:string;text:string}):Promise<'accepted'|'not_sent'|'unknown'> {return steerRpc(input,true);}
   function invalidateSocket(socket: WebSocket): void {
     for (const [id, start] of starts) if (start.socket === socket) starts.delete(id);
     for (const [id, end] of endedStarts) if (end.socket === socket) endedStarts.delete(id);
@@ -781,6 +826,10 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         (!command.deliveryId || !command.startAttemptId || !command.dispatchAttemptId ||
          !supportsTurnModel(command.sessionId as SessionId, workerId, command.startAttemptId) || !serverToWorkerSchema.safeParse(command).success)) {
       return { ok: false, error: { ...conflict('Turn model negotiation changed; prompt not sent'), deliveryDeferred: true } };
+    }
+    if (command.kind === 'approval' && command.expectedTurnApproval &&
+        (!supportsTurnApproval(command.sessionId as SessionId, workerId, command.expectedTurnApproval.startAttemptId) || !serverToWorkerSchema.safeParse(command).success)) {
+      return { ok: false, error: conflict('Turn approval negotiation changed; command not sent') };
     }
     // Reserve before send: even an exception may have handed off bytes. If the
     // ID is ever retried, neither receipt can prove which dispatch was refused.
@@ -1409,6 +1458,21 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
             canInvoke(verdict.capabilities ?? null, 'sessions') &&
             frame.capabilities?.includes(WORKER_CAPABILITY_TURN_MODEL_V1) === true &&
             frame.capabilities.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) && frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
+          turnApproval: !!hooks.onTurnReceipt && !!hooks.onTurnReceiptRefused &&
+            ((provenLocal && frame.origin === 'local') || ('via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId)) &&
+            canInvoke(verdict.capabilities ?? null, 'sessions') &&
+            frame.capabilities?.includes(WORKER_CAPABILITY_TURN_APPROVAL_V1) === true &&
+            frame.capabilities.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) && frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
+          turnApprovalInspect: !!hooks.onTurnReceipt && !!hooks.onTurnReceiptRefused &&
+            ('via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId) &&
+            canInvoke(verdict.capabilities ?? null, 'sessions') &&
+            frame.capabilities?.includes(WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1) === true &&
+            frame.capabilities.includes(WORKER_CAPABILITY_TURN_APPROVAL_V1) && frame.capabilities.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) &&
+            frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
+          threadSteer: !!hooks.onTurnReceipt && !!hooks.onTurnReceiptRefused &&
+            ('via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId) && canInvoke(verdict.capabilities ?? null,'sessions') &&
+            frame.capabilities?.includes(WORKER_CAPABILITY_THREAD_STEER_V1) === true && frame.capabilities.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) &&
+            frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
           helloSessions: new Set(frame.sessions),
           optionReceipt: frame.capabilities?.includes(WORKER_CAPABILITY_OPTION_RECEIPT) === true,
           branchAttempt: frame.capabilities?.includes(WORKER_CAPABILITY_BRANCH_ATTEMPT) === true,
@@ -1461,7 +1525,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
             kind: 'welcome',
             accepts: [WORKER_CAPABILITY_METRICS, WORKER_CAPABILITY_NATIVE_BRANCH, WORKER_CAPABILITY_SESSION_START_READY,
               ...(entry.developmentBrowser ? [WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1] : []),
-              ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []), ...(entry.turnModel ? [WORKER_CAPABILITY_TURN_MODEL_V1] : [])],
+              ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []), ...(entry.turnModel ? [WORKER_CAPABILITY_TURN_MODEL_V1] : []), ...(entry.turnApproval ? [WORKER_CAPABILITY_TURN_APPROVAL_V1] : []), ...(entry.turnApprovalInspect ? [WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1] : []), ...(entry.threadSteer ? [WORKER_CAPABILITY_THREAD_STEER_V1] : [])],
             heartbeat: { intervalMs: policy.intervalMs, missLimit: policy.missLimit, echoMs: policy.echoMs },
             ...(entry.capabilities ? { capabilities: [...entry.capabilities] } : {})
           } satisfies ServerToWorker)
@@ -1987,11 +2051,15 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     sessionModelResumeConnection,
     sessionModelResumeInspectionConnection,
     inspectModelResume,
+    inspectTurnApproval,
+    inspectThreadSteer,
+    steerThreadTurn,
     prepareModelResume,
     acceptModelResume,
     sessionStartReadiness,
     supportsTurnReceipt,
     supportsTurnModel,
+    supportsTurnApproval,
     retrySessionStart(sessionId: SessionId, workerId?: string | null): void {
       const end = endedStarts.get(sessionId);
       if (end && (!workerId || end.workerId === workerId)) endedStarts.delete(sessionId);
@@ -2372,7 +2440,7 @@ function toWire(command: WorkerCommand): ServerToWorker {
     case 'dispose':
       return { kind: 'dispose', sessionId: command.sessionId };
     case 'approval':
-      return { kind: 'approval', sessionId: command.sessionId, approvalId: command.approvalId, decision: command.decision, ...(command.author ? { author: { ...command.author } } : {}) };
+      return { kind: 'approval', sessionId: command.sessionId, approvalId: command.approvalId, decision: command.decision, ...(command.author ? { author: { ...command.author } } : {}), ...(command.expectedTurnApproval ? { expectedTurnApproval: { ...command.expectedTurnApproval } } : {}) };
     case 'compact':
       return { kind: 'compact', sessionId: command.sessionId, ...(command.instructions ? { instructions: command.instructions } : {}) };
     case 'set_option':

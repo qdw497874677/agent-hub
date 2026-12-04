@@ -45,6 +45,7 @@ export interface CodexRuntimeOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly onAgentSessionRef?: (sessionId: string, ref: string) => void;
   readonly onOptions?: (sessionId: string, options: readonly RuntimeOption[]) => void;
+  readonly enableThreadSteer?: boolean;
 }
 
 export function createCodexRuntime(options: CodexRuntimeOptions = {}): AgentRuntime {
@@ -102,6 +103,7 @@ export function createCodexRuntime(options: CodexRuntimeOptions = {}): AgentRunt
         child,
         models,
         settings,
+        enableThreadSteer: options.enableThreadSteer === true,
         effortChosen,
         ...(options.onAgentSessionRef === undefined ? {} : { onAgentSessionRef: options.onAgentSessionRef }),
         ...(options.onOptions === undefined ? {} : { onOptions: options.onOptions })
@@ -121,6 +123,7 @@ interface CodexSessionOptions {
   readonly child: ChildProcessWithoutNullStreams;
   readonly models: readonly string[];
   readonly settings: CodexSettings;
+  readonly enableThreadSteer: boolean;
   readonly effortChosen: boolean;
   readonly onAgentSessionRef?: (sessionId: string, ref: string) => void;
   readonly onOptions?: (sessionId: string, options: readonly RuntimeOption[]) => void;
@@ -130,6 +133,7 @@ interface ApprovalBinding {
   readonly method: string;
   readonly params: Record<string, unknown>;
   readonly respond: (result: unknown) => void;
+  readonly owner?: { readonly threadId: string; readonly turnId: string; readonly deliveryId: string; readonly baseId: string };
 }
 
 type EndedEvent = Extract<SessionEvent, { kind: 'ended' }>;
@@ -137,6 +141,7 @@ type EndedEvent = Extract<SessionEvent, { kind: 'ended' }>;
 /** 正在等 `turn/start` 响应 / 正在跑的这一轮；turnId 未回来之前是 null。 */
 interface InFlightPrompt {
   readonly deliveryId?: string;
+  readonly model: string;
   turnId: string | null;
   /** Suppress attribution after ambiguous or already-delivered first output. */
   firstOutputDisabled: boolean;
@@ -157,6 +162,7 @@ class CodexSession implements RuntimeSession {
   private readonly spec: StartSpec;
   private readonly models: readonly string[];
   private readonly settings: CodexSettings;
+  private readonly enableThreadSteer: boolean;
   private effortChosen: boolean;
   private readonly onAgentSessionRef: CodexSessionOptions['onAgentSessionRef'];
   private readonly onOptions: CodexSessionOptions['onOptions'];
@@ -166,6 +172,9 @@ class CodexSession implements RuntimeSession {
   private readonly queue = new AsyncQueue<SessionEvent>();
   private readonly mapper = createCodexEventMapper();
   private readonly approvalBindings = new Map<string, ApprovalBinding>();
+  // Never forget a native request ID: reuse cannot safely identify the original.
+  private readonly approvalIdsSeen = new Set<string>();
+  private approvalIdsExhausted = false;
   private readonly exited: Promise<void>;
   private approvalSeq = 0;
   private threadId = '';
@@ -183,11 +192,36 @@ class CodexSession implements RuntimeSession {
     return ref && ref.toLowerCase() !== 'pending' ? this.threadId : null;
   }
 
+  approvalDeliveryId(approvalId: string): string | null {
+    const owner = this.approvalBindings.get(approvalId)?.owner;
+    const pending = this.inFlight;
+    return owner && !this.disposed && !this.ended && !this.turnEnded && this.gate.pending().includes(approvalId)
+      && pending?.deliveryId === owner.deliveryId && pending.turnId === owner.turnId
+      && this.activeTurn === owner.turnId && this.threadId === owner.threadId ? owner.deliveryId : null;
+  }
+
+  inspectThreadSteer(deliveryId:string,model:string):boolean {
+    const pending=this.inFlight;
+    return this.enableThreadSteer && !this.disposed && !this.ended && !this.turnEnded && !!this.nativeSessionRef()
+      && !!pending?.turnId && pending.deliveryId===deliveryId && pending.model===model && !!model
+      && this.settings.model===model && this.activeTurn===pending.turnId;
+  }
+
+  async steerThreadTurn(deliveryId:string,model:string,messageId:string,text:string):Promise<'accepted'|'not_sent'|'unknown'> {
+    if (!this.inspectThreadSteer(deliveryId,model) || !messageId || !text.trim() || Buffer.byteLength(text)>65536) return 'not_sent';
+    const threadId=this.threadId, turnId=this.inFlight!.turnId!;
+    try {
+      const response=await this.peer.request('turn/steer',{threadId,expectedTurnId:turnId,clientUserMessageId:messageId,input:[{type:'text',text,text_elements:[]}]},TURN_START_TIMEOUT_MS);
+      return textOf(asRecord(response)['turnId'])===turnId ? 'accepted' : 'unknown';
+    } catch { return 'unknown'; }
+  }
+
   constructor(options: CodexSessionOptions) {
     this.sessionId = options.spec.sessionId;
     this.spec = options.spec;
     this.models = options.models;
     this.settings = options.settings;
+    this.enableThreadSteer = options.enableThreadSteer;
     this.effortChosen = options.effortChosen;
     this.onAgentSessionRef = options.onAgentSessionRef;
     this.onOptions = options.onOptions;
@@ -269,6 +303,7 @@ class CodexSession implements RuntimeSession {
     this.turnEnded = false;
     this.inFlight = {
       ...(deliveryId === '' ? {} : { deliveryId }),
+      model: this.settings.model,
       turnId: null,
       firstOutputDisabled: false,
       firstOutputSent: false
@@ -529,10 +564,24 @@ class CodexSession implements RuntimeSession {
       respondError(-32601, `没有实现的方法：${method}`);
       return;
     }
-    const baseId = textOf(params['itemId']) || textOf(params['callId']) || `request-${++this.approvalSeq}`;
+    const nativeId = textOf(params['itemId']) || textOf(params['callId']);
+    const baseId = nativeId || `request-${++this.approvalSeq}`;
     let id = `codex-${baseId}`;
     if (this.approvalBindings.has(id)) id = `${id}-${++this.approvalSeq}`;
-    this.approvalBindings.set(id, { method, params, respond });
+    const reused = !nativeId || this.approvalIdsExhausted || this.approvalIdsSeen.has(nativeId);
+    if (nativeId && !this.approvalIdsExhausted) {
+      if (this.approvalIdsSeen.size >= 10000) this.approvalIdsExhausted = true;
+      else this.approvalIdsSeen.add(nativeId);
+    }
+    if (reused) for (const [key, existing] of this.approvalBindings) {
+      if (existing.owner?.baseId === nativeId) this.approvalBindings.set(key, { method: existing.method, params: existing.params, respond: existing.respond });
+    }
+    const pending = this.inFlight;
+    const threadId = textOf(params['threadId']), turnId = textOf(params['turnId']);
+    const owner = !reused && !this.approvalIdsExhausted && pending?.deliveryId && pending.turnId
+      && threadId && threadId === this.threadId && turnId === pending.turnId && this.activeTurn === turnId && !this.turnEnded
+      ? { threadId, turnId, deliveryId: pending.deliveryId, baseId: nativeId } : undefined;
+    this.approvalBindings.set(id, { method, params, respond, ...(owner ? { owner } : {}) });
     this.gate.request({
       id,
       title: approval.title,

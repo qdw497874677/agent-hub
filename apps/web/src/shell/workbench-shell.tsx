@@ -14,6 +14,7 @@ import { NotificationList, useNotifications } from './market/notifications.tsx';
 import { formatRoute, type Route } from './route.ts';
 import { openSettings } from './settings-navigation.tsx';
 import { useRoute } from './use-route.ts';
+import { newThreadDraft } from '../surfaces/workbench/thread-draft-storage.ts';
 
 type Panel = 'inbox' | 'messages' | 'more' | null;
 type ShellContextValue = { openMenu(trigger: HTMLButtonElement): void; inboxOpen: boolean; panelOpen: boolean; attention: number; notifications: number; unread: number };
@@ -114,7 +115,7 @@ export function WorkbenchShell({ route, onWorkbench, children }: { route: Route 
   const routeKey = route ? formatRoute(route) : '';
   useEffect(() => { setPanel(null); }, [routeKey]);
   useEffect(() => { setPanel(null); }, [wide]);
-  const atWorkbench = route === null || route.page === 'home' || route.page === 'project';
+  const atWorkbench = route === null || route.page === 'home' || route.page === 'project' || route.page === 'thread-drafts' || route.page === 'thread';
   const navLink = (item: GlobalNavItem | undefined, label?: string) => {
     if (!item) return null;
     const icon = itemIcons[item.id] ?? 'grid';
@@ -154,6 +155,8 @@ export function WorkbenchShell({ route, onWorkbench, children }: { route: Route 
         </> : panel === 'messages' ? <>{navLink(byId('messages'), '群聊')}{navLink(byId('bots'))}</> : <nav aria-label="更多功能" className="flex flex-col gap-[5px]">
           {!wide ? <div className="flex flex-col border-t border-border pt-[5px]">
             <GhostButton className={row} aria-current={atWorkbench ? 'page' : undefined} onClick={() => { close(); onWorkbench(); }}><MenuRow icon="layers">工作台</MenuRow></GhostButton>
+            <GhostButton className={row} onClick={() => { if (account?.id) { close(); navigate({ page: 'thread-drafts', draftId: newThreadDraft(account.id) }); } }}><MenuRow icon="plus">新对话</MenuRow></GhostButton>
+            <GhostButton className={row} onClick={() => { close(); navigate({ page: 'thread-drafts', draftId: null }); }}><MenuRow icon="chat">我的草稿</MenuRow></GhostButton>
             <GhostButton className={row} onClick={() => { setTab('attention'); setPanel('inbox'); }}>
               <MenuRow icon="queue" trailing={attention || notifications ? <span className="flex max-w-[70%] flex-wrap justify-end gap-[4px]">
                 {attention ? <MenuCount>{attention} 待处理</MenuCount> : null}

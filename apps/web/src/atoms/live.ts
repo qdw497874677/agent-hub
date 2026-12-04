@@ -74,6 +74,9 @@ export function useLiveStream(onResync?: () => void): LiveStream {
         attempt = 0;
         changeState('open');
         syncer.open();
+        // This is a transport signal, not an ACK: a device outbox must still
+        // verify its own account, draft revision, and original receipt.
+        window.dispatchEvent(new Event('agent-hub:hub-reachable'));
         if (everOpened) resyncRef.current?.();
         everOpened = true;
       });

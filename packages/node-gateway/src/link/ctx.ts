@@ -211,6 +211,9 @@ export interface LinkCtx {
   turnOutbox: TurnOutbox | null;
   turnReceiptAccepted: boolean;
   turnModelAccepted: boolean;
+  turnApprovalAccepted: boolean;
+  turnApprovalInspectAccepted: boolean;
+  threadSteerAccepted: boolean;
   /** 模型提供商的本机中继（ADR 0013）：只听 loopback，按会话发令牌。 */
   readonly providerRelay: ProviderRelay;
   /** 经 hub 中转时 hub 给的是路径：按自己连的 hub 地址补全（ws→http，去掉 /worker）。 */
@@ -285,6 +288,9 @@ export function createLinkCtx(options: WorkerLinkOptions): LinkCtx {
     turnOutbox: null,
     turnReceiptAccepted: false,
     turnModelAccepted: false,
+    turnApprovalAccepted: false,
+    turnApprovalInspectAccepted: false,
+    threadSteerAccepted: false,
     providerRelay: createProviderRelay(),
     hubHttp,
     socket: null,

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ServerToWorker, SessionEventDto } from '@agent-hub/contract';
-import { RpcFailure, assetsFetch, assetsSync, branchAgentSessionRefSchema, modelResumeInspect, modelResumePrepare, providerTest, sessionStartModelCurrentSchema, sessionStartReadyOptionsSchema } from '@agent-hub/contract';
+import { RpcFailure, assetsFetch, assetsSync, branchAgentSessionRefSchema, modelResumeInspect, modelResumePrepare, providerTest, sessionStartModelCurrentSchema, sessionStartReadyOptionsSchema, turnApprovalInspect, threadSteerInspect, threadSteerWrite } from '@agent-hub/contract';
 import { allowsFor, asSessionId, asTaskId, isUnknownOutcomeEnded, withExecutableArg } from '@agent-hub/domain';
 import type { RuntimeSession, SessionEvent, StartSpec } from '@agent-hub/domain';
 import { authHeaders } from '../provider-proxy.ts';
@@ -488,6 +488,50 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       || !sessionStartModelCurrentSchema.safeParse(input.model).success || !input.workspaceRoot)
       throw new RpcFailure('conflict', 'Invalid or disconnected model inspection');
     return inspectLive(input.sessionId, socket, input.workspaceRoot, input.agentSessionRef, input.model);
+  });
+  channel.handle(turnApprovalInspect, async (input, { signal }) => {
+    const socket = ctx.socket, session = sessions.get(input.sessionId), generation = generations.get(input.sessionId);
+    if (!socket || socket.readyState !== 1 || signal.aborted || !ctx.turnApprovalInspectAccepted || !ctx.turnApprovalAccepted
+      || !ctx.turnReceiptAccepted || denial(ctx, 'sessions') || !session || !generation?.ready
+      || generation.session !== session || generation.startAttemptId !== input.startAttemptId) return { matched: false };
+    const receipt = receiptPrompts.get(session)?.get(input.deliveryId);
+    if (!receipt || receipt.sessionId !== input.sessionId || receipt.startAttemptId !== input.startAttemptId
+      || receipt.dispatchAttemptId !== input.dispatchAttemptId || receipt.deliveryId !== input.deliveryId) return { matched: false };
+    try {
+      const matched = session.approvalDeliveryId?.(input.approvalId) === input.deliveryId;
+      return { matched: matched && !signal.aborted && ctx.socket === socket && socket.readyState === 1
+        && ctx.turnApprovalInspectAccepted && ctx.turnApprovalAccepted && ctx.turnReceiptAccepted && !denial(ctx, 'sessions')
+        && sessions.get(input.sessionId) === session && generations.get(input.sessionId) === generation && generation.ready
+        && receiptPrompts.get(session)?.get(input.deliveryId) === receipt };
+    } catch { return { matched: false }; }
+  });
+  type SteerInput={sessionId:string;startAttemptId:string;dispatchAttemptId:string;deliveryId:string;agentId:'codex';model:string};
+  function steerSession(input:SteerInput,signal:AbortSignal):RuntimeSession|null {
+    const socket=ctx.socket,session=sessions.get(input.sessionId),generation=generations.get(input.sessionId);
+    if (!socket || socket.readyState!==1 || signal.aborted || !ctx.accepted || !ctx.threadSteerAccepted || !ctx.turnReceiptAccepted || denial(ctx,'sessions')
+      || !ctx.turnOutbox || !session || !generation?.ready || generation.session!==session || generation.startAttemptId!==input.startAttemptId
+      || generation.agentId!=='codex' || sessionAgents.get(input.sessionId)!=='codex') return null;
+    const receipt=receiptPrompts.get(session)?.get(input.deliveryId);
+    if (!receipt || receipt.sessionId!==input.sessionId || receipt.startAttemptId!==input.startAttemptId || receipt.dispatchAttemptId!==input.dispatchAttemptId
+      || !ctx.turnOutbox.hasActive(receipt)) return null;
+    try {
+      if (!session.inspectThreadSteer?.(input.deliveryId,input.model) || !session.steerThreadTurn || ctx.socket!==socket || socket.readyState!==1
+        || signal.aborted || sessions.get(input.sessionId)!==session || generations.get(input.sessionId)!==generation
+        || receiptPrompts.get(session)?.get(input.deliveryId)!==receipt || !ctx.turnOutbox.hasActive(receipt)) return null;
+      return session;
+    } catch { return null; }
+  }
+  channel.handle(threadSteerInspect,async(input,{signal})=>({matched:steerSession(input,signal)!==null}));
+  channel.handle(threadSteerWrite,async(input,{signal})=>{
+    try { if (ctx.turnOutbox?.hasSteerClaim(input.messageId)) return {outcome:'unknown' as const}; }
+    catch { return {outcome:'unknown' as const}; }
+    const session=steerSession(input,signal);
+    if (!session) return {outcome:'not_sent' as const};
+    try { const claim=ctx.turnOutbox!.claimSteer(input.messageId); if (claim!=='claimed') return {outcome:claim==='duplicate'?'unknown' as const:'not_sent' as const}; }
+    catch { return {outcome:'not_sent' as const}; }
+    if (steerSession(input,signal)!==session) return {outcome:'not_sent' as const};
+    try { return {outcome:await session.steerThreadTurn!(input.deliveryId,input.model,input.messageId,input.text)}; }
+    catch { return {outcome:'unknown' as const}; }
   });
   const sameExpected = (a: Reservation['expectedLiveModelResume'], b: Reservation['expectedLiveModelResume']): boolean =>
     a === undefined ? b === undefined : b !== undefined && ('absent' in a ? 'absent' in b : !('absent' in b) && a.generation === b.generation && a.model === b.model);
@@ -1259,6 +1303,17 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       return;
     }
     if (command.kind === 'approval') {
+      if (command.expectedTurnApproval) {
+        const expected = command.expectedTurnApproval;
+        const receipt = receiptPrompts.get(session)?.get(expected.deliveryId);
+        if (!ctx.turnApprovalAccepted || !ctx.turnReceiptAccepted || denial(ctx, 'sessions') || !ctx.socket || ctx.socket.readyState !== 1
+          || !transport.isOrigin(command, ctx.socket) || !generation?.ready || generation.session !== session
+          || generation.startAttemptId !== expected.startAttemptId || sessions.get(sessionId) !== session
+          || receipt?.sessionId !== sessionId || receipt.startAttemptId !== expected.startAttemptId
+          || receipt.dispatchAttemptId !== expected.dispatchAttemptId || receipt.deliveryId !== expected.deliveryId) return;
+        try { if (session.approvalDeliveryId?.(command.approvalId) !== expected.deliveryId) return; }
+        catch { return; }
+      }
       const done = session.respondApproval ? await session.respondApproval(command.approvalId, command.decision, command.author) : null;
       if (done === null || !done.ok)
         send({
