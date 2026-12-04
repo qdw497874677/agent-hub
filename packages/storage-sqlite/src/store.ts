@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { upsertSql } from './upsert.ts';
 import { inTransaction } from './tx.ts';
 import { createBotConversations } from './bot-conversations.ts';
+import { createBotsV2Store } from './bots-v2/store.ts';
 import type {
   Artifact,
   CanvasLayout,
@@ -67,6 +68,8 @@ import type { RepositorySet } from './mappers.ts';
 
 export interface SqliteStore extends RepositorySet {
   readonly botConversations: ReturnType<typeof createBotConversations>;
+  /** Bot v2（ADR 0040）：表总是建，读写只在 AGENT_HUB_BOTS_V2 打开时发生。 */
+  readonly botsV2: ReturnType<typeof createBotsV2Store>;
   readonly plannedWorktrees: import('@agent-hub/domain').PlannedWorktreeStore;
   readonly workdirTerminals: import('@agent-hub/domain').WorkdirTerminalStore;
   readonly workdirSafety: import('@agent-hub/domain').WorkdirSafety;
@@ -685,6 +688,7 @@ export function openSqliteStore(file: string): SqliteStore {
     agentProfiles: createSqliteAgentProfiles(db),
     bots: createSqliteBotRepository(db),
     botConversations: createBotConversations(db, saveSession),
+    botsV2: createBotsV2Store(db, saveSession),
     workerAgents: createSqliteWorkerAgents(db),
     search: createSearch(db),
     metadataSearch: createMetadataSearch(db),
