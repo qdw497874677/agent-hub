@@ -64,7 +64,9 @@ import { DELETE_HINT, FORK_HINT, normalizeSessionTitle, pinHint, settleGate } fr
 import { useSessionActions } from '../../atoms/use-session-actions.ts';
 import { environmentNotice } from '../../atoms/environment-notice.ts';
 import type { PendingPrompt } from '../../atoms/pending-prompt.ts';
-import { heldPromptSeqs, markQueued } from '../../atoms/prompt-delivery.ts';
+import { heldPromptSeqs, markQueued, placeAfterTurns, queuedStack, withoutPrompts } from '../../atoms/prompt-delivery.ts';
+import { QueuedStack, type QueuedItem } from '../../atoms/queued-stack.tsx';
+import { RequestFailed } from '../../shell/api/http.ts';
 import { PendingPrompts, usePromptDelivery } from '../../atoms/prompt-delivery.tsx';
 import { WorktreeStatusLine } from './worktree-status.tsx';
 import { SessionGroupLine } from './session-group.tsx';
@@ -680,7 +682,10 @@ export function FocusView({
   const uncertainTurn = uncertainDeliveryIds.length > 0;
   const canInterrupt = turnRunning && !uncertainTurn && startupState !== 'offline' && !explicitlyOffline;
   const uncertainSeqs = new Set([...deliveriesBySeq.values()].filter((item) => uncertainDeliveryIds.includes(item.id)).map((item) => item.seq));
-  const timelineBlocks = markQueued(neutralizeUncertainStops(blocks, uncertainSeqs, held), held);
+  // 设计 01：还没发出去的排队消息放在输入框上方，时间线里不画；送达后才作为普通消息出现。
+  const stack = queuedStack(deliveriesBySeq.values(), blocks);
+  const placedBlocks = placeAfterTurns(blocks, deliveriesBySeq.values(), live?.endedSeqs);
+  const timelineBlocks = markQueued(neutralizeUncertainStops(withoutPrompts(placedBlocks, stack.hidden), uncertainSeqs, held), held);
   // 显式要求显示的内容、需要回答的问题与失败工具都留在摘要外。
   const timelineItems = useMemo(
     () => groupTimeline(timelineBlocks, {
@@ -692,21 +697,57 @@ export function FocusView({
     [timelineBlocks, settings.tools, settings.thinking, turnRunning]
   );
   const promptSeqs = timelineBlocks.filter((b) => b.kind === 'prompt').map((b) => b.seq);
+  /** 正在改的那条排队消息（只记 id；原文在进入时交给输入框）。 */
+  const [editingQueued, setEditingQueued] = useState<{ id: string; text: string } | null>(null);
+  useEffect(() => setEditingQueued(null), [session.id]);
+  // 改着改着那条已经发出去了：退出编辑，改到一半的字留在输入框（Composer 负责）
+  const editingGone = editingQueued !== null && deliveriesBySeq.size > 0 && !stack.items.some((item) => item.id === editingQueued.id);
+  useEffect(() => { if (editingGone) setEditingQueued(null); }, [editingGone]);
+  const refreshDeliveries = () => queries.invalidateQueries({ queryKey: ['deliveries', session.id] });
+  const startEditQueued = (item: QueuedItem) => {
+    setTab('chat');
+    setEditingQueued({ id: item.id, text: item.text });
+  };
+  const saveQueued = async (text: string) => {
+    const target = editingQueued;
+    if (!target) return;
+    try {
+      await deliveryApi.edit(session.id, target.id, text);
+      setEditingQueued(null);
+    } catch (failure) {
+      if (failure instanceof RequestFailed && (failure.status === 409 || failure.status === 404)) {
+        setEditingQueued(null);
+        throw new Error('已经发出去了，改的字留在输入框里');
+      }
+      throw failure;
+    } finally {
+      void refreshDeliveries();
+    }
+  };
+  const removeQueued = async (item: QueuedItem) => {
+    try {
+      await deliveryApi.cancel(session.id, item.id);
+      if (editingQueued?.id === item.id) setEditingQueued(null);
+    } finally {
+      void refreshDeliveries();
+    }
+  };
+  const promoteQueued = async (item: QueuedItem) => {
+    try {
+      await deliveryApi.promote(session.id, item.id);
+    } finally {
+      void refreshDeliveries();
+    }
+  };
   /**
-   * Alt+↑（t3code 的「编辑排队消息」）：在输入框里按，撤回最后一条还没发出去的排队消息并放回输入框。
-   * 没有可撤回的就不拦，按键照常。
+   * Alt+↑（t3code 的「编辑排队消息」）：在输入框里按，改最后一条还没发出去的排队消息。
+   * 没有可改的、或已经在改，就不拦，按键照常。
    */
   const withdrawLatest = useRef<(() => boolean) | null>(null);
   withdrawLatest.current = () => {
-    const held = [...deliveriesBySeq.values()].filter((d) => d.state === 'queued' && d.attempt === 0).sort((a, b) => b.seq - a.seq)[0];
-    if (!held) return false;
-    const block = timelineBlocks.find((b) => b.kind === 'prompt' && b.seq === held.seq);
-    const text = block && 'text' in block && typeof block.text === 'string' ? block.text : '';
-    void deliveryApi.cancel(session.id, held.id).then(() => {
-      if (text.trim() !== '') restoreToChat(text);
-    }, () => {}).finally(() => {
-      void queries.invalidateQueries({ queryKey: ['deliveries', session.id] });
-    });
+    const latest = stack.items[stack.items.length - 1];
+    if (!latest || editingQueued !== null) return false;
+    startEditQueued(latest);
     return true;
   };
   useEffect(() => {
@@ -1531,6 +1572,16 @@ export function FocusView({
             commands={sessionCommands(session, runtimeCommands, forkHint, canInterrupt)}
             projectId={canvas.project.id}
             quote={quote}
+            above={<QueuedStack
+              items={stack.items}
+              editingId={editingQueued?.id ?? null}
+              running={turnRunning}
+              narrow={narrow}
+              onEdit={startEditQueued}
+              onRemove={removeQueued}
+              onPromote={promoteQueued}
+            />}
+            editing={editingQueued ? { key: editingQueued.id, text: editingQueued.text, onSave: saveQueued, onCancel: () => setEditingQueued(null) } : null}
           /></HandoffGate>}
           {/* 环境信息留在输入面板下方，和可编辑内容区分开。 */}
           {showStatusRow ? (

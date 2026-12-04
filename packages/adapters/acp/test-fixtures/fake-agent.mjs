@@ -101,6 +101,7 @@ async function mcpCall(server, body) {
   return JSON.parse(text);
 }
 
+const cancelledSessions = new Set();
 createInterface({ input: process.stdin }).on('line', async (line) => {
   const msg = JSON.parse(line);
   if (msg.method === undefined) {
@@ -115,6 +116,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   seen.push(msg.method + (msg.params?._meta ? JSON.stringify(msg.params._meta) : ''));
   if (METHOD_LOG && typeof msg.method === 'string') appendFileSync(METHOD_LOG, JSON.stringify({ pid: process.pid, method: msg.method, sessionId: msg.params?.sessionId ?? null }) + '\n');
   switch (msg.method) {
+    // 中断（ACP 通知，没有 id）：正在门控等待的那一轮立刻以 cancelled 收尾（e2e「中断并发送」用）。
+    case 'session/cancel': {
+      if (typeof msg.params?.sessionId === 'string') cancelledSessions.add(msg.params.sessionId);
+      return;
+    }
     case 'initialize': {
       const capabilities = {
         ...(FORK ? { sessionCapabilities: { fork: {} } } : {}),
@@ -301,10 +307,15 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
           say(sessionId, host ? JSON.stringify({ assignees: [GROUP_ASSIGNEE] }) : `marked:${key} 开跑`);
           return send({ id: msg.id, result: { stopReason: 'end_turn' } });
         }
+        cancelledSessions.delete(sessionId); // 上一轮之前遗留的中断不算这一轮的
         say(sessionId, `hold:${key} 开始`);
         const goFile = join(GATE_DIR, `hold-${key}.go`);
         const deadline = Date.now() + 120_000;
         const wait = () => {
+          if (cancelledSessions.delete(sessionId)) {
+            say(sessionId, `hold:${key} 已中断`);
+            return send({ id: msg.id, result: { stopReason: 'cancelled' } });
+          }
           if (existsSync(goFile)) {
             say(sessionId, `hold:${key} 放行`);
             return send({ id: msg.id, result: { stopReason: 'end_turn' } });
