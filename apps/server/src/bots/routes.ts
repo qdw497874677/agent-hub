@@ -1,0 +1,107 @@
+import type { Hono } from 'hono';
+import { z } from 'zod';
+import type { PrincipalOf } from '../auth.ts';
+import { fail } from '../http-error.ts';
+import type { BotsV2Service } from './service.ts';
+
+const color = z.string().max(20).optional();
+const options = z.record(z.string(), z.union([z.string().max(200), z.boolean()])).optional();
+const createBody = z.object({
+  handle: z.string().min(1).max(40), displayName: z.string().min(1).max(40), color, purpose: z.string().max(500).optional(),
+  runtime: z.string().min(1).max(80), model: z.string().max(2000).optional(), options,
+  homeProjectId: z.string().min(1).max(100), homeWorkdirId: z.string().max(100).nullable().optional()
+}).strict();
+const settings = z.object({
+  itemsStaleDays: z.union([z.literal(3), z.literal(5), z.literal(7), z.literal(14), z.null()]).optional(),
+  notifications: z.object({ needsYou: z.boolean(), done: z.boolean(), failed: z.boolean() }).optional(),
+  lookAround: z.object({ on: z.boolean(), every: z.string().max(20) }).optional(),
+  tidyUp: z.object({ on: z.boolean(), every: z.string().max(20) }).optional()
+}).strict();
+const patchBody = z.object({
+  displayName: z.string().max(40).optional(), color, runtime: z.string().min(1).max(80).optional(), model: z.string().max(2000).nullable().optional(), options,
+  permissionMode: z.enum(['ask', 'accept_edits', 'auto', 'full']).nullable().optional(), paused: z.boolean().optional(), settings: settings.optional(),
+  homeProjectId: z.string().min(1).max(100).optional(), homeWorkdirId: z.string().max(100).nullable().optional(), firstRun: z.literal(false).optional()
+}).strict();
+const message = z.object({ requestId: z.string().min(1).max(128), text: z.string().min(1).max(32_000) }).strict();
+const asker = z.object({ kind: z.enum(['user', 'channel']), subject: z.string().min(1).max(200), label: z.string().max(80).optional() }).strict();
+const docBody = z.object({ body: z.string().max(64_000) }).strict();
+
+/** /api/v2/bots*：只在 AGENT_HUB_BOTS_V2=1 时挂（main.ts 决定传不传 service）。 */
+export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, principalOf: PrincipalOf) {
+  const json = async (c: any) => c.req.json().catch(() => null);
+  const send = (c: any, result: { ok: true; value: unknown } | { ok: false; error: any }, status = 200) => {
+    c.header('cache-control', 'no-store');
+    return result.ok ? c.json(result.value, status) : fail(c, result.error);
+  };
+  const bad = (c: any, message: string) => fail(c, { code: 'invalid', message });
+  const base = '/api/v2/bots';
+
+  app.get(`${base}/flag`, (c) => c.json({ enabled: true }));
+  app.get(base, async (c) => send(c, await service.list(principalOf(c))));
+  app.post(base, async (c) => {
+    const parsed = createBody.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '需要 @id、显示名、运行时和家所在的项目');
+    return send(c, await service.create(principalOf(c), parsed.data), 201);
+  });
+  app.get('/api/v2/needs-you', async (c) => send(c, await service.needsYou(principalOf(c))));
+  app.get(`${base}/:id`, async (c) => send(c, await service.get(principalOf(c), c.req.param('id'))));
+  app.patch(`${base}/:id`, async (c) => {
+    const parsed = patchBody.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '设置不合法');
+    return send(c, await service.patch(principalOf(c), c.req.param('id'), parsed.data));
+  });
+  app.delete(`${base}/:id`, async (c) => send(c, await service.remove(principalOf(c), c.req.param('id'))));
+
+  app.get(`${base}/:id/docs/history`, async (c) => send(c, await service.history(principalOf(c), c.req.param('id'), c.req.query('path') ?? 'SOUL.md')));
+  app.post(`${base}/:id/docs/restore`, async (c) => {
+    const parsed = z.object({ path: z.string().min(1).max(100), version: z.number().int().min(1) }).strict().safeParse(await json(c));
+    if (!parsed.success) return bad(c, '需要 path 和 version');
+    return send(c, await service.restore(principalOf(c), c.req.param('id'), parsed.data.path, parsed.data.version));
+  });
+  app.get(`${base}/:id/docs`, async (c) => {
+    const result = await service.doc(principalOf(c), c.req.param('id'), c.req.query('path') ?? 'SOUL.md');
+    if (result.ok) c.header('etag', String(result.value.version));
+    return send(c, result);
+  });
+  app.put(`${base}/:id/docs`, async (c) => {
+    const parsed = docBody.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '需要正文');
+    const raw = c.req.header('if-match');
+    const ifMatch = raw === undefined ? null : Number(raw.replace(/"/g, ''));
+    if (ifMatch === null || !Number.isInteger(ifMatch)) return fail(c, { code: 'conflict', message: '需要 If-Match 版本号' });
+    return send(c, await service.putDoc(principalOf(c), c.req.param('id'), c.req.query('path') ?? 'SOUL.md', parsed.data.body, ifMatch));
+  });
+
+  app.post(`${base}/:id/askers`, async (c) => {
+    const parsed = asker.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '需要 kind 和 subject');
+    return send(c, await service.addAsker(principalOf(c), c.req.param('id'), parsed.data));
+  });
+  app.delete(`${base}/:id/askers/:kind/:subject`, async (c) => {
+    const kind = c.req.param('kind');
+    if (kind !== 'user' && kind !== 'channel') return bad(c, 'kind 不合法');
+    return send(c, await service.removeAsker(principalOf(c), c.req.param('id'), kind, decodeURIComponent(c.req.param('subject'))));
+  });
+  app.post(`${base}/:id/asker-requests/:requestId`, async (c) => {
+    const parsed = z.object({ approve: z.boolean() }).strict().safeParse(await json(c));
+    if (!parsed.success) return bad(c, '需要 approve');
+    return send(c, await service.resolveRequest(principalOf(c), c.req.param('id'), c.req.param('requestId'), parsed.data.approve));
+  });
+
+  app.get(`${base}/:id/chats`, async (c) => send(c, await service.chats(principalOf(c), c.req.param('id'))));
+  app.post(`${base}/:id/chats`, async (c) => {
+    const parsed = z.object({ kind: z.literal('home'), fresh: z.literal(true) }).strict().safeParse(await json(c));
+    if (!parsed.success) return bad(c, '只支持开新的 Home Chat');
+    return send(c, await service.newHome(principalOf(c), c.req.param('id')), 201);
+  });
+  app.get(`${base}/:id/chats/:chatId/events`, async (c) => {
+    const after = Number(c.req.query('after') ?? 0);
+    return send(c, await service.events(principalOf(c), c.req.param('id'), c.req.param('chatId'), Number.isFinite(after) ? after : 0));
+  });
+  app.get(`${base}/:id/messages`, async (c) => send(c, await service.receipt(principalOf(c), c.req.param('id'), c.req.query('requestId') ?? '')));
+  app.post(`${base}/:id/messages`, async (c) => {
+    const parsed = message.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '需要 requestId 和消息正文');
+    return send(c, await service.send(principalOf(c), c.req.param('id'), parsed.data.requestId, parsed.data.text), 202);
+  });
+}

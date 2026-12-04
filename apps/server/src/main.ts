@@ -117,7 +117,9 @@ import { createWorkerEnroll } from './worker-enroll.ts';
 import { loadActor } from './role-session.ts';
 import { createBotConversationService } from './bot-conversation.ts';
 import { createBotWorkService } from './bot-work.ts';
-import { createSqliteBotWork, createSqliteModelFavorites } from '@agent-hub/storage-sqlite';
+import { createSqliteBotWork, createSqliteModelFavorites, migrateBotsToV2 } from '@agent-hub/storage-sqlite';
+import { createBotsV2Service, type BotsV2Service } from './bots/service.ts';
+import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG } from '@agent-hub/domain';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
 import { createModelResume } from './model-resume.ts';
@@ -220,6 +222,13 @@ await mkdir(dataDir, { recursive: true });
 console.log(`[hub] 数据目录：${dataDir}`);
 
 const store = openSqliteStore(join(dataDir, 'hub.db'));
+// Bot v2（ADR 0040）：开关打开才迁移、挂路由、注入 preamble 与 bot 工具。迁移幂等，不改旧 doc。
+const botsV2Enabled = readEnv(BOTS_V2_FLAG) === '1';
+if (botsV2Enabled) {
+  const migrated = migrateBotsToV2(store.db, Date.now());
+  if (migrated.profiles > 0 || migrated.backedUp) console.log(`Bot v2 迁移：备份 ${migrated.backedUp ? '已做' : '已存在'}，补了 ${migrated.profiles} 个档案，${migrated.chats} 条旧私聊转成只读历史`);
+}
+let botsV2: BotsV2Service | null = null;
 const modelResumes = createSqliteModelResumes(store.db);
 const observeEnabled = readEnv('OBSERVE') !== '0';
 const machineObserve = observeEnabled ? createSqliteMachineObserve(store.db) : null;
@@ -290,8 +299,9 @@ const workdirHeldWorkersAtBoot = new Set(store.workdirTerminals.listNonEnded().m
 
 const deps: Deps = {
   botDirect: {
-    isBound: id => !!store.botConversations.bySession(id),
+    isBound: id => !!store.botConversations.bySession(id) || !!botsV2?.isBound(id),
     async allowDelivery(id,deliveryId) {
+      if (botsV2?.isBound(id)) return botsV2.check(id,deliveryId);
       const binding = store.botConversations.bySession(id);
       if (!binding) return ok(undefined);
       const allowed = await botConversations.check(binding,deliveryId);
@@ -416,6 +426,7 @@ const deps: Deps = {
         effective = await withToolAccess(toolGateway, toolEndpoint, granted.value, actor, {
           scopes: projectSessionGrant.toolScopes,
           extraScopes: async (input) => [
+            ...(botsV2?.isBound(input.session.id) ? [BOT_TOOL_SCOPE] : []),
             ...await workspaceDelegateScopes(input),
             ...await projectSessionGrant.projectExtraScopes(input)
           ]
@@ -433,6 +444,11 @@ const deps: Deps = {
       }
       // Last check after all awaited preparation. In particular, a revocation while
       // taking a checkpoint must prevent the queued frame from leaving the Hub.
+      if ((effective.kind === 'start_session' || effective.kind === 'prompt') && botsV2?.isBound(effective.sessionId)) {
+        if (effective.kind === 'start_session' ? !(await botsV2.matchesStart(effective.sessionId,effective)) : !effective.deliveryId) return err(unavailable('Bot 会话的家或回执不匹配'));
+        const allowed = await botsV2.check(effective.sessionId,effective.kind === 'prompt' ? effective.deliveryId : undefined);
+        if (!allowed.ok) return err({...unavailable(`Bot 会话未发送：${allowed.error.message}`),...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
+      }
       if (effective.kind === 'start_session' || effective.kind === 'prompt') {
         const binding = store.botConversations.bySession(effective.sessionId);
         if (binding) {
@@ -1042,7 +1058,20 @@ toolGateway = wireTools({
     }),
     scopes: { read: projectToolScope('project:read'), write: projectToolScope('asset:write') }
   }),
-  projectSessionScopeCap: projectSessionGrant.toolScopeCap
+  projectSessionScopeCap: botsV2Enabled
+    ? async (session, actor) => {
+      const cap = await projectSessionGrant.toolScopeCap(session, actor);
+      return cap && botsV2?.isBound(session.id) ? [...cap, BOT_TOOL_SCOPE] : cap;
+    }
+    : projectSessionGrant.toolScopeCap,
+  ...(botsV2Enabled ? { botTools: createBotToolProvider({
+    self: (...a) => botsV2!.tools.self(...a),
+    soulUpdate: (...a) => botsV2!.tools.soulUpdate(...a),
+    memoryAdd: (...a) => botsV2!.tools.memoryAdd(...a),
+    memoryForget: (...a) => botsV2!.tools.memoryForget(...a),
+    memoryRead: (...a) => botsV2!.tools.memoryRead(...a),
+    newChat: (...a) => botsV2!.tools.newChat(...a)
+  }) } : {})
 });
 // ADR 0016 迁移：老资产记到 hub 管理员名下（全局 / 项目级，已发布）；幂等，重启不重复。
 {
@@ -1633,6 +1662,7 @@ const botDeps = {
   contextSettings: store.contextSettings,
   detach: (actor: Parameters<typeof groupChat.detachAgent>[0], projectId: Parameters<typeof groupChat.detachAgent>[1], name: string) => groupChat.detachAgent(actor, projectId, name)
 };
+if (botsV2Enabled) botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access });
 // 隔离探测只能在不运行本机 Agent 的 Hub 上显式启用。旧的 Worker Git 路径不认识专用密钥名。
 const projectGitProbe = await setupProjectGitProbe({
   readEnv,
@@ -1643,6 +1673,7 @@ const projectGitProbe = await setupProjectGitProbe({
 });
 const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agentTasks: store.agentTasks, dispatcher, onCreated: enqueueDispatch }, waitOptions: optionWaiters.wait, optionConfirmations: optionWaiters, guard,
   botConversations,
+  ...(botsV2 ? { botsV2 } : {}),
   botWork,
   modelFavorites: createSqliteModelFavorites(store.db),
   terminalBridge,
