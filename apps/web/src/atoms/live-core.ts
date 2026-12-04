@@ -29,9 +29,9 @@ export type Block = Sequenced &
         /** 客户端幂等键：本地 pending 气泡靠它对账（老事件、别的客户端没有）。 */
         readonly clientMessageId?: string;
       }
-    | { readonly kind: 'text'; readonly text: string }
+    | { readonly kind: 'text'; readonly text: string; /** 这一轮已经结束：下一轮的文字另起一块，不接在后面。 */ readonly closed?: true }
     /** 模型的思考过程；专注对话按显示设置折叠或隐藏，卡片不显示。 */
-    | { readonly kind: 'thinking'; readonly text: string }
+    | { readonly kind: 'thinking'; readonly text: string; readonly closed?: true }
     | { readonly kind: 'tool'; readonly name: string; readonly input: string; readonly result: ToolResult | null }
     | { readonly kind: 'artifact'; readonly path: string; readonly bytes: number }
     /** 父会话里的一段子代理时间线（ADR 0034）：不是 Hub 会话，只在父对话里展开。 */
@@ -137,6 +137,8 @@ export interface LiveSession {
   /** Diagnostic evidence only; delivery state determines whether it still applies. */
   readonly uncertainDeliveryIds?: readonly string[];
   readonly endedDeliveryIds?: readonly string[];
+  /** 每条送达的精确 ended 落在哪个 seq（deliveryId → seq）：排队消息送达后据此摆到上一轮结束之后。 */
+  readonly endedSeqs?: Readonly<Record<string, number>>;
 }
 
 export function keyedUnknownId(event: SessionEventDto | null): string | undefined {
@@ -160,6 +162,15 @@ function endedId(event: SessionEventDto | null): string | undefined {
 
 function endedFromEntries(entries: readonly JournalEntryDto[]): readonly string[] {
   return [...new Set(entries.map((entry) => endedId(entry.event)).filter((id): id is string => id !== undefined))];
+}
+
+function endedSeqsFromEntries(entries: readonly JournalEntryDto[]): Readonly<Record<string, number>> {
+  const seqs: Record<string, number> = {};
+  for (const entry of entries) {
+    const id = endedId(entry.event);
+    if (id !== undefined && seqs[id] === undefined) seqs[id] = entry.seq;
+  }
+  return seqs;
 }
 
 function uncertainFromEntries(entries: readonly JournalEntryDto[]): readonly string[] {
@@ -283,14 +294,14 @@ function foldBlocks(blocks: readonly Block[], event: SessionEventDto, seq: numbe
       return [...blocks, { kind: 'prompt', text: event.text, attachments: event.attachments ?? [], ...(event.author ? { author: event.author } : {}), ...((event as typeof event & { messageSource?: MessageSource }).messageSource ? { messageSource: (event as typeof event & { messageSource: MessageSource }).messageSource } : {}), ...(event.handoff ? { handoff: event.handoff } : {}), ...(event.clientMessageId ? { clientMessageId: event.clientMessageId } : {}), seq }];
     case 'text': {
       const last = blocks[blocks.length - 1];
-      if (last?.kind === 'text') {
+      if (last?.kind === 'text' && !last.closed) {
         return [...blocks.slice(0, -1), { kind: 'text', text: last.text + event.delta, seq }];
       }
       return [...blocks, { kind: 'text', text: event.delta, seq }];
     }
     case 'thinking': {
       const last = blocks[blocks.length - 1];
-      if (last?.kind === 'thinking') {
+      if (last?.kind === 'thinking' && !last.closed) {
         return [...blocks.slice(0, -1), { kind: 'thinking', text: last.text + event.delta, seq }];
       }
       return [...blocks, { kind: 'thinking', text: event.delta, seq }];
@@ -329,6 +340,11 @@ function foldBlocks(blocks: readonly Block[], event: SessionEventDto, seq: numbe
       if (event.outcome === 'failed') return [...blocks, { kind: 'error', text: event.reason ?? '这一轮失败了，agent 没有说原因', seq }];
       if (event.outcome === 'stopped' || event.outcome === 'interrupted') {
         return [...withoutStall(blocks), { kind: 'stopped', text: stoppedText(event.outcome, event.reason), seq }];
+      }
+      {
+        // 正常结束不画块，但下一轮（比如排队消息的回答）的文字不能接进这一轮的最后一段
+        const last = blocks[blocks.length - 1];
+        if ((last?.kind === 'text' || last?.kind === 'thinking') && !last.closed) return [...blocks.slice(0, -1), { ...last, closed: true as const }];
       }
       return blocks;
     default:
@@ -405,7 +421,8 @@ export function resolveLive(
     contextUsage: contextUsageFromEntries(preview),
     commands: commandsFromEntries(preview) ?? [],
     uncertainDeliveryIds: uncertainFromEntries(preview),
-    endedDeliveryIds: endedFromEntries(preview)
+    endedDeliveryIds: endedFromEntries(preview),
+    endedSeqs: endedSeqsFromEntries(preview)
   };
 }
 
@@ -448,7 +465,8 @@ export function applyFrame(current: LiveMap, frame: Frame): LiveMap {
     contextUsage,
     commands,
     uncertainDeliveryIds: id && !endedDeliveryIds.includes(id) && !uncertainDeliveryIds.includes(id) ? [...uncertainDeliveryIds, id] : uncertainDeliveryIds,
-    endedDeliveryIds: end && !endedDeliveryIds.includes(end) ? [...endedDeliveryIds, end] : endedDeliveryIds
+    endedDeliveryIds: end && !endedDeliveryIds.includes(end) ? [...endedDeliveryIds, end] : endedDeliveryIds,
+    endedSeqs: end && previous?.endedSeqs?.[end] === undefined ? { ...(previous?.endedSeqs ?? {}), [end]: frame.seq } : (previous?.endedSeqs ?? {})
   };
   return { ...current, [frame.sessionId]: next };
 }
@@ -512,7 +530,8 @@ export function withFullHistory(current: LiveMap, session: SessionDto, entries: 
       contextUsage: contextUsageFromEntries(entries) ?? previous?.contextUsage ?? null,
       commands: commandsFromEntries(entries) ?? previous?.commands ?? [],
       uncertainDeliveryIds: [...new Set([...(previous?.uncertainDeliveryIds ?? []), ...uncertainFromEntries(entries)])].filter((id) => ![...(previous?.endedDeliveryIds ?? []), ...endedFromEntries(entries)].includes(id)),
-      endedDeliveryIds: [...new Set([...(previous?.endedDeliveryIds ?? []), ...endedFromEntries(entries)])]
+      endedDeliveryIds: [...new Set([...(previous?.endedDeliveryIds ?? []), ...endedFromEntries(entries)])],
+      endedSeqs: { ...endedSeqsFromEntries(entries), ...(previous?.endedSeqs ?? {}) }
     }
   };
 }

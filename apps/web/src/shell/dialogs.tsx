@@ -1,8 +1,9 @@
+import { lastUsedWorkspace } from './last-workspace.ts';
 import { useEffect, useRef, useState } from 'react';
 import { DialogShell, INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON } from './dialog-shell.tsx';
 import { projectKeys } from './query-keys.ts';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api, assetsApi, assetSetsApi, providersApi, type CanvasDto, type HubModelsDto, type SessionDto, type TaskDto, type WorkerInfoDto } from './api.ts';
+import { api, assetsApi, assetSetsApi, providersApi, type CanvasDto, type DeriveFirstPromptResult, type HubModelsDto, type SessionDto, type TaskDto, type WorkerInfoDto } from './api.ts';
 import {
   assetNote,
   assetSelectionKey,
@@ -125,6 +126,24 @@ export function withHubModels(
   return extra.length === 0 ? offered : { models: [...offered.models, ...extra], defaultModel: offered.defaultModel };
 }
 
+/** 草稿会话页（设计 04）读的启动状态：底部一行摘要 / 为什么还不能发 / 正在准备什么。 */
+export interface DraftLaunchState {
+  /** 选项齐了，可以发第一句 */
+  readonly ready: boolean;
+  /** 还不能发的原因（缺机器、缺目录、模型不可用…） */
+  readonly hint: string | null;
+  readonly pending: boolean;
+  /** 正在做的事（下载仓库 / 建目录 / 启动 agent） */
+  readonly busy: string | null;
+  readonly error: string | null;
+  readonly place: string;
+  readonly agent: string;
+}
+
+export interface DraftLaunchHandle {
+  start(firstPrompt: { text: string; clientMessageId: string }): void;
+}
+
 export function DeriveDialog({
   canvas,
   taskId,
@@ -132,7 +151,8 @@ export function DeriveDialog({
   initialWorktree = false,
   worktreePlansAvailable,
   onDone,
-  onDerived
+  onDerived,
+  inline
 }: {
   canvas: CanvasDto;
   taskId: string;
@@ -141,12 +161,23 @@ export function DeriveDialog({
   worktreePlansAvailable: boolean;
   onDone: () => void;
   /** 派生成功后调用；不传就和取消一样只关掉。 */
-  onDerived?: (session: SessionDto) => void;
+  onDerived?: (session: SessionDto & { firstPrompt?: DeriveFirstPromptResult }) => void;
+  /**
+   * 草稿会话页（设计 04）里内嵌：不套对话框，选项面板按 open 收起 / 展开；
+   * 状态经 onState 报给页面，第一句由页面经 handle.start 带进同一个 derive 请求。
+   */
+  inline?: {
+    open: boolean;
+    onState: (state: DraftLaunchState) => void;
+    handle: { current: DraftLaunchHandle | null };
+  };
 }) {
   const [agentId, setAgentId] = useState('');
   const [agentTouched, setAgentTouched] = useState(false);
   const agent = canvas.agents.find((candidate) => candidate.id === agentId);
-  const [model, setModel] = useState(agent?.defaultModel ?? '');
+  const [modelSelection, setModelSelection] = useState<{ value: string; source: 'implicit' | 'manual' | 'profile'; machine: string | null; agentId: string }>({
+    value: agent?.defaultModel ?? '', source: 'implicit', machine: initialWorkspace?.workerId ?? null, agentId: ''
+  });
   const [profileId, setProfileId] = useState('');
   const [profilesOpen, setProfilesOpen] = useState(false);
   // 手机上先说清「给哪条任务、在哪台机器上开」，再收起不常用的高级项；
@@ -171,8 +202,10 @@ export function DeriveDialog({
   const workers = useWorkers();
   // 底部复核行要念出「已有的哪个目录」：和 chooser 共用同一份查询（同一个 key，不多打一次请求）。
   const workspaceViews = useWorkspaceViews(canvas.project.id);
-  // 运行面板（workspaces.md §9.3）：先选机器，再选工作目录；不预选，没选之前「开始」是灰的
-  const [machine, setMachine] = useState<string | null>(initialWorkspace?.workerId ?? null);
+  // 运行面板（workspaces.md §9.3）：先选机器，再选工作目录。
+  // 2026-12-03 起预选「上次用的工作目录」（同项目最近活动的会话所在目录）；没有就照旧不预选，「开始」是灰的。
+  const [preset] = useState(() => initialWorkspace ?? lastUsedWorkspace(canvas, taskId));
+  const [machine, setMachine] = useState<string | null>(preset?.workerId ?? null);
   // 资产（asset-hub.md）：选中机器后看这一趟会带哪些技能 / 指令 / MCP；默认全选，取消即排除。
   // 换机器 / 换项目就重新全选——不同机器下发的是不同的资产集。
   const [assetSelection, setAssetSelection] = useState<AssetSelection | null>(null);
@@ -209,7 +242,6 @@ export function DeriveDialog({
   const availability = agentId === '' && workers.list.length > 0 && workers.list.every((worker) => worker.state !== 'online')
     ? { kind: 'all-offline' as const, total: workers.list.length }
     : assessedAvailability;
-  const selectedHub = hubList.flatMap((provider) => provider.models.map((item) => ({ id: item.id, protocol: provider.protocol }))).find((item) => item.id === model) ?? null;
   const offered = withHubModels(
     modelsFor(workers.list, machine, agentId) ?? { models: agent?.models ?? [], defaultModel: agent?.defaultModel ?? '' },
     workers.list,
@@ -217,7 +249,14 @@ export function DeriveDialog({
     agentId,
     hubList
   );
-  const [choice, setChoice] = useState<WorkspaceChoice | null>(initialWorkspace ? { type: 'existing', workspaceId: initialWorkspace.id } : null);
+  // A manual choice belongs to the worker and outer agent that offered it. Do not
+  // briefly submit it in another scope while waiting for an effect to run.
+  const manualInScope = modelSelection.source === 'manual' && modelSelection.machine === machine && modelSelection.agentId === agentId;
+  const model = modelSelection.source === 'manual' && !manualInScope
+    ? (offered.models.includes(offered.defaultModel) ? offered.defaultModel : '')
+    : modelSelection.value;
+  const selectedHub = hubList.flatMap((provider) => provider.models.map((item) => ({ id: item.id, protocol: provider.protocol }))).find((item) => item.id === model) ?? null;
+  const [choice, setChoice] = useState<WorkspaceChoice | null>(preset ? { type: 'existing', workspaceId: preset.id } : null);
   // 下载是独立的明确选择，默认不下载；工作目录的选择不会隐式开启它。
   const [downloadRepo, setDownloadRepo] = useState(false);
   const [worktreeOpen, setWorktreeOpen] = useState(initialWorktree);
@@ -251,10 +290,14 @@ export function DeriveDialog({
   const profileOptionIds = new Set((profileAgent?.options ?? []).map((option) => option.id));
   const unsupportedProfileOptions =
     selectedProfile === null ? [] : Object.keys(selectedProfile.options).filter((id) => !profileOptionIds.has(id));
+  const selectedWorker = workers.byId(machine);
+  const catalogKnown = machine === null || (selectedWorker !== undefined &&
+    (selectedWorker.agentModels === undefined || selectedWorker.agentModels.some((entry) => entry.agentId === agentId)));
   const profileModelUnavailable =
     selectedProfile !== null &&
     selectedProfile.model !== '' &&
-    !offered.models.includes(selectedProfile.model);
+    (!catalogKnown || !offered.models.includes(selectedProfile.model));
+  const manualModelUnavailable = manualInScope && model !== '' && (!catalogKnown || !offered.models.includes(model));
   // 手机顶上那张「给谁开、在哪开」的摘要；桌面上不渲染（md:hidden）
   const taskTitle = canvas.tasks.find((task) => task.id === taskId)?.title ?? '这条任务';
   const agentLabel = agent?.label ?? (agentId === '' ? '还没选 agent' : agentId);
@@ -282,7 +325,7 @@ export function DeriveDialog({
       : `新建持久目录 · ${how} · ${shortPath(choice.path)}`;
   })();
   // agent / 模型这块什么时候自己打开：模型没选或配置对不上时，别让人猜「开始」为什么是灰的
-  const modelNeedsAttention = model === '' || profileModelUnavailable || unsupportedProfileOptions.length > 0;
+  const modelNeedsAttention = model === '' || manualModelUnavailable || profileModelUnavailable || unsupportedProfileOptions.length > 0;
   useEffect(() => {
     if (narrow && modelNeedsAttention) setAgentSectionOpen(true);
   }, [narrow, modelNeedsAttention]);
@@ -301,7 +344,24 @@ export function DeriveDialog({
     }
   };
   const derive = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (first?: { text: string; clientMessageId: string }) => {
+      // Read the latest query cache synchronously, before any workspace write:
+      // a poll can settle after this render but before the click is handled.
+      const currentWorkers = queryClient.getQueryData<readonly WorkerInfoDto[]>(['workers']) ?? workers.list;
+      const currentHub = queryClient.getQueryData<{ providers: readonly HubModelsDto[] }>(['hub-models', taskId])?.providers ?? hubList;
+      const currentProtocols = [...new Set(currentHub.filter((provider) => provider.models.length > 0).map((provider) => provider.protocol))];
+      const currentWorker = currentWorkers.find((worker) => worker.workerId === machine);
+      const currentOffered = withHubModels(modelsFor(currentWorkers, machine, agentId) ?? { models: agent?.models ?? [], defaultModel: agent?.defaultModel ?? '' }, currentWorkers, machine, agentId, currentHub);
+      const currentCatalogKnown = machine === null || (currentWorker !== undefined &&
+        (currentWorker.agentModels === undefined || currentWorker.agentModels.some((entry) => entry.agentId === agentId)));
+      const currentProtocol = currentHub.find((provider) => provider.models.some((item) => item.id === model))?.protocol ?? null;
+      const currentHint = startHint({ agentId, agentLabel: agent?.label ?? agentId, machine, worker: currentWorker, model, protocol: currentProtocol,
+        workspaceReady: choiceReady(choice), workspaceNeedsPath: choice?.type === 'new_long_lived' && !choice.path,
+        hubAvailable: hubCovers(currentWorker, agentId, currentProtocols),
+        machines: machineAvailability(currentWorkers, agentId, currentProtocols, { loading: currentWorkers.length === 0 && workers.loading, failed: currentWorkers.length === 0 && workers.failed }) });
+      if (currentHint !== null) throw new Error(currentHint);
+      if (((manualInScope && model !== '') || (selectedProfile !== null && selectedProfile.model !== '')) &&
+        (!currentCatalogKnown || !currentOffered.models.includes(model))) throw new Error('所选模型在当前机器/运行时不可用，请重新选择模型');
       if (machine === null) throw new Error('先选机器');
       if (!choice) throw new Error('先选机器和工作目录');
       if (choice.type === 'new_long_lived' && choice.mode === 'create' && !canvas.project.repo) throw new Error('项目未配置可下载的仓库，请重新选择工作目录');
@@ -398,7 +458,8 @@ export function DeriveDialog({
         ...(workspaceMode === null ? {} : { workspaceMode }),
         ...(assetIds === undefined ? {} : { assetIds }),
         ...(assetSetIds === undefined ? {} : { assetSetIds }),
-        ...(profileId ? { profileId } : {})
+        ...(profileId ? { profileId } : {}),
+        ...(first ? { firstPrompt: first } : {})
       });
     },
     onSettled: () => {
@@ -429,10 +490,17 @@ export function DeriveDialog({
 
   const offeredKey = `${offered.defaultModel}\n${offered.models.join('\n')}`;
   useEffect(() => {
-    // 换了 agent 或机器：当前模型那边没有就换成那边的默认
+    // Implicit defaults retain the old fallback behavior. Explicit selections
+    // are never rewritten by catalog refreshes in their original scope.
     if (profileId !== '') return;
-    setModel((current) => (offered.models.includes(current) ? current : offered.models.includes(offered.defaultModel) ? offered.defaultModel : ''));
-  }, [offeredKey, profileId]);
+    setModelSelection((current) => {
+      if (current.source === 'manual' && current.machine === machine && current.agentId === agentId) return current;
+      const previous = current.source === 'manual' ? '' : current.value;
+      const value = offered.models.includes(previous) ? previous : offered.models.includes(offered.defaultModel) ? offered.defaultModel : '';
+      if (current.source === 'implicit' && current.value === value && current.machine === machine && current.agentId === agentId) return current;
+      return { value, source: 'implicit', machine, agentId };
+    });
+  }, [offeredKey, profileId, machine, agentId]);
 
   // 探测可能晚到；用户或预设一旦选过，就不再替换。已有自动选择在证据暂缺时也保持稳定。
   useEffect(() => {
@@ -459,53 +527,31 @@ export function DeriveDialog({
     setAgentFocusSignal((value) => value + 1);
   };
 
-  return (
-    <DialogShell
-      title="开始会话"
-      onClose={onDone}
-      footer={
-        <div className="flex flex-col gap-1.5">
-          {/* 一行说清一件事：正在等什么 → 还缺什么 → 这次会开在哪。
-              进度行按点击那一刻的选项写，不跟着下拉框改口；没用 hover 也能看懂。 */}
-          {derive.isPending && busy !== null ? (
-            <p data-testid="derive-busy" aria-live="polite" className="text-meta text-secondary">
-              {busy.title}
-              <span className="text-tertiary"> · {busy.scope}</span>
-            </p>
-          ) : hint !== null || profileModelUnavailable ? (
-            <p data-testid="derive-start-hint" className="text-meta text-secondary">
-              {hint ?? '预设的模型在当前机器上不可用，换一个模型或预设'}
-            </p>
-          ) : (
-            <div data-testid="derive-review" className="flex flex-col gap-0.5">
-              <p className="truncate text-meta text-secondary" title={`${machineLabel} · ${workspaceSummary}`}>
-                {machineLabel} · {workspaceSummary}
-              </p>
-              <p className="truncate text-meta text-tertiary" title={`${agentLabel} · ${summaryModel}`}>
-                {agentLabel} · {summaryModel}
-              </p>
-            </div>
-          )}
-          <div className="flex justify-end gap-2">
-            <LaunchButton onClick={onDone}>
-              取消
-            </LaunchButton>
-            <LaunchButton primary disabled={hint !== null || profileModelUnavailable || derive.isPending || groupFailed || worktreeOpen} onClick={() => derive.mutate()}>
-              {derive.isPending ? (phase === 'starting' ? '启动中…' : '准备中…') : derive.error ? '重试' : '开始'}
-            </LaunchButton>
-          </div>
-        </div>
-      }
-    >
-        {/* 手机上抽屉顶端有个拖动条：留 4px，第一行不至于贴着它的边。 */}
+  const startBlocked = hint !== null || manualModelUnavailable || profileModelUnavailable || derive.isPending || groupFailed || worktreeOpen;
+  const launchState: DraftLaunchState = {
+    ready: !startBlocked,
+    hint: derive.isPending ? null : hint ?? (manualModelUnavailable ? '所选模型在当前机器/运行时不可用，请重新选择模型' : profileModelUnavailable ? '预设的模型在当前机器上不可用，换一个模型或预设' : groupFailed ? '组合工作目录还没准备好' : worktreeOpen ? '先完成 worktree 设置' : null),
+    pending: derive.isPending,
+    busy: derive.isPending ? (busy !== null ? `${busy.title} · ${busy.scope}` : phase === 'starting' ? '启动中…' : '准备中…') : null,
+    error: derive.error ? (derive.error as Error).message : null,
+    place: `${machineLabel} · ${workspaceSummary}`,
+    agent: `${agentLabel} · ${summaryModel}`
+  };
+  const launchKey = JSON.stringify(launchState);
+  const onInlineState = inline?.onState;
+  useEffect(() => { onInlineState?.(launchState); }, [launchKey, onInlineState]);
+  if (inline) inline.handle.current = { start: (first) => { if (!startBlocked) derive.mutate(first); } };
+
+  const panel = (
+        /* 手机上抽屉顶端有个拖动条：留 4px，第一行不至于贴着它的边。 */
         <div className="flex flex-col pt-1 md:pt-0">
-        <p className="mb-3 text-head text-primary max-md:hidden">开始会话</p>
+        {inline ? null : <p className="mb-3 text-head text-primary max-md:hidden">开始会话</p>}
         {/* 手机上先给一句「给哪条任务开」：机器、agent、模型在下面的选择区和底部复核行里，不在这里重复 */}
-        <section data-testid="derive-target" className="mb-3 max-md:order-2 md:hidden">
+        {inline ? null : <section data-testid="derive-target" className="mb-3 max-md:order-2 md:hidden">
           <p className="text-meta text-tertiary">为这条任务开一条新会话</p>
           <p className="mt-0.5 line-clamp-2 text-body text-primary">{taskTitle}</p>
           <p className="mt-0.5 truncate text-meta text-tertiary">{canvas.project.name}</p>
-        </section>
+        </section>}
         <div data-testid="derive-workspace-region" className="mb-3 min-w-0 rounded-control border border-hair bg-panel p-3 max-md:order-5 pointer-coarse:[&_button]:min-h-[44px] pointer-coarse:[&_summary]:min-h-[44px] pointer-coarse:[&_select]:min-h-[44px]">
           <h2 className="mb-2 text-sub font-semibold text-primary">工作位置</h2>
           {agentId === '' ? (
@@ -601,7 +647,7 @@ export function DeriveDialog({
               if (profile) {
                 setAgentTouched(true);
                 setAgentId(profile.agentId);
-                setModel(profile.model);
+                setModelSelection({ value: profile.model, source: 'profile', machine, agentId: profile.agentId });
               }
             }}
           >
@@ -653,7 +699,11 @@ export function DeriveDialog({
           onChange={(event) => {
             setAgentTouched(true);
             setProfileId('');
-            setAgentId(event.target.value);
+            const next = event.target.value;
+            if (next !== agentId && modelSelection.source === 'profile') {
+              setModelSelection({ value: '', source: 'implicit', machine, agentId: next });
+            }
+            setAgentId(next);
           }}
         >
           {agentId === '' ? <option value="">选择 agent…</option> : null}
@@ -679,15 +729,18 @@ export function DeriveDialog({
           id="derive-model"
           className={`mb-3 ${launchField}`}
           scope={agentId}
+          favoriteAgentId={agent?.id}
           value={model}
+          notifyReselect
           disabled={offered.models.length === 0}
           onChange={(value) => {
             setProfileId('');
-            setModel(value);
+            setModelSelection({ value, source: 'manual', machine, agentId });
           }}
           items={offered.models.map((candidate) => ({ value: candidate, label: candidate }))}
           {...(emptyModel === null ? {} : { placeholder: emptyModel })}
         />
+        {manualModelUnavailable ? <p className="-mt-2 mb-3 text-meta text-rust">所选模型「{model}」在当前机器/运行时不可用，请重新选择模型或等待它恢复。</p> : null}
         </div>
         {/* 为什么某个 hub 提供商没出现在上面：把它被剔掉的原因直接写出来，不要让人去猜。 */}
         {hubHidden.length === 0 ? null : (
@@ -858,6 +911,53 @@ export function DeriveDialog({
         ) : null}
         {profilesOpen ? <AgentProfilesDialog agents={canvas.agents} onClose={() => setProfilesOpen(false)} /> : null}
         </div>
+  );
+  if (inline) {
+    return (
+      <section data-testid="draft-launch-options" aria-label="新会话选项" hidden={!inline.open} className="min-h-0 overflow-y-auto">
+        {panel}
+      </section>
+    );
+  }
+  return (
+    <DialogShell
+      title="开始会话"
+      onClose={onDone}
+      footer={
+        <div className="flex flex-col gap-1.5">
+          {/* 一行说清一件事：正在等什么 → 还缺什么 → 这次会开在哪。
+              进度行按点击那一刻的选项写，不跟着下拉框改口；没用 hover 也能看懂。 */}
+          {derive.isPending && busy !== null ? (
+            <p data-testid="derive-busy" aria-live="polite" className="text-meta text-secondary">
+              {busy.title}
+              <span className="text-tertiary"> · {busy.scope}</span>
+            </p>
+          ) : hint !== null || profileModelUnavailable ? (
+            <p data-testid="derive-start-hint" className="text-meta text-secondary">
+              {hint ?? '预设的模型在当前机器上不可用，换一个模型或预设'}
+            </p>
+          ) : (
+            <div data-testid="derive-review" className="flex flex-col gap-0.5">
+              <p className="truncate text-meta text-secondary" title={`${machineLabel} · ${workspaceSummary}`}>
+                {machineLabel} · {workspaceSummary}
+              </p>
+              <p className="truncate text-meta text-tertiary" title={`${agentLabel} · ${summaryModel}`}>
+                {agentLabel} · {summaryModel}
+              </p>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <LaunchButton onClick={onDone}>
+              取消
+            </LaunchButton>
+            <LaunchButton primary disabled={hint !== null || manualModelUnavailable || profileModelUnavailable || derive.isPending || groupFailed || worktreeOpen} onClick={() => derive.mutate()}>
+              {derive.isPending ? (phase === 'starting' ? '启动中…' : '准备中…') : derive.error ? '重试' : '开始'}
+            </LaunchButton>
+          </div>
+        </div>
+      }
+    >
+      {panel}
     </DialogShell>
   );
 }

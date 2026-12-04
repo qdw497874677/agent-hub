@@ -5,6 +5,7 @@ import { expect, test } from '@playwright/test';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
 import { openSessionTool } from './session-tools.ts';
+import { expectDraft } from './composer-draft.ts';
 
 for (const width of [390, 1440]) {
   test(`文件订阅失效、恢复与敏感内容重新确认 ${width}px`, async ({ page, baseURL }) => {
@@ -107,7 +108,7 @@ for (const width of [390, 1440]) {
       await expect(panel.getByTestId('file-content')).toHaveCount(0);
       await page.unroute(`**/api/sessions/${session.id}/files/context*`);
       await page.getByTestId('session-back-to-chat').click();
-      await expect(draft).toHaveValue('保留这条草稿');
+      await expectDraft(draft, '保留这条草稿');
     } finally {
       stopFakeWorker();
       rmSync(root, { recursive: true, force: true });

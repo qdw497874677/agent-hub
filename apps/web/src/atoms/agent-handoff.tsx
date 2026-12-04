@@ -49,7 +49,7 @@ function agentBlock(worker: WorkerInfoDto | undefined, agent: AgentOffer | undef
   return undefined;
 }
 
-export function useHandoffCandidates(session: SessionDto, projectId: string, conflict?: string): { alternatives: SessionModelScope[]; notice?: SessionModelScope['notice']; dialog: ReactNode } {
+export function useHandoffCandidates(session: SessionDto, projectId: string, inline: boolean, conflict?: string): { alternatives: SessionModelScope[]; notice?: SessionModelScope['notice']; dialog: ReactNode } {
   const workers = useWorkers();
   const account = useAccount();
   const worker = resolveWorker(workers.list, session.workerId);
@@ -132,16 +132,34 @@ export function useHandoffCandidates(session: SessionDto, projectId: string, con
       if (isCurrent()) setBusy(false);
     }
   };
-  const dialog = target ? <DialogShell title="换 Agent，带上下文继续" onClose={() => { if (!busy) setTarget(null); }}>
+  const cancel = () => { if (!busy) setTarget(null); };
+  // 内嵌确认收起后，焦点回到同一个输入框里的模型选择器，而不是掉到 body 上。
+  const cancelInline = (from: Element) => {
+    if (busy) return;
+    from.closest('[data-model-picker-focus-scope]')?.querySelector<HTMLElement>('[data-testid="session-model-trigger"]')?.focus({ preventScroll: true });
+    setTarget(null);
+  };
+  const label = busy ? '正在确认…' : error ? '再次确认' : '确认新建会话';
+  const actions = <><button className={SECONDARY_BUTTON} disabled={busy} onClick={cancel}>取消</button><button className={PRIMARY_BUTTON} disabled={busy || !!blocked} onClick={() => void confirm()}>{label}</button></>;
+  const inlineActions = <><button type="button" className={SECONDARY_BUTTON} disabled={busy} onClick={(event) => cancelInline(event.currentTarget)}>取消</button><button type="button" autoFocus className={PRIMARY_BUTTON} disabled={busy || !!blocked} onClick={() => void confirm()}>{label}</button></>;
+  // 专注页：确认内嵌在输入框上方（参照 t3code，不弹框、不挡住对话）。画布卡片里仍是对话框。
+  const dialog = !target ? null : inline ? <div role="group" aria-label="换 Agent，带上下文继续" data-testid="handoff-confirm"
+    className="mb-1.5 space-y-1.5 rounded-lg border border-border glass-surface pop-in px-3 py-2 text-meta text-secondary"
+    onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); cancelInline(event.currentTarget); } }}>
+    <p className="text-sub text-primary">新建 {target.agentId} · {target.model} 会话，带上下文继续？</p>
+    <p>原会话和草稿保留，同一台机器、同一工作区；不会自动发送。旧附件、工具状态、审批和选项不迁移。</p>
+    {error || blocked ? <p role="alert" className="text-rust">{blocked ?? error}</p> : null}
+    <div className="flex flex-wrap justify-end gap-2">{inlineActions}</div>
+  </div> : <DialogShell title="换 Agent，带上下文继续" onClose={cancel}>
     <div className="space-y-3 text-body text-secondary" data-testid="handoff-confirm">
       <p className="text-head text-primary">新建 {target.agentId} · {target.model} 会话？</p>
       <p>来源 Agent：{session.agentId}。保留原会话和草稿，在同一台机器、同一工作区新建会话；不会中断原会话或自动发送。</p>
       <p>机器：{worker?.label ?? '未知'} · 工作区：{session.workspaceId ?? '未知'}</p>
       <p>首条消息可携带可确认出处的部分对话。旧附件、工具状态、审批、原生会话和选项不会迁移；不会增加访问权限。工作目录相同不代表文件隔离。</p>
       {error || blocked ? <p role="alert" className="text-rust">{blocked ?? error}</p> : null}
-      <div className="flex flex-wrap justify-end gap-2"><button className={SECONDARY_BUTTON} disabled={busy} onClick={() => setTarget(null)}>取消</button><button className={PRIMARY_BUTTON} disabled={busy || !!blocked} onClick={() => void confirm()}>{busy ? '正在确认…' : error ? '再次确认' : '确认新建会话'}</button></div>
+      <div className="flex flex-wrap justify-end gap-2">{actions}</div>
     </div>
-  </DialogShell> : null;
+  </DialogShell>;
   const notice = workers.loading ? { text: '正在读取清单…' }
     : workers.failed ? { text: '无法读取机器的 Agent 和模型', warning: true }
     : !worker ? { text: '无法确认会话机器', warning: true }

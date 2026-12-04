@@ -5,7 +5,7 @@ import { ProvenanceView } from './message-provenance-view.tsx';
 import { projectMessage } from './message-provenance.ts';
 import { MessageActions } from './message-actions.tsx';
 import { messageTime } from './message-times.ts';
-import { awaitDecision, readAttempt, writeAttempt } from './approval-attempt.ts';
+import { useApprovalAnswer } from './approval-answer.ts';
 import { useAccount } from '../shell/account-context.ts';
 
 /**
@@ -65,8 +65,7 @@ function AgentQuestion({ block }: { block: Extract<Block, { kind: 'tool' }> }) {
 }
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from 'react';
-import { api, attachmentUrl, RequestFailed } from '../shell/api.ts';
-import { call } from '../shell/api/http.ts';
+import { attachmentUrl } from '../shell/api.ts';
 import {
   toolOpenByDefault,
   type ContrastDisplay,
@@ -1086,7 +1085,7 @@ export function ChatBlock({
         {/* 气泡单独一行；下面只有这一行：左边是投递状态（已排队 · 撤回），右边是时间 + 操作（桌面悬停显示，手机常驻）。
             这一行的高度固定（细指针 28px、触屏 44px），气泡本身不受影响，所以发送中 / 已排队 / 已送达之间都不跳位。 */}
         <div data-testid="msg-meta" className={`relative flex w-full min-w-0 flex-wrap items-center justify-end gap-x-2 ${quotable || onRewind ? 'min-h-7 [@media(any-pointer:coarse)]:min-h-11' : ''}`}>
-          <DeliveryNote seq={block.seq} />
+          <DeliveryNote seq={block.seq} text={provenance.kind === 'ordinary' ? block.text : undefined} />
           {actions}
         </div>
       </div>
@@ -1158,17 +1157,9 @@ function ApprovalCard({ block, sessionId }: { block: Extract<Block, { kind: 'app
 }
 
 function ScopedApprovalCard({ block, sessionId, accountId }: { block: Extract<Block, { kind: 'approval' }>; sessionId: string; accountId: string }) {
-  const attemptKey = `approval-attempt:${JSON.stringify([accountId, sessionId, block.id])}`;
-  const [previousAttempt] = useState(() => readAttempt(attemptKey));
+  // 提交状态在 approval-store 里按 (账号, 会话, 审批 id) 共享：输入框上方的审批条读写同一份。
+  const { busy, submitted, error, uncertain, checking, accessDenied, checkedResolution, answer, check } = useApprovalAnswer(accountId, sessionId, block.id);
   const [now, setNow] = useState(() => Date.now());
-  const [busy, setBusy] = useState<'allow' | 'deny' | null>(null);
-  const [submitted, setSubmitted] = useState<'allow' | 'deny' | null>(previousAttempt === 'submitted-allow' ? 'allow' : previousAttempt === 'submitted-deny' ? 'deny' : null);
-  const [error, setError] = useState<string | null>(previousAttempt === 'auth' ? '没有权限提交审批，请检查登录状态或权限。' : previousAttempt === 'unknown' ? '提交结果待确认，请核对会话记录；不要重复提交。' : null);
-  const [uncertain, setUncertain] = useState(previousAttempt === 'unknown' || previousAttempt === 'auth');
-  const [checking, setChecking] = useState(false);
-  const [accessDenied, setAccessDenied] = useState(previousAttempt === 'auth');
-  const [checkedResolution, setCheckedResolution] = useState<typeof block.resolved>(null);
-  const sending = useRef(false);
   const resolved = block.resolved ?? checkedResolution;
   const left = block.expiresAt === null ? null : Math.max(0, Math.ceil((block.expiresAt - now) / 1000));
   const open = resolved === null && submitted === null && !uncertain && (left === null || left > 0);
@@ -1177,67 +1168,6 @@ function ScopedApprovalCard({ block, sessionId, accountId }: { block: Extract<Bl
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [resolved, block.expiresAt]);
-  const check = async () => {
-    setChecking(true);
-    try {
-      const entries = await api.events(sessionId);
-      if (!Array.isArray(entries)) throw new Error('记录格式不正确');
-      if (accessDenied) {
-        writeAttempt(attemptKey, 'unknown');
-        setAccessDenied(false);
-      }
-      const event = entries.map((entry) => entry?.event).reverse().find((item) => item?.kind === 'approval' && item.id === block.id && item.phase === 'resolved');
-      if (event?.kind === 'approval' && (event.decision === 'allow' || event.decision === 'deny') && (event.by === 'user' || event.by === 'runtime' || event.by === 'timeout')) {
-        setCheckedResolution({ decision: event.decision, by: event.by, ...(event.author ? { author: event.author } : {}) });
-        setError(null);
-      } else {
-        setError('记录里还没有这条审批的最终结果，不能重复提交。');
-      }
-    } catch (cause) {
-      if (cause instanceof RequestFailed && (cause.status === 401 || cause.status === 403)) {
-        writeAttempt(attemptKey, 'auth');
-        setAccessDenied(true);
-      } else setError('读取会话记录失败，暂时无法确认结果。请稍后再次核对。');
-    } finally {
-      setChecking(false);
-    }
-  };
-  const answer = async (decision: 'allow' | 'deny') => {
-    if (sending.current) return;
-    sending.current = true;
-    if (!writeAttempt(attemptKey, 'unknown')) {
-      sending.current = false;
-      setError('无法保存审批状态，本次没有提交。请检查浏览器设置。');
-      return;
-    }
-    setBusy(decision);
-    setError(null);
-    try {
-      const ack = await awaitDecision(call<{ requested: true }>(`/api/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(block.id)}`, { method: 'POST', body: JSON.stringify({ decision }) }, 202));
-      if (ack?.requested !== true) throw new Error('回执格式不正确');
-      // 202 只表示请求已被接单，不是允许/拒绝的结论。先收起按钮，等 journal 的 resolved。
-      writeAttempt(attemptKey, `submitted-${decision}`);
-      setSubmitted(decision);
-    } catch (cause) {
-      // Only the route's own input validation is definitely before dispatch. Gateway errors
-      // can also be 4xx, so status alone cannot establish that the runtime was not reached.
-      if (cause instanceof RequestFailed && cause.status === 400 && cause.detail.code === 'invalid' && cause.message === 'decision 是 allow 或 deny') {
-        writeAttempt(attemptKey, null);
-        setError(`未提交：${cause.message}`);
-      } else if (cause instanceof RequestFailed && (cause.status === 401 || cause.status === 403)) {
-        writeAttempt(attemptKey, 'auth');
-        setUncertain(true);
-        setAccessDenied(true);
-        setError('没有权限提交审批，请检查登录状态或权限。');
-      } else {
-        setUncertain(true);
-        setError(cause instanceof RequestFailed && cause.status === 409 ? '审批已不再接受回答，请核对会话记录。' : '提交结果待确认，请核对会话记录；不要重复提交。');
-      }
-    } finally {
-      setBusy(null);
-      sending.current = false;
-    }
-  };
   const verdict = resolved
     ? resolved.decision === 'allow'
       ? `已允许${resolved.author ? `（${resolved.author.name}）` : ''}`
@@ -1251,9 +1181,9 @@ function ScopedApprovalCard({ block, sessionId, accountId }: { block: Extract<Bl
       : open
         ? null
         : '倒计时已结束，等待结果确认';
-  if (accessDenied) return <div role="alert" data-testid="msg-approval" data-state="auth" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">没有权限读取或处理审批，请检查登录状态或权限。<button type="button" data-testid="approval-check" className="ml-2 min-h-11 text-link underline disabled:opacity-50" disabled={checking} onClick={() => void check()}>{checking ? '正在核对…' : '重新读取'}</button></div>;
+  if (accessDenied) return <div role="alert" data-testid="msg-approval" data-approval-id={block.id} data-state="auth" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">没有权限读取或处理审批，请检查登录状态或权限。<button type="button" data-testid="approval-check" className="ml-2 min-h-11 text-link underline disabled:opacity-50" disabled={checking} onClick={() => void check()}>{checking ? '正在核对…' : '重新读取'}</button></div>;
   return (
-    <div role="group" aria-label="需要你批准" className="flex flex-col gap-2 rounded-sm border-l-2 border-ochre bg-ochre/10 px-3 py-2 text-meta text-primary" data-testid="msg-approval" data-state={resolved?.decision ?? (submitted !== null ? 'submitted' : left === 0 ? 'expired' : uncertain ? 'unknown' : 'open')}>
+    <div role="group" aria-label="需要你批准" className="flex flex-col gap-2 rounded-sm border-l-2 border-ochre bg-ochre/10 px-3 py-2 text-meta text-primary" data-testid="msg-approval" data-approval-id={block.id} data-state={resolved?.decision ?? (submitted !== null ? 'submitted' : left === 0 ? 'expired' : uncertain ? 'unknown' : 'open')}>
       <p className="font-medium text-ochre">需要你批准</p>
       <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-secondary">{block.title || '（运行时没说要做什么）'}</pre>
       {block.detail ? <p className="whitespace-pre-wrap text-secondary">{block.detail}</p> : null}

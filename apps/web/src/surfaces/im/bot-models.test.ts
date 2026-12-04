@@ -14,26 +14,17 @@ test('留空是显式的一项，且不属于任何提供方分组', () => {
 });
 
 test('还没定模型（当前值为空）：两类模型都留着，不做范围收口', () => {
-  const choices = botModelChoices(MIXED, '');
+  const choices = botModelChoices(MIXED);
   assert.deepEqual(choices.items.map((item) => item.value), MIXED);
-  assert.equal(choices.hidden, 0);
-  assert.equal(choices.note, undefined);
 });
 
-test('换提供商不再收起来：两类模型都列出来（切换时重启进程）', () => {
-  const native = botModelChoices(MIXED, 'cliproxy/kimi-k2');
-  assert.deepEqual(native.items.map((item) => item.value), MIXED);
-  assert.equal(native.hidden, 0);
-  const hub = botModelChoices(MIXED, 'hub-team-1/glm-5');
-  assert.deepEqual(hub.items.map((item) => item.value), MIXED);
-  assert.equal(hub.hidden, 0);
+test('所有来源的模型都列出来', () => {
+  assert.deepEqual(botModelChoices(MIXED).items.map((item) => item.value), MIXED);
 });
 
 test('清单里只有一个模型，且正是当前值：一条也不少、没有说明', () => {
-  const choices = botModelChoices(['local'], 'local');
+  const choices = botModelChoices(['local']);
   assert.deepEqual(choices.items.map((item) => item.value), ['local']);
-  assert.equal(choices.hidden, 0);
-  assert.equal(choices.note, undefined);
 });
 
 test('清单外的手填值认得出来：原生下拉要补一条，否则会被当成「默认」', () => {

@@ -10999,6 +10999,23 @@
                     },
                     "maxItems": 8
                   },
+                  "firstPrompt": {
+                    "type": "object",
+                    "properties": {
+                      "text": {
+                        "type": "string",
+                        "maxLength": 100000
+                      },
+                      "clientMessageId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200
+                      }
+                    },
+                    "required": [
+                      "text"
+                    ]
+                  },
                   "placement": {
                     "type": "string",
                     "enum": [
@@ -13905,6 +13922,12 @@
                                   "text": {
                                     "type": "string"
                                   },
+                                  "queuedBehindInterrupted": {
+                                    "type": "boolean",
+                                    "enum": [
+                                      true
+                                    ]
+                                  },
                                   "attachments": {
                                     "type": "array",
                                     "items": {
@@ -14076,12 +14099,6 @@
                                     "type": "string",
                                     "minLength": 1,
                                     "maxLength": 80
-                                  },
-                                  "queuedBehindInterrupted": {
-                                    "type": "boolean",
-                                    "enum": [
-                                      true
-                                    ]
                                   }
                                 },
                                 "required": [
