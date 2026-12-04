@@ -31,7 +31,7 @@ export interface BotV2Doc { readonly path: string; readonly version: number; rea
 export interface BotV2Chat { readonly id: string; readonly botId: string; readonly kind: string; readonly sessionId: string; readonly askerUserId: string | null; readonly origin: string | null; readonly title: string | null; readonly archivedAt: number | null; readonly createdAt: number; readonly updatedAt: number }
 export interface BotV2NeedsYou {
   readonly kind: 'asker-request' | 'item' | 'approval'; readonly botId: string; readonly handle: string; readonly id: string; readonly title: string; readonly text: string; readonly at: number;
-  readonly item?: number; readonly choices?: readonly string[]; readonly chatId?: string | null; readonly sessionId?: string; readonly projectId?: string | null;
+  readonly item?: number; readonly choices?: readonly string[]; readonly chatId?: string | null; readonly sessionId?: string; readonly projectId?: string | null; readonly askedBy?: string | null;
 }
 export type BotV2ItemStatus = 'planned' | 'working' | 'waiting' | 'needs_you' | 'done' | 'canceled';
 export interface BotV2Pr {

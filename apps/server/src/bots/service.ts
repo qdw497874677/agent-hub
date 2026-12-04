@@ -1,6 +1,6 @@
 import {
   addMemoryLine, asProjectId, defaultWorkspaceFor, asSessionId, asWorkspaceId, authorizeProject, authorizeSession, authorizeWorker,
-  BOT_AVATAR_COLORS, BOT_PERMISSION_MODES, buildBotPreamble, botRulesKey, rulesUpdateText, canStartNewChat, canUpdateSoul, canWriteMemory, conflict,
+  BOT_AVATAR_COLORS, BOT_PERMISSION_MODES, buildBotPreamble, botRulesKey, rulesUpdateText, askedByFooter as askedByFooterText, canStartNewChat, canUpdateSoul, canWriteMemory, conflict,
   createBotUseCase, dayOf, decideAsk, ASK_REFUSAL, DEFAULT_BOT_SETTINGS, effectivePermission, err, forbidden, forgetMemoryLine,
   grantBotUseCase, invalid, isBotDocPath, isUsable, looksSecret, MEMORY_PATH, MEMORY_SEED, newId, notFound, ok, prepareDerivedSession,
   privilegeTierFor, removeBotUseCase, setupNotReady, SOUL_PATH, usableByProject, withPreamble, BOT_DOC_MAX,
@@ -119,6 +119,23 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
     if (!profile) return err(notFound('Bot 不存在了'));
     const byOwner = chat.askerUserId === profile.ownerUserId;
     return ok({ chat, profile, turn: { kind: chat.kind, byOwner, firstRun: profile.firstRun && byOwner } });
+  }
+
+  /** 当前一轮的提问者：别人自己的 chat → 那个人；外部线程 → 最近一条消息的作者；主人 / 自动化 / 例行 → null。 */
+  async function askerOf(sessionId: string): Promise<string | null> {
+    const chat = await v2.chatBySession(sessionId);
+    if (!chat) return null;
+    const profile = await v2.profile(chat.botId);
+    if (!profile) return null;
+    if (chat.askerUserId && chat.askerUserId !== profile.ownerUserId) return userName(chat.askerUserId);
+    if (chat.kind !== 'thread' && chat.kind !== 'group') return null;
+    const session = await deps.sessions.byId(asSessionId(sessionId));
+    if (!session) return null;
+    const entries = await deps.sessions.eventsAfter(asSessionId(sessionId), Math.max(0, session.lastSeq - 80) as never);
+    const last = [...entries].reverse().find((e) => e.event.kind === 'prompt');
+    const author = (last?.event as { author?: { id?: string; name?: string } } | undefined)?.author;
+    if (!author?.name || author.id === profile.ownerUserId || String(author.id ?? '').startsWith('automation:') || String(author.id ?? '').startsWith('bot')) return null;
+    return author.name;
   }
 
   async function preambleFor(profile: BotProfile, chat: BotChat, askerName: string) {
@@ -357,7 +374,7 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
   }
 
   const core: BotsCore = {
-    turnOf, actorFor, visible: (a, id) => visible(a, id), profilesOf: (teamId) => v2.profilesByTeam(teamId), profile: (id) => v2.profile(id),
+    turnOf, actorFor, visible: (a, id) => visible(a, id), profilesOf: (teamId) => v2.profilesByTeam(teamId), profile: (id) => v2.profile(id), askerOf: (sid) => askerOf(sid),
     chat: (id) => v2.chat(id), chats: (botId) => v2.chats(botId, false), post: postToChat, home: extras.home ?? homedir
   };
   const itemsSvc = createBotItemsService(deps as unknown as Deps, v2.items, core, extras.pending ?? null, extras.prs ?? null);
@@ -410,6 +427,14 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
     automations: automationsSvc,
     channels: channelsSvc,
     routines: routinesSvc,
+    /** 这条 Bot 会话当前这一轮是谁问的（不是主人才有）：审批卡和发出去的评论用。 */
+    askerOf,
+    async askedByFooter(sessionId: string): Promise<string | null> {
+      const chat = await v2.chatBySession(sessionId);
+      const profile = chat ? await v2.profile(chat.botId) : null;
+      const asker = await askerOf(sessionId);
+      return chat && profile && asker ? askedByFooterText(asker, profile.handle, await userName(profile.ownerUserId)) : null;
+    },
     /** 工具网关的会话级闸：巡视会话只能用只读工具。 */
     toolGuard: (sessionId: string, tool: string) => routinesSvc.toolGuard(sessionId, tool),
     /** 只在 HUB_FAKE_CHANNEL=1 时有：E2E 的假渠道入站与已发记录。 */

@@ -17,6 +17,8 @@ export interface BotsCore {
   visible(actor: Principal | null, botId: string): Promise<R<{ profile: BotProfile }>>;
   profilesOf(teamId: string): Promise<readonly BotProfile[]>;
   profile(botId: string): Promise<BotProfile | null>;
+  /** 当前一轮的提问者（不是主人才有）。 */
+  askerOf?(sessionId: string): Promise<string | null>;
   chat(id: string): Promise<BotChat | null>;
   chats(botId: string): Promise<readonly BotChat[]>;
   /** 往已有的 chat 里排一条消息（主人消息或系统报告）；requestId 幂等。 */
@@ -310,7 +312,7 @@ export function createBotItemsService(deps: Deps, items: BotItemsStore, core: Bo
 
   async function needsYou(actor: Principal, teamId: string) {
     const at = now();
-    const out: { kind: 'item' | 'approval'; botId: string; handle: string; id: string; title: string; text: string; choices?: readonly string[]; item?: number; chatId?: string | null; sessionId?: string; projectId?: string | null; at: number }[] = [];
+    const out: { kind: 'item' | 'approval'; botId: string; handle: string; id: string; title: string; text: string; choices?: readonly string[]; item?: number; chatId?: string | null; sessionId?: string; projectId?: string | null; askedBy?: string | null; at: number }[] = [];
     for (const profile of await core.profilesOf(teamId)) {
       if (profile.ownerUserId !== actor.user.id) continue;
       for (const i of items.list(profile.botId, ['needs_you'], 50))
@@ -318,8 +320,10 @@ export function createBotItemsService(deps: Deps, items: BotItemsStore, core: Bo
       if (!pending) continue;
       const sessions = [...(await core.chats(profile.botId)).map((c) => ({ id: c.sessionId, label: c.kind === 'home' ? 'Home' : (c.title ?? '对话'), chatId: c.id as string | null, projectId: profile.homeProjectId })),
         ...items.works(profile.botId, 50).filter((w) => w.state !== 'stopped' && w.state !== 'completed').map((w) => ({ id: w.sessionId, label: `worker ${w.id}`, chatId: null, projectId: w.projectId as string | null }))];
-      for (const s of sessions) if (pending.runtimePending(s.id, at))
-        out.push({ kind: 'approval', botId: profile.botId, handle: profile.handle, id: `approval:${s.id}`, sessionId: s.id, projectId: s.projectId, chatId: s.chatId, title: `@${profile.handle} 等你审批`, text: s.label, at });
+      for (const s of sessions) if (pending.runtimePending(s.id, at)) {
+        const askedBy = s.chatId && core.askerOf ? await core.askerOf(s.id).catch(() => null) : null;
+        out.push({ kind: 'approval', botId: profile.botId, handle: profile.handle, id: `approval:${s.id}`, sessionId: s.id, projectId: s.projectId, chatId: s.chatId, title: `@${profile.handle} 等你审批`, text: s.label, askedBy, at });
+      }
     }
     return out;
   }

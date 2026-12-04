@@ -30,6 +30,7 @@ export function NeedsYouCard({ bot, need }: { bot: BotV2View; need: BotV2NeedsYo
       <div className="min-w-0 flex-1">
         <p className="truncate font-medium text-primary">{need.title}</p>
         {need.text ? <p className="mt-0.5 whitespace-pre-wrap text-meta text-secondary">{need.text}</p> : null}
+        {need.askedBy ? <p className="mt-0.5 text-meta text-[#8a5a0b]" data-testid="bot-need-asked-by">由 {need.askedBy} 提问</p> : null}
       </div>
       {link ? <a href={link} className="shrink-0 text-meta font-medium text-[#8a5a0b]" data-testid="bot-need-open">{need.kind === 'approval' ? '去审批 ›' : '去处理 ›'}</a> : null}
     </div>

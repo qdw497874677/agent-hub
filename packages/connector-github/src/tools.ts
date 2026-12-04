@@ -10,6 +10,8 @@ export interface GithubToolDeps {
   readonly tokenFor: (projectId: string) => Promise<string | null>;
   /** 会话所在 Worker 的能力（ADR 0030）；本机 / 老凭据 = null（按完整）。 */
   readonly workerCapabilities: (sessionId: string) => Promise<readonly string[] | null>;
+  /** Bot 替别人（不是主人）发的评论末尾加一行「由 X 提问」（对齐 Orca asked by）；null = 不加。 */
+  readonly footerOf?: (sessionId: string) => Promise<string | null>;
 }
 
 const TOOLS: readonly (ToolDescriptor & { cap: GithubCapability })[] = [
@@ -43,7 +45,9 @@ export function createGithubToolProvider(deps: GithubToolDeps): ToolProvider {
       try {
         if (name === 'github.comment') {
           if (typeof a.body !== 'string' || !a.body.trim()) return err(invalid('评论不能是空的'));
-          return ok(await deps.client.comment(token, bound.repo, a.number, a.body.slice(0, 8000)));
+          const footer = deps.footerOf ? await deps.footerOf(sessionId).catch(() => null) : null;
+          const body = footer ? `${a.body.slice(0, 7800)}\n\n${footer}` : a.body.slice(0, 8000);
+          return ok(await deps.client.comment(token, bound.repo, a.number, body));
         }
         if (!REACTIONS.includes(a.content as Reaction)) return err(invalid(`content 只能是 ${REACTIONS.join(' / ')}`));
         if (typeof a.commentId === 'number') await deps.client.reactComment(token, bound.repo, a.commentId, a.content as Reaction);

@@ -1073,7 +1073,7 @@ toolGateway = wireTools({
       return cap && botsV2?.isBound(session.id) ? [...cap, BOT_TOOL_SCOPE] : cap;
     }
     : projectSessionGrant.toolScopeCap,
-  ...(botsV2Enabled ? { toolGuard: async (sessionId: string, tool: string) => (botsV2 ? botsV2.toolGuard(sessionId, tool) : null) } : {}),
+  ...(botsV2Enabled ? { toolGuard: async (sessionId: string, tool: string) => (botsV2 ? botsV2.toolGuard(sessionId, tool) : null), askedByFooter: async (sessionId: string) => (botsV2 ? botsV2.askedByFooter(sessionId) : null) } : {}),
   // 懒转发：botsV2 在工具装配之后才建；每次调用时再取，后续阶段加的工具方法也自动跟上。
   ...(botsV2Enabled ? { botTools: createBotToolProvider(new Proxy({} as BotToolsPort, {
     get: (_target, key) => {
