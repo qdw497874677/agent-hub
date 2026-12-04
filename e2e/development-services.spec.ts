@@ -111,7 +111,7 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBro
 for (const width of [390, 1280]) {
   test.describe(`Worker 真实浏览器 ${width}px`, () => {
     test.use({ viewport: { width, height: 844 }, hasTouch: width === 390, isMobile: width === 390 });
-    test('原版画面 → 人工点击 → 开发服务回执 → 返回会话', async ({ page }, info) => {
+    test('从聊天本机链接打开原版画面 → 人工点击 → 开发服务回执 → 返回会话', async ({ page }, info) => {
       test.skip(process.platform !== 'linux' || process.getuid?.() === 0 || !existsSync('/usr/bin/chromium') || !existsSync('/usr/bin/bwrap'), '需要带 Chromium 和 bwrap 的非 root Linux 测试机');
       test.setTimeout(120_000);
       const world = await fixture(page, info, false, 'bundled');
@@ -137,24 +137,40 @@ for (const width of [390, 1280]) {
         world.children.push(service);
         await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
         const composer = page.getByRole('textbox', { name: '发送消息' });
+        const sibling = await world.listener(world.pathNested, '其他工作目录的服务');
+        await composer.fill(`please-test-chat-services:${servicePort},${sibling.port}`);
+        await page.getByRole('button', { name: '发送', exact: true }).click();
+        const log = page.getByRole('log', { name: '会话记录' });
+        const frontend = log.getByRole('button', { name: `http://localhost:${servicePort}`, exact: true });
+        const backend = log.getByRole('button', { name: `http://127.0.0.1:${sibling.port}`, exact: true });
+        await expect(log).toContainText(`前端 http://localhost:${servicePort}，后端http://127.0.0.1:${sibling.port}）。请检查这两个服务。`);
+        await expect(frontend).toBeVisible();
+        await expect(backend).toBeVisible();
+        // Plain agent output with Chinese punctuation, not a link injected in the DOM.
+        await expect(log.locator('a[href^="http://localhost:"],a[href^="http://127.0.0.1:"]')).toHaveCount(0);
+        await page.screenshot({ path: info.outputPath(`chat-links-${width}.png`) });
         await composer.fill('保留浏览器测试草稿');
-        const panel = await openDevelopmentServices(page);
-        const group = panel.getByTestId('development-services-current').locator(`[data-workspace-id="${world.current.id}"]`);
-        await expect(group).toContainText(`端口 ${servicePort}`);
         // Worker.online is not browser readiness: the bundled Worker must first
         // pass both its sandbox and packaged-host checks. Do not race discovery
         // against them, or accept a missing button as a successful installation.
+        await expect.poll(async () => (await world.api<Detail>(`/api/development-services/workers/${world.a}`)).groups
+          .find(g => g.workspaceId === world.current.id)?.services.some(s => s.port === servicePort && s.id)).toBe(true);
         const selected = (await world.api<Detail>(`/api/development-services/workers/${world.a}`)).groups
           .find((g) => g.workspaceId === world.current.id)?.services.find((s) => s.port === servicePort);
         expect(selected?.id).toBeTruthy();
         await expect.poll(async () => (await world.api<{ service: { browserAvailable?: true } }>(
           `/api/development-services/services/${encodeURIComponent(selected!.id!)}`,
         )).service.browserAvailable === true, { timeout: 40_000, message: '真实 Worker 必须为该已登记服务报告浏览器可用' }).toBe(true);
-        expect(await group.getByTestId('development-service-open').count()).toBe(0);
         let streamConnections = 0, creates = 0;
+        let popups = 0;
+        page.on('popup', () => { popups++; });
         page.on('request', (req) => { if (req.method() === 'POST' && new URL(req.url()).pathname === '/api/development-services/browser-tabs') creates++; });
         page.on('websocket', (ws) => { if (new URL(ws.url()).pathname.endsWith('/stream/ws')) streamConnections++; });
-        await group.getByTestId('development-service-view-tab').click();
+        if (width === 390) await backend.tap(); else await backend.click();
+        await expect(log.getByRole('status').filter({ hasText: '当前工作目录没有发现此端口的开发服务' })).toBeVisible();
+        await expect(page.getByTestId('workspace-resource-view')).toHaveCount(0);
+        expect(creates).toBe(0);
+        if (width === 390) await frontend.tap(); else await frontend.click();
         const viewer = page.getByTestId('workspace-browser-viewer');
         await expect(viewer.getByRole('status').filter({ hasText: /^页面已连接$/ })).toBeVisible({ timeout: 30_000 });
         const canvas = viewer.locator('canvas').first();
@@ -181,6 +197,7 @@ for (const width of [390, 1280]) {
         expect(creates).toBe(1);
         await page.getByTestId('workspace-resource-back').click();
         await expect(composer).toHaveValue('保留浏览器测试草稿');
+        expect(popups).toBe(0);
         expect(readFileSync(mark, 'utf8')).toBe('1');
         expect((await fetch(`http://127.0.0.1:${servicePort}`)).status).toBe(200);
       } finally { await world.cleanup(); }
@@ -404,7 +421,7 @@ for (const width of [1440, 390]) {
       } finally { await world.cleanup(); }
     });
 
-    test('有身份但不可外开的服务可查看，不能自动或手动打开', async ({ page }, info) => {
+    test('聊天跳到已登记的远端服务；读取失败可重试，无预览能力时不外开', async ({ page }, info) => {
       const world = await fixture(page, info, false);
       try {
         const listener = await world.listener(world.pathA, '不可外开的真实服务');
@@ -416,17 +433,44 @@ for (const width of [1440, 390]) {
         const requests: { method: string; path: string }[] = [];
         page.on('request', (request) => { const path = new URL(request.url()).pathname; if (path.startsWith('/api/development-services/')) requests.push({ method: request.method(), path }); });
         await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
-        const panel = await openDevelopmentServices(page);
-        const current = panel.getByTestId('development-services-current');
-        await expect(current.getByTestId('development-service-open')).toHaveCount(0);
-        await current.getByTestId('development-service-view-tab').click();
+        await world.api(`/api/sessions/${world.session.id}/prompt`, { method: 'POST', status: 202, data: { text: `please-test-chat-services:${listener.port},3002` } });
+        const link = page.getByRole('log', { name: '会话记录' }).getByRole('button', { name: '前端入口', exact: true });
+        await expect(link).toBeVisible();
+        const before = requests.length;
+        await page.getByRole('button', { name: '带参数的页面' }).click();
+        await expect(page.getByRole('status').filter({ hasText: '不支持路径、查询或片段' })).toBeVisible();
+        expect(requests).toHaveLength(before);
+        const lookup = `**/api/development-services/workers/${world.a}`;
+        await page.route(lookup, (route) => route.fulfill({ status: 503, json: { error: { message: '暂时无法查询服务' } } }));
+        await link.click();
+        const retry = page.getByRole('log', { name: '会话记录' }).getByRole('button', { name: '重试', exact: true });
+        await expect(retry).toBeVisible();
+        await page.getByRole('textbox', { name: '发送消息' }).fill('重试前继续编辑草稿');
+        await expect(page.getByTestId('workspace-resource-view')).toHaveCount(0);
+        await page.unroute(lookup);
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        const authorized = `**/api/development-services/services/${service.id}`;
+        await page.route(authorized, async (route) => { await held; await route.continue(); }, { times: 1 });
+        const pending = page.waitForRequest(authorized);
+        await retry.click();
+        try {
+          await pending;
+          // A late answer for the first click must not steal focus from the user's next choice.
+          await page.getByRole('button', { name: '带参数的页面' }).click();
+        } finally { release(); }
+        await expect(page.getByRole('status').filter({ hasText: '会话或选择已变化' })).toBeVisible();
+        await expect(page.getByTestId('workspace-resource-view')).toHaveCount(0);
+        await link.click();
         const card = page.getByTestId('workspace-resource-view').getByTestId('workspace-web-document');
         await expect(card).toContainText('服务不可用或暂不支持打开');
         await expect(card.getByTestId('workspace-web-service-view')).toHaveCount(0);
         await expect(card.getByTestId('workspace-web-service-open')).toBeDisabled();
-        expect(requests.filter((r) => r.method === 'GET' && r.path === `/api/development-services/services/${encodeURIComponent(service.id!)}`)).toHaveLength(1);
+        // The resolver validates the live identity, and the selected tab checks its own authority.
+        expect(requests.filter((r) => r.method === 'GET' && r.path === `/api/development-services/services/${encodeURIComponent(service.id!)}`).length).toBeGreaterThanOrEqual(2);
         expect(requests.filter((r) => r.method === 'POST')).toHaveLength(0);
         await page.getByTestId('workspace-resource-back').click();
+        await expect(page.getByRole('textbox', { name: '发送消息' })).toHaveValue('重试前继续编辑草稿');
         expect((await fetch(`http://127.0.0.1:${listener.port}`)).status).toBe(200);
       } finally { await world.cleanup(); }
     });

@@ -245,6 +245,11 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         say(msg.params.sessionId, '[普通网页](https://example.com/path?token=WORKSPACE_WEB_SECRET#fragment)');
         return send({ id: msg.id, result: { stopReason: 'end_turn' } });
       }
+      const chatPorts = all.match(/\bplease-test-chat-services:(\d{1,5}),(\d{1,5})\b/);
+      if (chatPorts) {
+        say(msg.params.sessionId, `本地启动（前端 http://localhost:${chatPorts[1]}，后端http://127.0.0.1:${chatPorts[2]}）。请检查这两个服务。\n\n[前端入口](http://127.0.0.1:${chatPorts[1]}/) · [带参数的页面](http://localhost:${chatPorts[1]}/docs?sample=chat-link-marker#detail)`);
+        return send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
       // 对话活动折叠 E2E：以真实 ACP → Hub → SSE 分别暂停思考和正文后的工具。
       if (GATE_DIR && all.includes('please-turn-activity')) {
         const sessionId = msg.params.sessionId;

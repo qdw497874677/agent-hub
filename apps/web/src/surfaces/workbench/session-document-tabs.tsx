@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { TerminalPanel } from '../../atoms/terminal-panel.tsx';
 import { newClientMessageId } from '../../atoms/pending-prompt.ts';
@@ -15,6 +15,9 @@ import { WorkspaceResourceContext } from '../../atoms/workspace-resource-context
 import { workspaceResourceKey, type WorkspaceResource } from '../../atoms/workspace-resource.ts';
 import { WorkspaceFileDocument } from '../../atoms/workspace-file-document.tsx';
 import { WorkspaceWebDocument } from '../../atoms/workspace-web-document.tsx';
+import { LoopbackServiceContext, type LoopbackResult } from '../../atoms/loopback-service-context.ts';
+import { resolveLoopbackService } from '../../atoms/loopback-service-resolver.ts';
+import { developmentServicesApi } from '../../shell/api/development-services.ts';
 
 type Tab = { kind: 'session' | 'terminal' | 'legacy'; id: string; workspaceId?: string; taskId?: string | null; workerId?: string | null; accountId?: string };
 type Layout = { tabs: Tab[]; selected: string | null; closing: string[]; closed: string[]; pendingCreate: string | null; pendingWorkspaceId?: string | null };
@@ -137,6 +140,27 @@ export function SessionDocumentTabs({ accountId, canvas, scopeKey, initialSessio
   const canvasWorkdir = canvas.workspaces.find((item) => item.id === targetWorkspaceId && !item.groupId && item.workerId === currentSource?.workerId && item.projectId === canvas.project.id);
   const workdir = (views.data ?? []).find(({ workspace: item, ownerProjectId }) => item.id === targetWorkspaceId && !item.groupId && (eligibleWorkdir(item, ownerProjectId, canvas.project.id) || (item.kind === 'temporary' && item.projectId === canvas.project.id && item.ownerTaskId === targetTaskId && (item.state === 'ready' || item.state === 'kept'))))?.workspace ?? (workspace && workspace.id === targetWorkspaceId && !workspace.groupId ? workspace : undefined) ?? canvasWorkdir;
   const projectId = canvas.project.id;
+  // Never infer the chat's scope from the host's fallback workspace or anchor.
+  const loopbackScope = activeSession && currentSource?.id === activeSession.id && !sessionGroupId(currentSource) && currentSource.workspaceId && currentSource.workerId && workdir?.id === currentSource.workspaceId && workdir.workerId === currentSource.workerId && workdir.projectId === projectId
+    ? { workerId: currentSource.workerId, workspaceId: currentSource.workspaceId } : null;
+  const sourceIsVisible = !selectedResource || (splitResource && hostWidth >= 1140 && resources.some((tab) => tab.key === selectedResource && tab.source === layout.selected));
+  const loopbackToken = JSON.stringify([resourceOwner, layout.selected, selectedResource, sourceIsVisible, loopbackScope]);
+  const loopbackCurrent = useRef<string | null>(null);
+  const loopbackGeneration = useRef(0);
+  useLayoutEffect(() => {
+    loopbackCurrent.current = loopbackToken;
+    return () => { loopbackCurrent.current = null; loopbackGeneration.current++; };
+  }, [loopbackToken]);
+  const resolveLoopback = async (port: number): Promise<LoopbackResult> => {
+    if (!loopbackScope || !sourceIsVisible) return { message: '当前会话没有可确认的机器和工作目录，无法打开开发服务。', retry: false };
+    const token = loopbackToken;
+    const generation = ++loopbackGeneration.current;
+    const result = await resolveLoopbackService(developmentServicesApi, loopbackScope.workerId, loopbackScope.workspaceId, port);
+    if (loopbackCurrent.current !== token || loopbackGeneration.current !== generation) return { message: '会话或选择已变化，请回到原会话重试。', retry: true };
+    if ('error' in result) return result.error;
+    openResource(result.resource);
+    return null;
+  };
   const query = useQuery({ queryKey: ['workdir-terminals', accountId, projectId, workdir?.id], queryFn: () => api.workdirTerminals(projectId, workdir!.id), enabled: !!workdir, retry: false, refetchInterval: (q) => terminalPollInterval(q.state.error instanceof RequestFailed ? q.state.error.status : undefined, q.state.data, !!layout.pendingCreate || layout.closing.length > 0 || creatingTerminal, q.state.status === 'error') });
   const terminals = query.isError ? [] : query.data?.terminals ?? [];
   // Only sessions and independent terminals are persisted; resources and legacy shells are ephemeral.
@@ -269,7 +293,8 @@ export function SessionDocumentTabs({ accountId, canvas, scopeKey, initialSessio
     {menu === 'tabs' ? sheetMenus ? <Sheet title="打开的标签" testId="session-tab-picker" onClose={() => { setMenu(null); focusMenuTrigger('tabs'); }}>{compact && workdir && selected?.kind !== 'session' ? <DevelopmentServicesButton inPicker onOpen={() => setMenu(null)} /> : null}<div className="flex flex-col">{list(false)}</div><p className="border-t border-hair px-3 pt-3 text-meta text-tertiary">打开已有会话</p>{unopened.length ? unopened.map((s) => <button type="button" key={s.id} data-testid="session-tab-open-existing" data-session-id={s.id} onClick={() => addSession(s.id)} className="block min-h-[44px] w-full truncate px-3 text-left text-sub hover:bg-hover">{labelItem({ kind: 'session', id: s.id }).title}</button>) : <p className="px-3 py-2 text-meta text-tertiary">当前范围没有其他会话</p>}</Sheet> : <div data-menu-popover role="dialog" aria-label="打开的标签" data-testid="session-tab-picker" className="absolute right-0 top-full z-40 max-h-[min(70vh,480px)] w-72 max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain rounded-md border border-hair bg-panel p-1 shadow-lg">{compact && workdir && selected?.kind !== 'session' ? <DevelopmentServicesButton inPicker onOpen={() => setMenu(null)} /> : null}<div className="flex flex-col">{list(false)}</div><p className="border-t border-hair px-3 pt-3 text-meta text-tertiary">打开已有会话</p>{unopened.length ? unopened.map((s) => <button type="button" key={s.id} data-testid="session-tab-open-existing" data-session-id={s.id} onClick={() => addSession(s.id)} className="block min-h-[44px] w-full truncate px-3 text-left text-sub hover:bg-hover">{labelItem({ kind: 'session', id: s.id }).title}</button>) : <p className="px-3 py-2 text-meta text-tertiary">当前范围没有其他会话</p>}</div> : null}
   </div>;
   const standaloneHeader = <header className="flex min-h-[48px] items-center gap-2 border-b border-hair bg-panel px-2 window-drag-handle">{standaloneProjectNav}{standaloneGlobalNav}{onBack ? <button type="button" onClick={onBack} className="min-h-[44px] min-w-[44px] rounded-md hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring" aria-label="返回">←</button> : null}{compact ? <span className="min-w-0 flex-1 truncate text-sub text-primary">{selectedResource ? resourceTitle(resources.find((tab) => tab.key === selectedResource)!.resource) : selected ? label(selected) : '打开的标签'}</span> : null}{navigation(false)}{standaloneActions}</header>;
-  const sessionContent = selected?.kind === 'session' ? renderSession(selected.id, selectedResource ? null : navigation(true)) : null;
+  const renderedSession = selected?.kind === 'session' ? renderSession(selected.id, selectedResource ? null : navigation(true)) : null;
+  const sessionContent = renderedSession ? <LoopbackServiceContext.Provider value={{ resolve: resolveLoopback, cancel: () => { loopbackGeneration.current++; } }}>{renderedSession}</LoopbackServiceContext.Provider> : null;
   const unavailableContent = selected?.kind === 'session' ? (typeof sessionUnavailable === 'function' ? sessionUnavailable(selected.id) : sessionUnavailable) : null;
   const resource = resources.find((tab) => tab.key === selectedResource);
   const resourceSource = layout.tabs.find((tab) => keyOf(tab) === resource?.source) ?? layout.tabs.find((tab) => keyOf(tab) === layout.selected) ?? layout.tabs[0];
