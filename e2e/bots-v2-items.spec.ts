@@ -38,7 +38,7 @@ test('待办 → 派 worker → 报告带 PR 回到 chat → item 链上 PR → 
     expect(works.find((w) => w.id === workId)).toMatchObject({ prUrl: pr, state: 'idle', item: 1 });
     const item = await json<{ status: string; links: { kind: string; ref: string }[] }>(page.request.get(`/api/v2/bots/${bot.botId}/items/1`));
     expect(item.status).toBe('working');
-    expect(item.links).toEqual(expect.arrayContaining([{ itemUid: expect.any(String), kind: 'pr', ref: pr }, { itemUid: expect.any(String), kind: 'work', ref: workId }]));
+    expect(item.links).toEqual(expect.arrayContaining([{ itemUid: expect.any(String), kind: 'pr', ref: 'pr:acme/app#42' }, { itemUid: expect.any(String), kind: 'work', ref: workId }]));
 
     // 只能管自己的 work；needs_you 必须带问题。
     expect(result((await say(page, baseURL!, bot.botId, tool('bot.work.stop', { work: 'work_nope' }))).reply, 'bot.work.stop').isError).toBe(true);
@@ -58,7 +58,7 @@ test('待办 → 派 worker → 报告带 PR 回到 chat → item 链上 PR → 
     await expect(page.locator(`[data-testid="sidebar-bot"][data-bot-id="${bot.botId}"]`).getByTestId('sidebar-bot-needs')).toHaveText('1');
     await expect(page.getByTestId('bot-work').first()).toContainText('PR');
     await page.getByTestId('bot-item').first().locator('button').first().click();
-    await expect(page.getByTestId('bot-item-link').filter({ hasText: pr })).toBeVisible();
+    await expect(page.getByTestId('bot-item-pr').filter({ hasText: 'acme/app#42' })).toHaveAttribute('href', pr);
     await page.screenshot({ path: `${SHOTS}/p2-items-1280.png`, fullPage: true });
     await page.setViewportSize({ width: 390, height: 844 });
     await page.reload();
