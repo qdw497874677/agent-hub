@@ -7,7 +7,7 @@ import {
   type BotAsker, type BotAvatarColor, type BotChat, type BotPermissionMode, type BotProfile, type BotSettings, type BotToolsPort,
   type BotTurn, type Deps, type DomainError, type Principal, type Result, type Session, type WorkerCommand, type BotsDeps
 } from '@agent-hub/domain';
-import type { SqliteStore } from '@agent-hub/storage-sqlite';
+import { migrateBotsToV2, type SqliteStore } from '@agent-hub/storage-sqlite';
 import { loadActor } from '../role-session.ts';
 
 type R<T> = Result<T, DomainError>;
@@ -245,6 +245,8 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
     tools,
     async list(actor: Principal | null) {
       if (!actor || actor.via) return err(forbidden('要以账号身份使用 Bot'));
+      // flag 打开期间经旧入口新建的 Bot 也补上档案（幂等，只插缺的）。
+      migrateBotsToV2(v2.db, now());
       const teamId = actor.user.teamId;
       if (!teamId) return ok([]);
       const out = [];
