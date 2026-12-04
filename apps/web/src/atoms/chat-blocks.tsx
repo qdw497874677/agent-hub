@@ -1170,9 +1170,9 @@ function ScopedApprovalCard({ block, sessionId, accountId }: { block: Extract<Bl
       : open
         ? null
         : '倒计时已结束，等待结果确认';
-  if (accessDenied) return <div role="alert" data-testid="msg-approval" data-state="auth" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">没有权限读取或处理审批，请检查登录状态或权限。<button type="button" data-testid="approval-check" className="ml-2 min-h-11 text-link underline disabled:opacity-50" disabled={checking} onClick={() => void check()}>{checking ? '正在核对…' : '重新读取'}</button></div>;
+  if (accessDenied) return <div role="alert" data-testid="msg-approval" data-approval-id={block.id} data-state="auth" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">没有权限读取或处理审批，请检查登录状态或权限。<button type="button" data-testid="approval-check" className="ml-2 min-h-11 text-link underline disabled:opacity-50" disabled={checking} onClick={() => void check()}>{checking ? '正在核对…' : '重新读取'}</button></div>;
   return (
-    <div role="group" aria-label="需要你批准" className="flex flex-col gap-2 rounded-sm border-l-2 border-ochre bg-ochre/10 px-3 py-2 text-meta text-primary" data-testid="msg-approval" data-state={resolved?.decision ?? (submitted !== null ? 'submitted' : left === 0 ? 'expired' : uncertain ? 'unknown' : 'open')}>
+    <div role="group" aria-label="需要你批准" className="flex flex-col gap-2 rounded-sm border-l-2 border-ochre bg-ochre/10 px-3 py-2 text-meta text-primary" data-testid="msg-approval" data-approval-id={block.id} data-state={resolved?.decision ?? (submitted !== null ? 'submitted' : left === 0 ? 'expired' : uncertain ? 'unknown' : 'open')}>
       <p className="font-medium text-ochre">需要你批准</p>
       <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-secondary">{block.title || '（运行时没说要做什么）'}</pre>
       {block.detail ? <p className="whitespace-pre-wrap text-secondary">{block.detail}</p> : null}

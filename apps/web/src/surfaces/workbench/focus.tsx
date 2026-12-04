@@ -1,5 +1,5 @@
 import { DeliveryContext, useDeliveries } from '../../atoms/delivery-note.tsx';
-import { ApprovalJump } from '../../atoms/approval-jump.tsx';
+import { ApprovalBar } from '../../atoms/approval-jump.tsx';
 import { ProvenanceRow } from '../../atoms/provenance-row.tsx';
 import { COORDINATOR_TITLE, UNASSIGNED_TITLE } from '../../atoms/session-groups.ts';
 import { useCoordinators } from '../../shell/coordinators.ts';
@@ -672,6 +672,7 @@ export function FocusView({
   const canInterrupt = turnRunning && !uncertainTurn && startupState !== 'offline' && !explicitlyOffline;
   const uncertainSeqs = new Set([...deliveriesBySeq.values()].filter((item) => uncertainDeliveryIds.includes(item.id)).map((item) => item.seq));
   const timelineBlocks = markQueued(neutralizeUncertainStops(blocks, uncertainSeqs, held), held);
+  const approvalBlocks = useMemo(() => timelineBlocks.filter((block): block is Extract<typeof block, { kind: 'approval' }> => block.kind === 'approval'), [timelineBlocks]);
   // 显式要求显示的内容、需要回答的问题与失败工具都留在摘要外。
   const timelineItems = useMemo(
     () => groupTimeline(timelineBlocks, {
@@ -1471,7 +1472,7 @@ export function FocusView({
               <span className="min-w-0">{envNotice.text}</span>
             </p>
           ) : null}
-          <ApprovalJump host={viewRef} />
+          <ApprovalBar host={viewRef} blocks={approvalBlocks} sessionId={session.id} accountId={account?.id ?? null} />
           {directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
             large
             allowOfflineSend
