@@ -70,6 +70,7 @@ import { authenticateWorker, withToolAccess,
   handoffFirstEnded,
   optionValues,
   parseHubModel,
+  principalOfSubject,
   projectOfSessionOrigin,
   placeSession,
   setupNotReady,
@@ -116,7 +117,7 @@ import { createWorkerEnroll } from './worker-enroll.ts';
 import { loadActor } from './role-session.ts';
 import { createBotConversationService } from './bot-conversation.ts';
 import { createBotWorkService } from './bot-work.ts';
-import { createSqliteBotWork } from '@agent-hub/storage-sqlite';
+import { createSqliteBotWork, createSqliteModelFavorites } from '@agent-hub/storage-sqlite';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
 import { createModelResume } from './model-resume.ts';
@@ -336,6 +337,7 @@ const deps: Deps = {
     probe: async (workerId) => serverGateway?.gateway.probe?.(workerId) ?? false,
     sessionStartReadiness: startReadiness,
     supportsTurnReceipt: (sessionId, workerId, startAttemptId) => serverGateway?.gateway.supportsTurnReceipt?.(sessionId, workerId, startAttemptId) ?? false,
+    supportsOpenCodeRelayCatalog: (workerId) => serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(workerId) ?? false,
     sessionStartConnection: (workerId) => serverGateway?.gateway.sessionStartConnection?.(workerId) ?? null,
     sessionModelResumeConnection: (workerId, requireReverify) => serverGateway?.gateway.sessionModelResumeConnection?.(workerId, requireReverify) ?? null,
     sessionModelResumeInspectionConnection: (workerId) => serverGateway?.gateway.sessionModelResumeInspectionConnection?.(workerId) ?? null,
@@ -352,7 +354,7 @@ const deps: Deps = {
       if (!gateway) return err(unavailable('worker 通道尚未就绪'));
       const guard = modelResumes.byId(command.sessionId);
       if (guard && !(command.kind === 'start_session' && command.requireModelResume === true && guard.state === 'claimed' && command.startAttemptId === guard.attemptId && command.expectedStartConnectionId === guard.connectionId && command.workerId === guard.workerId && command.resume?.agentSessionRef === guard.ref && command.options.model === guard.target)) return err(unavailable('模型重启尚未确认'));
-      if (command.kind === 'set_option' && command.optionId === 'model') modelResume.invalidate(command.sessionId);
+      if (command.kind === 'set_option' && command.optionId === 'model') await modelResume.beginHotChange(command.sessionId, command.requestId, typeof command.value === 'string' ? command.value : undefined);
       const start = command.kind === 'start_session' ? command : null;
       const preparation = start ? Symbol() : undefined;
       if (preparation) {
@@ -849,6 +851,21 @@ const providerWiring = createProviderWiring({
   projectTeamOf: projectTeamOf,
   userTeam: async (userId) => (await store.users.byId(userId as UserId))?.teamId ?? null,
   hostOf: (sessionId) => serverGateway?.hostOf(sessionId as SessionId) ?? null,
+  hotRelaySupported: (command) => command.agentId === 'opencode' && (serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(command.workerId) ?? false),
+  hotRelayStart: async (command) => {
+    const session = await store.sessions.byId(command.sessionId);
+    if (!session || session.workerId !== command.workerId || session.agentId !== 'opencode' || session.taskId !== command.taskId || !session.createdBy) return null;
+    const [principal, project] = await Promise.all([loadActor(store.users, store.access, session.createdBy, 'provider-relay'), projectOfSessionOrigin(deps, session)]);
+    if (!principal || !project || !(await authorizeSession(deps.access, principal, project, session, 'session.prompt')).ok || !(await authorizeWorker(deps.access, principal, command.workerId)).ok) return null;
+    return { principal, taskId: session.taskId, projectTeamId: project.teamId ?? null, originProjectId: project.id, currentModel: typeof command.options.model === 'string' ? command.options.model : '', supported: serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(command.workerId) ?? false };
+  },
+  hotRelayContext: async (sessionId, workerId) => {
+    const session = await store.sessions.byId(asSessionId(sessionId));
+    if (!session || session.workerId !== workerId || session.agentId !== 'opencode' || !session.createdBy) return null;
+    const [principal, project] = await Promise.all([loadActor(store.users, store.access, session.createdBy, 'provider-relay'), projectOfSessionOrigin(deps, session)]);
+    if (!principal || !project || !(await authorizeSession(deps.access, principal, project, session, 'session.prompt')).ok || !(await authorizeWorker(deps.access, principal, workerId)).ok) return null;
+    return { principal, taskId: session.taskId, projectTeamId: project.teamId ?? null, originProjectId: project.id, currentModel: session.model, supported: serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(workerId) ?? false };
+  },
   testFromWorker: async (workerId, input) => (serverGateway ? serverGateway.testProvider(workerId, input) : err(unavailable('worker 通道尚未就绪'))),
   updateProvider: (sessionId, workerId, models) => serverGateway?.updateProvider(sessionId, workerId, models) ?? false,
   // #261 HIGH2：probe 点名 workerId 时先过 worker.use 授权。
@@ -1066,7 +1083,19 @@ const syncAssets = (workerId: string) =>
     })
     .catch((failure: unknown) => log(`资产同步失败（${workerId}）：${(failure as Error).message}`));
 
-const modelResume = createModelResume(deps, modelResumes, providerWiring, (id) => preparingStarts.has(asSessionId(id)) || finishingStatuses.has(asSessionId(id)));
+const modelResume = createModelResume(deps, modelResumes, providerWiring, (id) => preparingStarts.has(asSessionId(id)) || finishingStatuses.has(asSessionId(id)), async (command) => {
+  const claim = modelResumes.byId(command.sessionId);
+  const gateway = serverGateway?.gateway;
+  if (!gateway || !claim || claim.state !== 'claimed' || claim.attemptId !== command.requestId || claim.target !== command.value || gateway.sessionModelResumeConnection?.(claim.workerId) !== claim.connectionId || !gateway.supportsOpenCodeRelayCatalog?.(claim.workerId)) return err(unavailable('模型切换连接已改变'));
+  const dispatched = await gateway.dispatch(command);
+  return dispatched.ok ? ok(undefined) : dispatched;
+}, async (actor, session) => {
+  const principal = principalOfSubject(actor);
+  if (!principal || principal.via || !session.createdBy || principal.user.id !== session.createdBy) return null;
+  const login = (await store.logins.forUser(principal.user.id)).find((item) => item.id === principal.loginId && item.expiresAt > Date.now());
+  if (!login) return null;
+  return loadActor(store.users, store.access, principal.user.id, principal.loginId);
+});
 const handoffStartup = createAgentHandoffStartup({
   store: store.agentHandoffs,
   gateway: {
@@ -1200,8 +1229,13 @@ serverGateway = createServerGateway({
       })
     );
   },
-  onOptionReceipt(workerId, sessionId, requestId, optionId, outcome, options, isCurrent) {
-    fromWorker(workerId, sessionId, () => ingestOptionReceipt(deps, optionWaiters, sessionId, requestId, optionId, outcome, options, isCurrent));
+  onOptionReceipt(workerId, sessionId, requestId, optionId, outcome, options, isCurrent, modelAttestation) {
+    fromWorker(workerId, sessionId, async () => {
+      if (await modelResume.relayHotReceipt(workerId, sessionId, requestId, optionId, outcome, options, isCurrent, modelAttestation)) return;
+      await ingestOptionReceipt(deps, optionWaiters, sessionId, requestId, optionId, outcome, options, isCurrent,
+        (target) => modelResume.confirmHotChange(workerId, sessionId, requestId, target, modelAttestation,
+          () => isCurrent() && optionWaiters.target(sessionId, requestId, optionId) === target));
+    }, true);
   },
   onTurnRef(workerId, sessionId, turnRef, deliveryId) {
     fromWorker(workerId, sessionId, () => void rewindService.recordTurnRef(sessionId, turnRef, workerId, deliveryId).catch((e) => log(`记录原生标识失败：${String(e)}`)));
@@ -1576,6 +1610,7 @@ const projectGitProbe = await setupProjectGitProbe({
 const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agentTasks: store.agentTasks, dispatcher, onCreated: enqueueDispatch }, waitOptions: optionWaiters.wait, optionConfirmations: optionWaiters, guard,
   botConversations,
   botWork,
+  modelFavorites: createSqliteModelFavorites(store.db),
   terminalBridge,
   developmentServices: { directory: developmentDirectory, preview: developmentPreview, hubPort: port, browser: developmentBrowser },
   ...(developmentBrowser && developmentBrowserOptions ? { installDevelopmentBrowser: (router) =>

@@ -252,7 +252,7 @@ export * from './use-cases/git-workflow.ts';
 export * from './delivery.ts';
 export type * from './diff-review.ts';
 export type { DeliveryQueue, TurnDispatchBinding } from './ports/delivery-queue.ts';
-export { attemptDelivery, pumpDeliveries, releaseAfterTurn, releaseAfterTurnResult, recoverOrphanedTurns, resolveOrphanTurnMs, findDeliveryEnded, reconcileInFlightDelivery, reconcileSendingDeliveries, requeueRefusedPrompt, TURN_WAIT_MS, ORPHAN_TURN_MS, ORPHAN_TURN_MARKER, retryDeliveryNow, cancelDelivery, type DeliveryDeps, type PromptPayload } from './use-cases/delivery.ts';
+export { attemptDelivery, pumpDeliveries, releaseAfterTurn, releaseAfterTurnResult, recoverOrphanedTurns, resolveOrphanTurnMs, findDeliveryEnded, reconcileInFlightDelivery, reconcileSendingDeliveries, requeueRefusedPrompt, TURN_WAIT_MS, ORPHAN_TURN_MS, ORPHAN_TURN_MARKER, retryDeliveryNow, cancelDelivery, editQueuedDelivery, promoteQueuedDelivery, type DeliveryDeps, type PromptPayload } from './use-cases/delivery.ts';
 export { turnInProgress } from './use-cases/delivery.ts';
 export { handoffRecord, handoffFirstEnded } from './use-cases/handoff-admission.ts';
 export { admitBranchSession } from './use-cases/branch-admission.ts';

@@ -28,14 +28,15 @@ import { ScrollToEnd } from '../../atoms/scroll-to-end.tsx';
 import { backgroundActivityText } from '../../atoms/background-activity.ts';
 import { useBackgroundActivity } from '../../atoms/use-background-activity.ts';
 import { useTurnProgress } from '../../atoms/use-turn-progress.ts';
-import { turnHint, uncertainTurnDeliveryIds, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { queuedDeliveryText, turnHint, turnHintPlacement, uncertainTurnDeliveryIds, neutralizeUncertainStops } from '../../atoms/turn-hint.ts';
+import { TurnActivity } from '../../atoms/turn-activity.tsx';
 import { useWorkers, resolveWorker } from '../../shell/workers.tsx';
 import { UncertainTurnNotice } from '../../atoms/uncertain-turn-notice.tsx';
 import { sessionCommands } from '../../atoms/commands.ts';
 import { useIsFetching, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FILES_QUERY, shown } from '../../atoms/files-core.ts';
 import { filesInvalidationKeys, filesKeys, gitKeys, sessionKeys, taskKeys } from '../../shell/query-keys.ts';
-import { filesApi } from '../../shell/api.ts';
+import { deliveryApi, filesApi } from '../../shell/api.ts';
 import { FilesBrowser, type ChangesJump, type Reveal } from '../../atoms/files-browser.tsx';
 import { appendRef } from '../../atoms/diff-selection.ts';
 import { GitDialog, PullRequestChips } from './git-dialog.tsx';
@@ -65,7 +66,9 @@ import { DELETE_HINT, FORK_HINT, normalizeSessionTitle, pinHint, settleGate } fr
 import { useSessionActions } from '../../atoms/use-session-actions.ts';
 import { environmentNotice } from '../../atoms/environment-notice.ts';
 import type { PendingPrompt } from '../../atoms/pending-prompt.ts';
-import { heldPromptSeqs, markQueued } from '../../atoms/prompt-delivery.ts';
+import { heldPromptSeqs, markQueued, placeAfterTurns, queuedStack, withoutPrompts } from '../../atoms/prompt-delivery.ts';
+import { QueuedStack, queuedStackNote, type QueuedItem } from '../../atoms/queued-stack.tsx';
+import { RequestFailed } from '../../shell/api/http.ts';
 import { PendingPrompts, usePromptDelivery } from '../../atoms/prompt-delivery.tsx';
 import { WorktreeStatusLine } from './worktree-status.tsx';
 import { SessionGroupLine } from './session-group.tsx';
@@ -319,6 +322,16 @@ export function FocusView({
     const quoted = message.split('\n').map((line) => `> ${line}`).join('\n');
     const base = draftRef.current;
     const text = base + (base === '' ? '' : base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n') + quoted + '\n';
+    draftRef.current = text;
+    onDraftChange(text);
+    setTab('chat');
+    quoteSeq.current += 1;
+    setQuote({ text, nonce: quoteSeq.current, focus: !window.matchMedia('(any-pointer: coarse)').matches });
+  };
+  // 撤回的排队消息放回输入框：草稿里已有字就接在后面，不覆盖。
+  const restoreToChat = (message: string) => {
+    const base = draftRef.current;
+    const text = base.trim() === '' ? message : base + (base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n') + message;
     draftRef.current = text;
     onDraftChange(text);
     setTab('chat');
@@ -671,7 +684,10 @@ export function FocusView({
   const uncertainTurn = uncertainDeliveryIds.length > 0;
   const canInterrupt = turnRunning && !uncertainTurn && startupState !== 'offline' && !explicitlyOffline;
   const uncertainSeqs = new Set([...deliveriesBySeq.values()].filter((item) => uncertainDeliveryIds.includes(item.id)).map((item) => item.seq));
-  const timelineBlocks = markQueued(neutralizeUncertainStops(blocks, uncertainSeqs, held), held);
+  // 设计 01：还没发出去的排队消息放在输入框上方，时间线里不画；送达后才作为普通消息出现。
+  const stack = queuedStack(deliveriesBySeq.values(), blocks);
+  const placedBlocks = placeAfterTurns(blocks, deliveriesBySeq.values(), live?.endedSeqs);
+  const timelineBlocks = markQueued(neutralizeUncertainStops(withoutPrompts(placedBlocks, stack.hidden), uncertainSeqs, held), held);
   const approvalBlocks = useMemo(() => timelineBlocks.filter((block): block is Extract<typeof block, { kind: 'approval' }> => block.kind === 'approval'), [timelineBlocks]);
   // 显式要求显示的内容、需要回答的问题与失败工具都留在摘要外。
   const timelineItems = useMemo(
@@ -684,6 +700,77 @@ export function FocusView({
     [timelineBlocks, settings.tools, settings.thinking, turnRunning]
   );
   const promptSeqs = timelineBlocks.filter((b) => b.kind === 'prompt').map((b) => b.seq);
+  /** 正在改的那条排队消息（只记 id；原文在进入时交给输入框）。 */
+  const [editingQueued, setEditingQueued] = useState<{ id: string; text: string } | null>(null);
+  useEffect(() => setEditingQueued(null), [session.id]);
+  // 改着改着那条已经发出去了：退出编辑，改到一半的字留在输入框（Composer 负责）
+  const editingGone = editingQueued !== null && deliveriesBySeq.size > 0 && !stack.items.some((item) => item.id === editingQueued.id);
+  useEffect(() => { if (editingGone) setEditingQueued(null); }, [editingGone]);
+  const refreshDeliveries = () => queries.invalidateQueries({ queryKey: ['deliveries', session.id] });
+  const startEditQueued = (item: QueuedItem) => {
+    setTab('chat');
+    setEditingQueued({ id: item.id, text: item.text });
+  };
+  const saveQueued = async (text: string) => {
+    const target = editingQueued;
+    if (!target) return;
+    try {
+      await deliveryApi.edit(session.id, target.id, text);
+      setEditingQueued(null);
+    } catch (failure) {
+      if (failure instanceof RequestFailed && (failure.status === 409 || failure.status === 404)) {
+        setEditingQueued(null);
+        throw new Error('已经发出去了，改的字留在输入框里');
+      }
+      throw failure;
+    } finally {
+      void refreshDeliveries();
+    }
+  };
+  const removeQueued = async (item: QueuedItem) => {
+    try {
+      await deliveryApi.cancel(session.id, item.id);
+      if (editingQueued?.id === item.id) setEditingQueued(null);
+    } finally {
+      void refreshDeliveries();
+    }
+  };
+  const retryQueued = async (item: QueuedItem) => {
+    try {
+      await deliveryApi.retry(session.id, item.id);
+    } finally {
+      void refreshDeliveries();
+      void queries.invalidateQueries({ queryKey: ['session-startup', session.id] });
+    }
+  };
+  const promoteQueued = async (item: QueuedItem) => {
+    try {
+      await deliveryApi.promote(session.id, item.id);
+    } finally {
+      void refreshDeliveries();
+    }
+  };
+  /**
+   * Alt+↑（t3code 的「编辑排队消息」）：在输入框里按，改最后一条还没发出去的排队消息。
+   * 没有可改的、或已经在改，就不拦，按键照常。
+   */
+  const withdrawLatest = useRef<(() => boolean) | null>(null);
+  withdrawLatest.current = () => {
+    const latest = stack.items[stack.items.length - 1];
+    if (!latest || editingQueued !== null) return false;
+    startEditQueued(latest);
+    return true;
+  };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'ArrowUp' || !event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.defaultPrevented || event.isComposing) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (!target?.closest('[data-testid="composer-editor"]') || !viewRef.current?.contains(target)) return;
+      if (withdrawLatest.current?.()) event.preventDefault();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
   /** 问话 seq 之前那一轮（上一句问话开头的那轮）。 */
   const badgeBefore = (seq: number) => {
     const i = promptSeqs.indexOf(seq);
@@ -709,12 +796,14 @@ export function FocusView({
   // 记录不完整时，隐藏运行时提示不应让气泡重新冒出被动的「发送中」。
   // 不确定送达仍须可见；失败和需要操作的排队状态由 DeliveryNote 自己保留。
   const lastDelivery = lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt);
-  const quietLastPrompt = delivery.pending.length === 0 && (visibleHint !== null || (
-    Boolean(syncState) && !(lastDelivery && uncertainDeliveryIds.includes(lastDelivery.id))
-  ));
   // 批准卡仍然保留原有回合和停止行为；只让动画为尚未处理的批准让位。
   const currentTurn = lastPrompt === undefined ? blocks : blocks.filter((block) => block.seq > lastPrompt);
   const hasPendingApproval = currentTurn.some((block) => block.kind === 'approval' && block.resolved === null);
+  const hintPlacement = turnHintPlacement(visibleHint, hasPendingApproval,
+    lastDelivery?.state === 'sending' && (newestPending === undefined || newestPending.seq === lastPrompt));
+  const quietLastPrompt = delivery.pending.length === 0 && (hintPlacement !== null || (
+    Boolean(syncState) && !(lastDelivery && uncertainDeliveryIds.includes(lastDelivery.id))
+  ));
   // 输入框上方保留上下文用量和桌面分支；窄屏通过工作区入口查看分支。
   const showStatusRow = Boolean(live?.contextUsage || (!narrow && (gitState?.isGit || repo.isCombo)));
   const openTurn = (turn: number) => showChanges({ base: `turn:${turn}` });
@@ -1303,7 +1392,7 @@ export function FocusView({
               <p className="text-meta text-tertiary">这条会话还没有说话。在下面写一句，交给 {agentLabel}。</p>
             ) : null : (
               <FileLinksContext.Provider value={fileLinks}>
-                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds }}>
+                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds, endedDeliveryIds: live?.endedDeliveryIds, onWithdrawn: restoreToChat }}>
                   {timelineItems.map((item) => {
                     const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false, onRewind: (() => void) | null = null) => (
                       <ChatBlock
@@ -1336,6 +1425,7 @@ export function FocusView({
                     return (
                       <TurnFrag key={index} badge={block.kind === 'prompt' ? badgeBefore(block.seq) : null} onOpen={openTurn}>
                         {renderBlock(item, false, block.kind === 'prompt' && block.seq > 0 ? () => setRewindAt(block.seq) : null)}
+                        {block.kind === 'prompt' && block.seq === lastPrompt && hintPlacement === 'after-prompt' && visibleHint ? <TurnActivity hint={visibleHint} /> : null}
                       </TurnFrag>
                     );
                   })}
@@ -1369,30 +1459,7 @@ export function FocusView({
                   {reason && !uncertainTurn && !['error', 'stopped'].includes(timelineBlocks[timelineBlocks.length - 1]?.kind ?? '') ? (
                     <p role="alert" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">{reason}</p>
                   ) : null}
-                  {/* 两端都只在对话末尾显示当前进度；空槽保留位置，避免同步时挪动原有消息。 */}
-                  <div className="min-h-8">
-                    {visibleHint ? (
-                      <p
-                        className="flex min-h-8 min-w-0 items-center gap-2 self-start text-meta text-tertiary"
-                        data-testid="turn-hint"
-                        data-stage={visibleHint.stage}
-                        data-phase={visibleHint.phase}
-                        title={visibleHint.detail}
-                        aria-label={visibleHint.detail}
-                        role="status"
-                      >
-                        {visibleHint.text === '暂未确认这一轮的结果' || hasPendingApproval || syncState ? null : (
-                          <span data-testid="turn-active-spinner" aria-hidden="true" className="relative size-[15px] shrink-0">
-                            <span className="absolute inset-0 animate-spin rounded-full border-[1.5px] border-current/25 border-t-current motion-reduce:hidden" />
-                            <svg viewBox="0 0 16 16" fill="none" className="hidden size-full motion-reduce:block" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
-                              <path d="M4 2h8M4 14h8M5 2c0 3 1 4 3 6-2 2-3 3-3 6m6-12c0 3-1 4-3 6 2 2 3 3 3 6" />
-                            </svg>
-                          </span>
-                        )}
-                        <span className="min-w-0 break-words">{visibleHint.text}</span>
-                      </p>
-                    ) : null}
-                  </div>
+                  {visibleHint && (hintPlacement === 'end' || (hintPlacement === 'after-prompt' && lastPrompt === undefined)) ? <TurnActivity hint={visibleHint} /> : null}
                 </DeliveryContext.Provider>
               </FileLinksContext.Provider>
             )}
@@ -1497,6 +1564,18 @@ export function FocusView({
             commands={sessionCommands(session, runtimeCommands, forkHint, canInterrupt)}
             projectId={canvas.project.id}
             quote={quote}
+            above={<QueuedStack
+              items={stack.items}
+              editingId={editingQueued?.id ?? null}
+              running={turnRunning}
+              note={queuedStackNote(stack.items[0] ? queuedDeliveryText(stack.items[0].seq, deliveriesBySeq.values(), uncertainDeliveryIds, queueReason) : '', turnRunning)}
+              narrow={narrow}
+              onEdit={startEditQueued}
+              onRemove={removeQueued}
+              onPromote={promoteQueued}
+              onRetry={startupState === 'failed' ? retryQueued : undefined}
+            />}
+            editing={editingQueued ? { key: editingQueued.id, text: editingQueued.text, onSave: saveQueued, onCancel: () => setEditingQueued(null) } : null}
           /></HandoffGate>}
           {/* 环境信息留在输入面板下方，和可编辑内容区分开。 */}
           {showStatusRow ? (

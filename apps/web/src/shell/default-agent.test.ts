@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { QueryClient } from '@tanstack/react-query';
 import {
   agentDraft,
   defaultAgentSummary,
@@ -11,9 +12,46 @@ import {
   sameDefaultAgent,
   sameDraft,
   thinkingOption,
+  trustedQueryData,
   type DefaultAgentRef,
   type RuntimeOptionLike
 } from './default-agent.ts';
+
+test('已认证候选在后台刷新与过期计时期间保留，显式失效、失败和移除立即撤销', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = ['workers'];
+  const reports = [{ state: 'online', agentModels: [{ agentId: 'codex', models: ['reported'] }] }];
+  client.setQueryData(key, reports, { updatedAt: 1 });
+  const choices = () => modelChoices(trustedQueryData<typeof reports>(client.getQueryState(key)) ?? [], 'codex', [], []);
+  assert.equal(client.getQueryCache().find({ queryKey: key })?.isStaleByTime(30_000), true);
+  assert.deepEqual(choices().map((choice) => choice.id), ['reported']);
+  let finish!: (value: typeof reports) => void;
+  const pending = client.fetchQuery({ queryKey: key, queryFn: () => new Promise<typeof reports>((resolve) => { finish = resolve; }) });
+  assert.equal(client.getQueryState(key)?.fetchStatus, 'fetching');
+  assert.deepEqual(choices().map((choice) => choice.id), ['reported']);
+  finish(reports);
+  await pending;
+  await client.invalidateQueries({ queryKey: key, refetchType: 'none' });
+  assert.deepEqual(choices(), []);
+  client.setQueryData(key, reports);
+  await assert.rejects(client.fetchQuery({ queryKey: key, queryFn: async () => { throw new Error('denied'); }, staleTime: 0 }));
+  assert.deepEqual(choices(), []);
+  client.setQueryData(key, reports);
+  client.removeQueries({ queryKey: key });
+  assert.deepEqual(choices(), []);
+});
+
+test('Hub 缓存按项目隔离，项目权限失效不复用旧结果', async () => {
+  const client = new QueryClient();
+  const a = ['hub-models', 'project', 'a'];
+  const b = ['hub-models', 'project', 'b'];
+  client.setQueryData(a, { providers: ['a-only'] });
+  assert.equal(trustedQueryData(client.getQueryState(b)), undefined);
+  await client.invalidateQueries({ queryKey: a, refetchType: 'none' });
+  assert.equal(trustedQueryData(client.getQueryState(a)), undefined);
+  client.setQueryData(b, { providers: ['b-only'] });
+  assert.deepEqual(trustedQueryData(client.getQueryState(b)), { providers: ['b-only'] });
+});
 
 const opt = (id: string, choices: Record<string, string>, extra: Partial<RuntimeOptionLike> = {}): RuntimeOptionLike => ({
   id,
@@ -44,18 +82,33 @@ test('运行时候选：正在用的运行时不在任何机器上（机器下�
   ]);
 });
 
-test('模型候选：在线机器的 agentModels → 画布目录 → hub，离线机器不算，去重保序', () => {
+test('模型候选：精确在线上报，目录和兼容协议 Hub 保留各自来源', () => {
   const models = modelChoices(
     [
-      { state: 'online', agentModels: [{ agentId: 'opencode', models: ['a', 'b'] }] },
+      { state: 'online', label: '一号', agentModels: [{ agentId: 'opencode', models: ['a', 'b'], providers: ['openai-chat'] }] },
+      { state: 'online', label: '二号', agentModels: [{ agentId: 'opencode', models: ['a'] }] },
       { state: 'offline', agentModels: [{ agentId: 'opencode', models: ['离线才有'] }] },
+      { agentModels: [{ agentId: 'opencode', models: ['未知状态'] }] },
       { state: 'online', agentModels: [{ agentId: 'codex', models: ['别家的'] }] }
     ],
     'opencode',
     [{ id: 'opencode', models: ['b', 'c'] }],
-    [{ models: [{ id: 'hub-team/d' }, { id: 'a' }] }]
+    [{ protocol: 'openai-chat', models: [{ id: 'hub-team/d' }, { id: 'a' }] }, { protocol: 'anthropic', models: [{ id: 'hub-other/no' }] }]
   );
-  assert.deepEqual(models, ['a', 'b', 'c', 'hub-team/d']);
+  assert.deepEqual(models, [
+    { id: 'a', machines: ['一号', '二号'], catalog: false, hub: true },
+    { id: 'b', machines: ['一号'], catalog: true, hub: false },
+    { id: 'hub-team/d', machines: [], catalog: false, hub: true }
+  ]);
+});
+
+test('Hub 协议必须来自同一在线机器的目标运行时，目录和缺失协议不能证明兼容', () => {
+  const hub = [{ protocol: 'openai-chat', models: [{ id: 'hub-x/m' }] }];
+  assert.deepEqual(modelChoices([
+    { state: 'offline', agentModels: [{ agentId: 'opencode', providers: ['openai-chat'] }] },
+    { state: 'online', agentModels: [{ agentId: 'codex', providers: ['openai-chat'] }] },
+    { agentModels: [{ agentId: 'opencode', providers: ['openai-chat'] }] }
+  ], 'opencode', [], hub), []);
 });
 
 test('模型候选：没选运行时就是空，界面纯手填', () => {
