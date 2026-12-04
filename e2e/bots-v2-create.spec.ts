@@ -28,7 +28,8 @@ test('界面建 Bot：填表 → 落到 Home → 首次运行卡 → 发消息 �
 
     await expect(page).toHaveURL(/#\/b\/[^/]+$/);
     await expect(page.getByTestId('bot-first-run')).toBeVisible();
-    await expect(page.getByTestId('sidebar-bot').filter({ hasText: '小盯' })).toBeVisible();
+    const createdId = decodeURIComponent(/#\/b\/([^/]+)$/.exec(page.url())![1]!);
+    await expect(page.locator(`[data-testid="sidebar-bot"][data-bot-id="${createdId}"]`)).toContainText('小盯');
     await page.getByTestId('bot-composer').fill('你好');
     await page.getByTestId('bot-send').click();
     await expect(page.getByTestId('bot-chat-you').last()).toContainText('你好');
