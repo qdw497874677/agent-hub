@@ -16,7 +16,8 @@ import { useNarrow } from '../../shell/device.ts';
  * 运行面板的核心（docs/design/workspaces.md §9.3）：「在哪台机器、哪个工作目录干活？」
  * - 第一行选机器（只有一台在线就直接用它）；
  * - 下面单选：已有的工作目录 / 仅对话 / 新建持久工作目录 / 新建临时工作目录。
- * - 不预选：持久和临时之间没有默认，也不记上次；没选之前「开始」是灰的。
+ * - 预选上次用的已有工作目录（2026-12-03 决定，见 §9.3 / shell/last-workspace.ts）；没有可用的就不预选，「开始」是灰的。
+ * - 新建时持久和临时之间仍没有默认。
  */
 export type WorkspaceChoice =
   | { readonly type: 'existing'; readonly workspaceId: string }

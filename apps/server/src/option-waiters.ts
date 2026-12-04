@@ -16,7 +16,8 @@ export async function ingestOptionReceipt(
   optionId: string,
   outcome: 'applied' | 'rejected' | 'unknown',
   options: readonly RuntimeOption[] | undefined,
-  isCurrent: () => boolean
+  isCurrent: () => boolean,
+  afterModelSaved?: (target: string) => Promise<void>
 ): Promise<void> {
   if (!isCurrent()) return;
   const target = waiters.target(sessionId, requestId, optionId);
@@ -45,6 +46,8 @@ export async function ingestOptionReceipt(
       if (optionId === 'model' && expectedModel !== undefined && (await deps.sessions.byId(sessionId))?.model !== expectedModel) return false;
       if (!isCurrent() || (optionId === 'model' && waiters.target(sessionId, requestId, optionId) !== target)) return false;
       const result = await recordSessionOptions({ ...deps, sessions }, { sessionId, options, ...(optionId === 'model' && typeof target === 'string' ? { confirmedModel: target } : {}) });
+      if (saved && result.ok && result.value.optionSpec === options && isCurrent() && optionId === 'model' && typeof target === 'string'
+        && waiters.target(sessionId, requestId, optionId) === target) await afterModelSaved?.(target);
       return saved && result.ok && result.value.optionSpec === options && isCurrent();
     });
     if (!persisted) return;

@@ -8,7 +8,7 @@
  * 这个模块不带 DOM / JSX：根 tsconfig 只把 web 的单测文件拉进来编译，那边没有 DOM lib，
  * 所以**不要**从这里 import `shell/api.ts`（形状按结构声明）。同理不 import contract。
  */
-import { modelScope, scopeNote } from './model-scope.ts';
+import { modelScope } from './model-scope.ts';
 
 /** 一个 hub 模型：id 已经是 `hub-<slug>/<model>`，label 是给人看的名字。 */
 export interface HubModelChoiceSpec {
@@ -42,8 +42,8 @@ interface OptionSpec {
   readonly choices: readonly OptionChoiceSpec[];
 }
 
-/** 换提供商 = 重启这条会话的进程（hub 侧 `switchSessionModel` 会接回历史）。 */
-export const HUB_SWITCH_NOTE = scopeNote('');
+/** 切换方式由会话和目标模型决定，而非仅由来源决定。 */
+export const HUB_SWITCH_NOTE = '跨来源切换方式取决于当前会话和目标模型；当前回合未结束时不能切换。';
 
 const valueOf = (choice: OptionChoiceSpec): readonly OptionValueSpec[] =>
   choice.kind === 'group' ? choice.values : [choice.value];
@@ -53,8 +53,8 @@ const valueOf = (choice: OptionChoiceSpec): readonly OptionValueSpec[] =>
  *
  * - 去重：原生清单里已有的 id 不再追加，hub 自己的重复也跳过；
  * - 当前值不在清单里（老会话 / agent 没报全）时补在最前面，`<select>` 才不会显示空白；
- * - `protocols` 为 `null` / `undefined` = 拿不到协议信息，不过滤（宁可多列）；
- *   空数组 = 这台机器上的 agent 明说不支持 hub 提供商，一个都不加（和派生对话框一致）；
+ * - 只追加本次机器和 Agent 已声明兼容的 Hub 模型。未上报协议不等于支持所有协议；
+ *   历史会话报告的原值仍保留，不据此推断其它模型可用；
  * - 没有 model 选项（或它是开关）时原样返回。
  */
 export function mergeHubModelChoices<T extends OptionSpec>(
@@ -69,9 +69,7 @@ export function mergeHubModelChoices<T extends OptionSpec>(
   const seen = new Set<string>();
   for (const choice of option.choices) for (const value of valueOf(choice)) seen.add(value.value);
 
-  const usable = protocols === null || protocols === undefined
-    ? hub
-    : hub.filter((provider) => protocols.includes(provider.protocol));
+  const usable = hub.filter((provider) => protocols?.includes(provider.protocol));
 
   const added: OptionChoiceSpec[] = [];
   for (const provider of usable) {
@@ -96,8 +94,8 @@ export function mergeHubModelChoices<T extends OptionSpec>(
 }
 
 /**
- * 清单里 hub 模型与原生模型并存时，提醒一句「换提供商会重启进程」。
- * 只有一类时返回 `undefined`（同一条提供商里换模型、或全原生之间换，都不重启）。
+ * 清单里 hub 模型与原生模型并存时，提醒切换方式取决于会话与目标。
+ * 只有一类时返回 `undefined`。
  */
 export function hubSwitchNote(optionSpec: readonly OptionSpec[]): string | undefined {
   const option = optionSpec.find((each) => each.id === 'model');

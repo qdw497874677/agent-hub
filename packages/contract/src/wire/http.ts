@@ -309,7 +309,15 @@ export const deriveSessionRequest = z.object({
   /** 任务内短名（peer:<handle>）；小写字母开头，a-z 0-9 -，2–32 个字符。 */
   handle: z.string().min(2).max(32).optional(),
   /** 建好后和这些会话（同项目）连线，连上就能互发消息。 */
-  linkWith: z.array(z.string().min(1)).max(8).optional()
+  linkWith: z.array(z.string().min(1)).max(8).optional(),
+  /**
+   * 草稿会话（设计 04）：会话建好后在同一个请求里把这条作为第一条消息记下并排进送达队列，
+   * 免得「会话建了、第一句没发出去」。只收文字；不给 = 旧行为。
+   */
+  firstPrompt: z.object({
+    text: z.string().max(100_000).refine((text) => text.trim() !== '', '第一条消息不能为空'),
+    clientMessageId: z.string().min(1).max(200).optional()
+  }).optional()
 });
 
 /** 新建工作空间：持久的（新建托管目录 / 关联已有目录）或临时的（为某个任务开 worktree / 临时目录）。 */
@@ -387,6 +395,11 @@ export const renameSessionRequest = z.object({ title: z.string().max(200) });
 
 /** 收起 / 恢复一条会话（docs/design/interaction-borrowing.md §1）。 */
 export const settleSessionRequest = z.object({ settled: z.boolean() });
+/** 改一条还在排队的消息（设计 01）：只换文字，附件沿用；已发出返回 409。 */
+export const editDeliveryRequest = z.object({ text: z.string().max(100_000) });
+/** 排队队首「中断并发送」：显式写明会中断，免得被当成不打断的追加。 */
+export const promoteDeliveryRequest = z.object({ interrupt: z.literal(true) });
+
 /** 常驻 / 取消常驻：一个任务下留一条长期用的会话。 */
 export const pinSessionRequest = z.object({ pinned: z.boolean() });
 

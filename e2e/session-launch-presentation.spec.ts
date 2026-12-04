@@ -48,13 +48,13 @@ for (const width of [320, 390, 768, 1280]) {
       const deriveModel = derive.locator('#derive-model');
       await expect(deriveModel).toBeEnabled();
       if (width === 390) {
-        await expect(derive.getByTestId('derive-start-hint')).toContainText('工作目录');
         await expect(deriveModel).toHaveAccessibleName('模型：用 agent 自己的默认');
         await expect(derive.getByTestId('derive-agent-section').getByRole('button', { name: /agent 与模型/ })).toContainText('用 agent 自己的默认');
       }
       const start = derive.getByRole('button', { name: '开始', exact: true });
-      await expect(start).toBeDisabled();
-      await expect(start).toHaveAttribute('tabindex', '-1');
+      // 2026-12-03 起预选上次用的工作目录（这条任务已经在 workspace 里开过会话），可以直接开始；本用例只看不点。
+      await expect(derive.getByRole('radiogroup', { name: '选择工作目录' }).locator('[role="radio"][aria-checked="true"]')).toHaveCount(1);
+      await expect(start).toBeEnabled();
       const startBox = await start.boundingBox();
       expect(startBox!.y + startBox!.height).toBeLessThanOrEqual(844);
       if (touch) {

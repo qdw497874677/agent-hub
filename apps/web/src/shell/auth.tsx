@@ -1,3 +1,4 @@
+import { coarsePointer } from './device.ts';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { accessApi, authApi, teamApi, RequestFailed, type RoleKey, UNAUTHORIZED_EVENT, type AccountDto, type AuthState, type LoginDeviceDto } from './api.ts';
@@ -179,6 +180,8 @@ function LoginPage({ state }: { state: AuthState }) {
             <label className="text-meta text-secondary" htmlFor="auth-email">邮箱</label>
               <input
                 id="auth-email"
+                // 打开登录页就能直接输入（触屏不主动弹键盘）
+                autoFocus={!coarsePointer()}
                 type="email"
                 inputMode="email"
                 autoComplete="email"

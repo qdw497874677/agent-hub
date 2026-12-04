@@ -19,6 +19,33 @@ import { agentSchema, workerInfoSchema } from '@agent-hub/contract';
 import type { ProjectGitBundleImportInput, ProjectGitBundleImporter } from './project-git-bundle-import.ts';
 import type { RuntimeJob } from '@agent-hub/domain';
 import { RpcFailure, WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1, WORKER_CAPABILITY_MODEL_RESUME_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V2, WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1, managedRuntimeAssetInstall, managedRuntimeAssetStatus } from '@agent-hub/contract';
+import { WORKER_CAPABILITY_OPENCODE_RELAY_CATALOG_V1 } from '@agent-hub/contract';
+
+test('OpenCode relay catalog requires negotiation on the current attested socket', async () => {
+  const h = await harness({ gateway: { echoMs: 0 } });
+  const base = [WORKER_CAPABILITY_SESSION_START_READY, WORKER_CAPABILITY_SESSION_START_NATIVE_REF, WORKER_CAPABILITY_DURABLE_DELIVERY];
+  const old = await h.connect('old', { capabilities: base });
+  const current = await h.connect('current', { capabilities: [...base, WORKER_CAPABILITY_OPENCODE_RELAY_CATALOG_V1] });
+  let replacement: Wire | undefined;
+  const g = h.gateway.gateway;
+  const provider = { slug: 'main', name: 'Main', protocol: 'openai-chat' as const, baseUrl: '/provider-relay/abcdefghijklmnop', apiKey: 'secret', models: [{ id: 'same' }], via: 'hub' as const, relayCatalog: [{ slug: 'other', name: 'Other', protocol: 'anthropic' as const, models: [{ id: 'same' }] }] };
+  const start = { kind: 'start_session' as const, sessionId: asSessionId('catalog'), workerId: 'current', taskId: null, agentId: 'opencode', workspaceRoot: '/tmp', origin: { kind: 'derive' as const }, resume: null, options: {}, startAttemptId: 'a', provider };
+  try {
+    assert.equal(g.supportsOpenCodeRelayCatalog!('old'), false);
+    assert.equal(g.supportsOpenCodeRelayCatalog!('current'), true);
+    assert.equal((await g.dispatch({ ...start, workerId: 'old' })).ok, false);
+    assert.equal((await g.dispatch({ ...start, agentId: 'echo' })).ok, false);
+    assert.equal((await g.dispatch({ ...start, provider: { ...provider, baseUrl: 'https://evil.invalid/provider-relay/abcdefghijklmnop' } })).ok, false);
+    assert.equal((await g.dispatch({ ...start, provider: { ...provider, relayCatalog: [provider.relayCatalog[0]!, provider.relayCatalog[0]!] } })).ok, false);
+    assert.equal((await g.dispatch(start)).ok, true);
+    await until(() => current.frames.some((frame) => frame.kind === 'start_session'));
+    const frame = current.frames.find((f) => f.kind === 'start_session');
+    assert.deepEqual(frame?.kind === 'start_session' && frame.provider?.relayCatalog, provider.relayCatalog);
+    replacement = await h.connect('current', { capabilities: base });
+    assert.equal(g.supportsOpenCodeRelayCatalog!('current'), false);
+    assert.equal((await g.dispatch({ ...start, startAttemptId: 'b' })).ok, false);
+  } finally { await h.stop(old, current, ...(replacement ? [replacement] : [])); }
+});
 
 interface Call {
   readonly method: string;
@@ -1069,9 +1096,9 @@ test('strict model resume needs negotiated bounded proof and explicit commit bef
     await sync();
     assert.equal(updates, 0);
     assert.equal(reports.length, 0);
-    send(ready); // Scope proof is independent of the optional full snapshot.
+    send({ ...ready, modelCurrent: model }); // Independent modern evidence accompanies strict authorization.
     await until(() => reports.length === 1);
-    assert.deepEqual(reports[0]?.ready, { agentSessionRef: 'native-ref', modelResume: model });
+    assert.deepEqual(reports[0]?.ready, { agentSessionRef: 'native-ref', modelResume: model, modelCurrent: model });
     assert.deepEqual(g.sessionStartReadiness!(sessionId, 'current'), { state: 'starting' });
     assert.equal((await g.dispatch(option)).ok, false);
     assert.equal(g.acceptModelResume!(sessionId, 'current', 'change', 'wrong-connection'), false);
@@ -1086,6 +1113,30 @@ test('strict model resume needs negotiated bounded proof and explicit commit bef
     assert.equal(g.acceptModelResume!(sessionId, 'current', 'next', connectionId), false);
     assert.equal((await g.dispatch({ ...start, requireModelResume: undefined, startAttemptId: 'ordinary' })).ok, false);
   } finally { await h.stop(old, current, verified, incomplete); }
+});
+
+test('strict ready forwards independent modern current without inferring it for older workers', async () => {
+  const reports: Array<Parameters<NonNullable<GatewayHooks['onSessionStartChanged']>>[2]> = [];
+  const h = await harness({ gateway: { echoMs: 0 }, onSessionStartChanged: (_w, _s, metadata) => reports.push(metadata) });
+  const caps = [WORKER_CAPABILITY_SESSION_START_READY, WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_SESSION_START_NATIVE_REF, WORKER_CAPABILITY_MODEL_RESUME_V1];
+  const worker = await h.connect('strict', { capabilities: caps });
+  const g = h.gateway.gateway;
+  const sessionId = asSessionId('strict-current');
+  const model = 'hub-primary/model';
+  const start = { kind: 'start_session' as const, sessionId, workerId: 'strict', taskId: null, agentId: 'opencode', workspaceRoot: '/tmp', origin: { kind: 'derive' as const }, resume: { agentSessionRef: 'native-ref', cursor: 0 }, options: { model }, requireModelResume: true as const };
+  const connectionId = g.sessionModelResumeConnection!('strict')!;
+  const snapshot = [{ id: 'model', label: 'Model', category: 'model', kind: 'select', current: model, choices: [] }];
+  try {
+    for (const [attempt, current] of [['exact', model], ['contradiction', 'hub-other/model'], ['missing', undefined], ['null', null]] as const) {
+      assert.equal((await g.dispatch({ ...start, startAttemptId: attempt, expectedStartConnectionId: connectionId })).ok, true);
+      worker.ws.send(JSON.stringify({ type: 'session_start_result', sessionId, startAttemptId: attempt, state: 'ready', agentSessionRef: 'native-ref', modelResume: model, options: snapshot, ...(current === undefined ? {} : { modelCurrent: current }) }));
+      await until(() => reports.length === ['exact', 'contradiction', 'missing', 'null'].indexOf(attempt) + 1);
+      const proof = reports.at(-1)?.ready;
+      assert.equal(proof?.modelResume, model);
+      assert.equal(proof?.modelCurrent, current);
+      assert.equal(g.acceptModelResume!(sessionId, 'strict', attempt, connectionId), true);
+    }
+  } finally { await h.stop(worker); }
 });
 
 test('model resume preparation requires v2, exact socket and preserves RPC phases', async () => {
@@ -1188,6 +1239,7 @@ test('real negotiated worker reports exact runtime proof for fresh, reused and r
   const command = { kind: 'start_session' as const, sessionId, workerId: 'real', taskId: null, agentId: 'echo', workspaceRoot: '/one', origin: { kind: 'derive' as const }, resume: null, options: {} };
   try {
     await until(() => accepted && h.gateway.gateway.sessionStartConnection!('real') !== null);
+    assert.equal(h.gateway.gateway.supportsOpenCodeRelayCatalog!('real'), true);
     const connectionId = h.gateway.gateway.sessionStartConnection!('real')!;
     for (const [attempt, root] of [['a', '/one'], ['b', '/one'], ['c', '/two']] as const) {
       assert.equal((await h.gateway.gateway.dispatch({ ...command, workspaceRoot: root, startAttemptId: attempt, expectedStartConnectionId: connectionId })).ok, true);
