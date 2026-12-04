@@ -4,3 +4,4 @@ export * from './memory-doc.ts';
 export * from './preamble.ts';
 export * from './ports.ts';
 export * from './items.ts';
+export * from './groups.ts';

@@ -1691,7 +1691,7 @@ if (botsV2Enabled) {
   // P2：worker 回合结束 → 报告回到派活的 chat。
   const v2 = botsV2;
   hub.stream.subscribe((frame) => {
-    if (frame.event?.kind === 'ended') void v2.onEnded(frame.sessionId, frame.seq, frame.event.outcome).catch((error: unknown) => log(`Bot worker 报告失败：${String(error)}`));
+    if (frame.event?.kind === 'ended') void v2.onEnded(frame.sessionId, frame.seq, frame.event.outcome, frame.event.deliveryId).catch((error: unknown) => log(`Bot worker 报告失败：${String(error)}`));
   });
 }
 // 隔离探测只能在不运行本机 Agent 的 Hub 上显式启用。旧的 Worker Git 路径不认识专用密钥名。

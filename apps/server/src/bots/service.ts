@@ -5,12 +5,13 @@ import {
   grantBotUseCase, invalid, isBotDocPath, isUsable, looksSecret, MEMORY_PATH, MEMORY_SEED, newId, notFound, ok, prepareDerivedSession,
   privilegeTierFor, removeBotUseCase, setupNotReady, SOUL_PATH, usableByProject, withPreamble, BOT_DOC_MAX,
   type BotAsker, type BotAvatarColor, type BotChat, type BotPermissionMode, type BotProfile, type BotSettings, type BotToolsPort,
-  type BotTurn, type Deps, type DomainError, type Principal, type Result, type Session, type WorkerCommand, type BotsDeps
+  type BotTurn, type PreambleSource, type Deps, type DomainError, type Principal, type Result, type Session, type WorkerCommand, type BotsDeps
 } from '@agent-hub/domain';
 import { migrateBotsToV2, type SqliteStore } from '@agent-hub/storage-sqlite';
 import { loadActor } from '../role-session.ts';
 import { homedir } from 'node:os';
 import { createBotItemsService, type BotsCore, type PendingRecords } from './items.ts';
+import { createBotGroupsService, type GroupsCore } from './groups.ts';
 
 type R<T> = Result<T, DomainError>;
 type Store = Pick<SqliteStore, 'botsV2' | 'users' | 'access' | 'bots'>;
@@ -264,6 +265,58 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
     }
     return err(changed());
   }
+  /**
+   * 投进某个来源的 chat（群 / 问另一个 Bot / 后面的线程和自动化）：没有就在家里新建会话和 chat，首轮带 preamble。
+   * 和 admit 同一套事务与版本闸门；requestId 幂等。
+   */
+  async function deliver(profile: BotProfile, target: { kind: BotChat['kind']; origin: string; title: string | null; askerUserId: string | null },
+    input: { authorUserId: string; author: { id: string; name: string }; promptActor: 'account' | 'system'; text: string; requestId: string; source: PreambleSource }): Promise<R<{ chatId: string; receipt: unknown }>> {
+    if (!REQUEST_ID.test(input.requestId)) return err(invalid('requestId 不合法'));
+    for (let i = 0; i < ADMIT_ATTEMPTS; i++) {
+      const existing = await chatByOrigin(profile.botId, target.kind, target.origin);
+      const lockKey = existing?.sessionId ?? `bots-v2-origin:${profile.botId}:${target.kind}:${target.origin}`;
+      const out = await deps.queue.run(lockKey, async (): Promise<R<{ chatId: string; receipt: unknown }> | null> => {
+        const version = v2.version();
+        const chat = await chatByOrigin(profile.botId, target.kind, target.origin);
+        if ((chat?.sessionId ?? null) !== (existing?.sessionId ?? null)) return null;
+        if (chat) { const prior = v2.original(chat.sessionId, input.requestId); if (prior) return ok({ chatId: chat.id, receipt: prior.receipt }); }
+        const placed = await home(profile);
+        if (!placed.ok) return placed;
+        const owner = await actorFor(profile.ownerUserId);
+        if (!owner) return err(forbidden(ASK_REFUSAL['owner-gone']));
+        const project = await deps.projects.byId(asProjectId(placed.value.projectId));
+        if (!project) return err(conflict('家所在的项目不存在了'));
+        let session: Session | null = chat ? await deps.sessions.byId(asSessionId(chat.sessionId)) : null;
+        if (chat && !session) return err(notFound('这条对话的会话不见了'));
+        if (!session) {
+          const create = await authorizeProject(deps.access, owner, project, 'session.create');
+          if (!create.ok) return create;
+          const plan = await prepareDerivedSession(deps, { projectId: project.id, workspaceId: placed.value.workspaceId, actor: owner, ref: refOf(profile), botId: profile.botId });
+          if (!plan.ok) return plan;
+          session = plan.value.session;
+        }
+        const row: BotChat = chat ?? { id: `chat_${newId()}`, botId: profile.botId, kind: target.kind, sessionId: session.id, askerUserId: target.askerUserId, origin: target.origin, title: target.title, archivedAt: null, createdAt: now(), updatedAt: now() };
+        const event = { kind: 'prompt' as const, text: input.text, promptActor: input.promptActor, clientMessageId: input.requestId, author: input.author };
+        const deliveryText = session.lastSeq === 0 ? withPreamble(await preambleWith(profile, input.source, false), input.text) : input.text;
+        const result = v2.admit({ version, chat: row, candidate: chat ? null : session, event: event as never, deliveryText, requestId: input.requestId, deliveryId: `dlv_${newId()}`, authorUserId: input.authorUserId, now: now() });
+        if (result.kind === 'changed') return null;
+        if (result.kind === 'conflict') return err(reused());
+        if (result.kind === 'accepted') deps.stream.publish({ sessionId: session.id, seq: result.receipt.seq as Session['lastSeq'], event: result.event, status: result.status });
+        return ok({ chatId: row.id, receipt: result.receipt });
+      });
+      if (out) return out;
+    }
+    return err(changed());
+  }
+  async function chatByOrigin(botId: string, kind: string, origin: string): Promise<BotChat | null> {
+    const row = v2.groups.chatByOrigin(botId, kind, origin);
+    return row ? await v2.chat(String(row.id)) : null;
+  }
+  async function preambleWith(profile: BotProfile, source: PreambleSource, firstRun: boolean) {
+    const [soul, memory] = await Promise.all([v2.doc(profile.botId, SOUL_PATH), v2.doc(profile.botId, MEMORY_PATH)]);
+    return buildBotPreamble({ displayName: profile.displayName, handle: profile.handle, ownerName: await userName(profile.ownerUserId), soul: soul?.body ?? '', memory: memory?.body ?? '', source, firstRun });
+  }
+
   const core: BotsCore = {
     turnOf, actorFor, visible: (a, id) => visible(a, id), profilesOf: (teamId) => v2.profilesByTeam(teamId),
     chat: (id) => v2.chat(id), chats: (botId) => v2.chats(botId, false), post: postToChat, home: extras.home ?? homedir
@@ -271,11 +324,20 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
   const itemsSvc = createBotItemsService(deps as unknown as Deps, v2.items, core, extras.pending ?? null);
   tools.item = itemsSvc.toolItem;
   tools.work = itemsSvc.toolWork;
+  const groupsCore: GroupsCore = {
+    ...core, profile: (id) => v2.profile(id), askers: (id) => v2.askers(id), ownerActive, userName, deliver
+  };
+  const groupsSvc = createBotGroupsService(deps as unknown as Deps, v2.groups, groupsCore);
+  tools.askBot = (args, sessionId) => groupsSvc.askBot(sessionId, args);
 
   return {
     tools,
     items: itemsSvc,
-    onEnded: (sessionId: string, seq: number, outcome: string) => itemsSvc.onEnded(sessionId, seq, outcome),
+    groups: groupsSvc,
+    async onEnded(sessionId: string, seq: number, outcome: string, deliveryId?: string) {
+      await itemsSvc.onEnded(sessionId, seq, outcome);
+      await groupsSvc.onEnded(sessionId, seq, deliveryId);
+    },
     async list(actor: Principal | null) {
       if (!actor || actor.via) return err(forbidden('要以账号身份使用 Bot'));
       // flag 打开期间经旧入口新建的 Bot 也补上档案（幂等，只插缺的）。
@@ -494,7 +556,8 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
       if (!profile) return err(forbidden('Bot 不存在了'));
       if (deliveryId !== undefined && !v2.ownsDelivery(sessionId, deliveryId)) return err(forbidden('不是经 Bot 受理的消息'));
       const askers = await v2.askers(profile.botId);
-      const author = deliveryId ? v2.deliveryAuthor(sessionId, deliveryId) : chat.askerUserId;
+      // 起会话本身不带内容：群 / 问 Bot 这类没有固定提问人的 chat 按主人查；每条 prompt 仍按自己的作者再过一次。
+      const author = deliveryId ? v2.deliveryAuthor(sessionId, deliveryId) : chat.askerUserId ?? profile.ownerUserId;
       const caller = author ? await store.users.byId(author as never) : null;
       const decision = decideAsk(profile, askers, { kind: 'user', userId: author ?? '', teamId: caller?.teamId ?? null }, await ownerActive(profile));
       if (!decision.allow) return err(forbidden(ASK_REFUSAL[decision.reason]));

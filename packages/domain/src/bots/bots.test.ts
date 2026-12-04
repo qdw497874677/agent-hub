@@ -83,3 +83,18 @@ test('待办：needs_you 要问题、waiting 要写在等什么、终态不能�
   assert.equal(extractPrUrl('开好了 https://github.com/o/r/pull/12 。'), 'https://github.com/o/r/pull/12');
   assert.equal(workBranch('ci', 4, 'Fix flaky 测试\nmore'), 'bot/ci/4-fix-flaky');
 });
+
+test('群：三种回复方式叫醒谁、hand-off 去重、上限、NO_REPLY', async () => {
+  const g = await import('./groups.ts');
+  const members = ['a', 'b', 'c'];
+  assert.deepEqual(g.botMentionsIn('请 @Rev 和 @ops-1 看看，邮箱 x@y.com 不算'), ['rev', 'ops-1']);
+  assert.deepEqual(g.botWakeOnHuman({ members, replyMode: { kind: 'bot', botId: 'a' } }, []), ['a']);
+  assert.deepEqual(g.botWakeOnHuman({ members, replyMode: { kind: 'bot', botId: 'a' } }, ['b']), ['b']);
+  assert.deepEqual(g.botWakeOnHuman({ members, replyMode: { kind: 'all' } }, ['b']), members);
+  assert.deepEqual(g.botWakeOnHuman({ members, replyMode: { kind: 'mentions' } }, []), []);
+  assert.deepEqual(g.botWakeOnHuman({ members, replyMode: { kind: 'mentions' } }, ['c', 'z']), ['c']);
+  assert.deepEqual(g.botWakeOnBot({ members }, 'a', ['a', 'b', 'c'], ['c']), ['b']);
+  assert.ok(g.botGroupOverLimit({ maxRounds: 2, maxMessages: 10 }, 2, 0));
+  assert.equal(g.botGroupOverLimit({ maxRounds: 2, maxMessages: 10 }, 1, 3), null);
+  assert.ok(g.isBotNoReply(' NO_REPLY '));
+});

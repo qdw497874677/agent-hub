@@ -26,6 +26,9 @@ const message = z.object({ requestId: z.string().min(1).max(128), text: z.string
 const asker = z.object({ kind: z.enum(['user', 'channel']), subject: z.string().min(1).max(200), label: z.string().max(80).optional() }).strict();
 const docBody = z.object({ body: z.string().max(64_000) }).strict();
 const itemPatch = z.object({ status: z.enum(['planned', 'working', 'waiting', 'needs_you', 'done', 'canceled']).optional(), answer: z.string().min(1).max(4000).optional(), snoozeDays: z.number().int().min(0).max(30).optional() }).strict();
+const replyMode = z.union([z.object({ kind: z.literal('bot'), botId: z.string().min(1).max(100) }).strict(), z.object({ kind: z.literal('all') }).strict(), z.object({ kind: z.literal('mentions') }).strict()]);
+const groupCreate = z.object({ name: z.string().min(1).max(40), members: z.array(z.string().min(1).max(100)).min(1).max(12), replyMode, limits: z.object({ maxRounds: z.number().int().optional(), maxMessages: z.number().int().optional() }).strict().optional() }).strict();
+const groupPatch = z.object({ name: z.string().max(40).optional(), replyMode: replyMode.optional(), addMembers: z.array(z.string().max(100)).max(12).optional(), removeMembers: z.array(z.string().max(100)).max(12).optional(), resume: z.boolean().optional(), newRoom: z.boolean().optional() }).strict();
 const itemComment = z.object({ text: z.string().min(1).max(4000) }).strict();
 
 /** /api/v2/bots*：只在 AGENT_HUB_BOTS_V2=1 时挂（main.ts 决定传不传 service）。 */
@@ -120,6 +123,27 @@ export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, prin
     const parsed = itemComment.safeParse(await json(c));
     if (!parsed.success) return bad(c, '评论为空');
     return send(c, await service.items.comment(principalOf(c), c.req.param('id'), num(c), parsed.data.text), 201);
+  });
+  // P3：团队级群。
+  const gbase = '/api/v2/groups';
+  app.get(gbase, async (c) => send(c, await service.groups.list(principalOf(c))));
+  app.post(gbase, async (c) => {
+    const parsed = groupCreate.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '群名、成员、回复方式不合法');
+    return send(c, await service.groups.create(principalOf(c), parsed.data), 201);
+  });
+  app.get(`${gbase}/:id`, async (c) => send(c, await service.groups.get(principalOf(c), c.req.param('id'))));
+  app.patch(`${gbase}/:id`, async (c) => {
+    const parsed = groupPatch.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '群设置不合法');
+    return send(c, await service.groups.patch(principalOf(c), c.req.param('id'), parsed.data));
+  });
+  app.delete(`${gbase}/:id`, async (c) => send(c, await service.groups.remove(principalOf(c), c.req.param('id'))));
+  app.get(`${gbase}/:id/posts`, async (c) => { const room = c.req.query('room'); return send(c, await service.groups.posts(principalOf(c), c.req.param('id'), room ? Number.parseInt(room, 10) : undefined)); });
+  app.post(`${gbase}/:id/posts`, async (c) => {
+    const parsed = message.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '需要 requestId 和帖子正文');
+    return send(c, await service.groups.post(principalOf(c), c.req.param('id'), parsed.data.requestId, parsed.data.text), 201);
   });
   app.get(`${base}/:id/work`, async (c) => send(c, await service.items.works(principalOf(c), c.req.param('id'))));
 }

@@ -33,4 +33,5 @@ export { createSqliteModelFavorites, MODEL_FAVORITES_LIMIT, MODEL_FAVORITES_SCHE
 export type { ModelFavorite, ModelFavoritesStore } from './model-favorites.ts';
 export { createBotsV2Store, type BotsV2Store, type ChatReceipt, type ChatAdmission } from './bots-v2/store.ts';
 export { createBotItemsStore, type BotItemsStore } from './bots-v2/items.ts';
+export { createBotGroupsStore, type BotGroupsStore, type RelayTurn } from './bots-v2/groups.ts';
 export { migrateBotsToV2, BOTS_V2_MIGRATION, avatarColorFor } from './bots-v2/migrate.ts';
