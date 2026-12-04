@@ -20,6 +20,8 @@ import {
   WORKER_CAPABILITY_WORKDIR_TERMINAL_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1,
   WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
+  WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1,
+  developmentBrowserEventSchema,
   createRpcChannel,
   linkEcho,
   serverToWorkerSchema
@@ -61,6 +63,12 @@ export function installTransport(ctx: LinkCtx): Transport {
   const WELCOME_FALLBACK_MS = options.welcomeFallbackMs ?? 5_000;
   let handlers: TransportHandlers | null = null;
   const origins = new WeakMap<object, WebSocket>();
+  let browserSocket: WebSocket | null = null;
+  const disconnectBrowser = (socket: WebSocket | null): void => {
+    if (!socket || browserSocket !== socket) return;
+    browserSocket = null;
+    options.developmentBrowser?.disconnected();
+  };
 
   const stopMetrics = (): void => {
     if (ctx.metricsTimer) clearInterval(ctx.metricsTimer);
@@ -178,7 +186,7 @@ export function installTransport(ctx: LinkCtx): Transport {
   channel.handle(linkEcho, async ({ at }) => ({ at }));
 
   const send = (frame: WorkerToServer): void => {
-    if (frame.type === 'branch_attempt_result' || frame.type === 'session_start_result' || frame.type === 'prompt_start_refused') return; // origin-only evidence
+    if (frame.type === 'branch_attempt_result' || frame.type === 'session_start_result' || frame.type === 'prompt_start_refused' || frame.type === 'development_browser_v1') return; // origin-only evidence/control
     if (ctx.socket && ctx.socket.readyState === WebSocket.OPEN && ctx.accepted && outbox.length === 0) {
       ctx.socket.send(JSON.stringify(frame));
       return;
@@ -215,7 +223,7 @@ export function installTransport(ctx: LinkCtx): Transport {
     ctx.droppedReported = 0;
     for (const frame of outbox.splice(0)) {
       // An unsupported receipt remains durable, but must not hold up legacy traffic.
-      if (frame.type === 'turn_receipt_v1' && !ctx.turnReceiptAccepted) continue;
+      if (frame.type === 'development_browser_v1' || (frame.type === 'turn_receipt_v1' && !ctx.turnReceiptAccepted)) continue;
       current.send(JSON.stringify(frame));
     }
     if (alreadyAccepted) return;
@@ -294,6 +302,7 @@ export function installTransport(ctx: LinkCtx): Transport {
             ...(options.resources ? [WORKER_CAPABILITY_METRICS] : []),
             ...(options.gitBundleImport ? [WORKER_CAPABILITY_PROJECT_GIT_BUNDLE_IMPORT] : []),
             ...(options.managedRuntimeAssets ? [WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1] : []),
+            ...(options.developmentBrowser && !options.localSecret ? [WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1] : []),
             WORKER_CAPABILITY_DURABLE_DELIVERY,
             WORKER_CAPABILITY_SESSION_START_READY,
             WORKER_CAPABILITY_SESSION_START_NATIVE_REF,
@@ -328,6 +337,7 @@ export function installTransport(ctx: LinkCtx): Transport {
       if (ctx.watchdog) clearTimeout(ctx.watchdog);
       if (ctx.stableTimer) clearTimeout(ctx.stableTimer);
       if (ctx.socket === current) {
+        disconnectBrowser(current);
         // Attach is synchronous on the message dispatch path. Detach before a
         // replacement socket can accept another attach; stale closes do nothing.
         options.workdirTerminal?.detachAll();
@@ -407,6 +417,9 @@ export function installTransport(ctx: LinkCtx): Transport {
       const wired = handlers;
       if (!wired) return;
       if (command.kind === 'rpc') channel.receive(command.frame);
+      else if (command.kind === 'development_browser_v1') {
+        if (browserSocket === current && !ctx.closed && current.readyState === WebSocket.OPEN) options.developmentBrowser?.command(command.command);
+      }
       else if (command.kind === 'workdir_terminal_input_v1' || command.kind === 'workdir_terminal_detach_v1') wired.workdirTerminalFrame(command);
       else if (command.kind === 'turn_receipt_ack_v1') {
         if (ctx.accepted && ctx.turnReceiptAccepted && !denial(ctx, 'sessions')) {
@@ -429,6 +442,17 @@ export function installTransport(ctx: LinkCtx): Transport {
           armWatchdog(current);
         }
         ctx.granted = command.capabilities ?? null;
+        const browserAccepted = !!options.developmentBrowser && !options.localSecret && !!command.accepts?.includes(WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1) &&
+          command.capabilities?.includes('service') === true && command.capabilities.includes('files.read');
+        if (!browserAccepted) disconnectBrowser(current);
+        else if (browserSocket !== current) {
+          disconnectBrowser(browserSocket);
+          browserSocket = current;
+          options.developmentBrowser!.connected((event) => {
+            if (ctx.closed || ctx.socket !== current || browserSocket !== current || current.readyState !== WebSocket.OPEN || !developmentBrowserEventSchema.safeParse(event).success) return false;
+            try { current.send(JSON.stringify({ type: 'development_browser_v1', event } satisfies WorkerToServer)); return true; } catch { return false; }
+          });
+        }
         ctx.turnReceiptAccepted = !!ctx.turnOutbox && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) && !denial(ctx, 'sessions');
         ctx.turnModelAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_MODEL_V1);
         if (ctx.turnReceiptAccepted) {
@@ -482,6 +506,7 @@ export function installTransport(ctx: LinkCtx): Transport {
     selfCheck,
     reportInventory,
     close(): void {
+      disconnectBrowser(ctx.socket);
       if (ctx.reconnectTimer) clearTimeout(ctx.reconnectTimer);
       if (probeTimer) clearInterval(probeTimer);
       if (inventoryTimer) clearInterval(inventoryTimer);

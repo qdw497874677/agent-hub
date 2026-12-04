@@ -13,15 +13,17 @@ The combined boundaries still require integration and security review.
 
 The normal `npm run build` builds the standalone viewer and runs
 `provision.mjs` offline. It verifies the tracked `packaged-runtime.json.gz`
-and installs its exact contents at the ignored `host/runtime/`, or verifies an
+and installs its exact contents at the ignored `host/runtime-c0d430bb6db317c4/`, or verifies an
 already installed tree. It never replaces or deletes an existing tree; a stale,
 tampered or interrupted installation fails the build. After inspecting it, an
 operator may manually remove that specific generated directory and rebuild.
+This release uses a new immutable destination; previous `host/runtime/` and
+other existing runtime trees are not inspected, replaced, or deleted.
 No T3 source, Chromium download, or root OS installation is performed.
 
 With both `HUB_T3_BROWSER_BUILD_DIR` and `HUB_T3_BROWSER_MANIFEST_SHA256`
 unset, the embedded Worker uses this fixed runtime and manifest SHA-256
-`6a5e18c64053271c0a1443cd62c8d9c00b81605d462bb3eb8a651da249e5a1ab`.
+`c0d430bb6db317c4b4f8d28642cc9b34de9a59459271f3116b317dac2bb2a3f3`.
 To use a custom immutable runtime, set **both** variables; neither a partial
 configuration nor a digest computed from the custom tree grants trust. Set
 `HUB_T3_BROWSER=0` to disable the browser before runtime probing. On missing
@@ -31,12 +33,13 @@ dependencies include Node 26, Linux bubblewrap and a compatible system
 Chromium with managed policies; this package does not install them.
 
 The archive SHA-256 is
-`fb4b696d0671b23385d1fe3814e1465764460543dd83ad72ec15fa1de301056c`.
+`cb7c0041f7df9243093a0e70ee951f3e3d98eeb5841f83e8c0e7c4b3a403940e`.
 It contains 218 regular files (including the manifest and all license texts),
 encoded as sorted `[relativePath, base64Bytes]` entries in a version-1 JSON
-object and gzip-compressed at level 9. It was assembled from an independently
-rebuilt runtime at the pinned manifest hash, using the pinned T3 commit and
-dependency/source hashes described below. No browser binaries or machine paths
+object and gzip-compressed at level 9. This release was assembled from the
+previous pinned archive, replacing only `host.mjs` and `attest-browser.mjs`
+and updating their manifest digests; all 215 other content files, including
+license texts, are byte-identical. No browser binaries or machine paths
 are included. Both hashes are pinned in `provision.mjs`, while the Worker pins
 the manifest independently. The manifest inventories runtime bytes; its license
 inventory and bundled and copied dependency license files remain in the archive.
@@ -71,6 +74,8 @@ The closure uses upstream Manager, ServerBrowser, ServerBrowserContexts and
 ServerBrowserStream. A private WS adapter uses the upstream `attachViewer`
 service and frame/ack shape, but is not the original upstream stream handler;
 it filters input and output rather than exposing uploads, downloads or clipboard.
+Editable-field probes are restricted to finite coordinates inside the current
+reported viewport and return only the coordinates and an editable boolean.
 The asset header helper is stubbed to throw; the environment service uses
 same-key minimal tags. These boundaries do not establish browser isolation.
 
