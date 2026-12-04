@@ -38,7 +38,7 @@ function fakeGitHub(seen: Seen[]): Promise<Server> {
     res.statusCode = 404;
     res.end(JSON.stringify({ message: 'Not Found' }));
   });
-  return new Promise((done) => server.listen(17982, '127.0.0.1', () => done(server)));
+  return new Promise((done) => server.listen(Number(new URL(process.env['E2E_GITHUB_API'] ?? 'http://127.0.0.1:17982').port), '127.0.0.1', () => done(server)));
 }
 
 async function waitTurns(page: Page, sid: string, count: number): Promise<void> {

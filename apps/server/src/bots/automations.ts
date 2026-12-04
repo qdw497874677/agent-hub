@@ -366,7 +366,7 @@ export function createBotAutomationsService(deps: { now(): number }, connectors:
     const n = typeof b.params.item === 'number' ? b.params.item : null;
     const item = n && extras.items ? extras.items.byNumber(profile.botId, n) : null;
     if (!item || !extras.items) return;
-    const ev: BotItemEvent = { id: `ev_${newId()}`, itemUid: item.uid, kind: 'wait_ended', actor: 'system', data: { automation: b.name, what }, at: now() };
+    const ev: BotItemEvent = { id: `ev_${newId()}`, itemUid: item.uid, kind: 'wait_ended', actor: 'system', data: { reason: `${what}（自动化「${b.name}」）`, automation: b.name }, at: now() };
     if (item.status === 'waiting') extras.items.update({ ...item, status: 'working', waitingOn: null, updatedAt: now() }, ev);
     else extras.items.event(ev);
   }

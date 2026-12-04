@@ -71,7 +71,8 @@ export const CSRF_HEADER = 'x-hub-csrf';
 const LOGIN = 'hub_login';
 const CSRF = 'hub_csrf';
 // 不走登录态的入口。新机器兑换接入码不在 HTTP 上：走 /worker 长连接的 enroll 握手。
-const OPEN = ['/api/health', '/api/auth/'];
+// /api/v2/hooks/：Bot 自动化的 webhook，只认自动化自己的密钥（路由里校验），不认登录态。
+const OPEN = ['/api/health', '/api/auth/', '/api/v2/hooks/'];
 
 
 function isHttps(c: Context): boolean {

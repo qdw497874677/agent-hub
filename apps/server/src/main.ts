@@ -1682,10 +1682,11 @@ const botDeps = {
   detach: (actor: Parameters<typeof groupChat.detachAgent>[0], projectId: Parameters<typeof groupChat.detachAgent>[1], name: string) => groupChat.detachAgent(actor, projectId, name)
 };
 if (botsV2Enabled) {
+  const botPrSyncMs = Number(readEnv('HUB_BOT_PR_SYNC_MS')) || 0;
   botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub, channelReply, log, fake: fakeChannelHooks, providers: providerRepo,
-    prs: { github: botGithub, tokenOf: (teamId: string) => gitHostTokens.reveal(teamId), byTask: (taskId: string) => pullRequestRepo.byTask(taskId) } });
+    prs: { github: botGithub, tokenOf: (teamId: string) => gitHostTokens.reveal(teamId), byTask: (taskId: string) => pullRequestRepo.byTask(taskId), ...(botPrSyncMs > 0 ? { syncEveryMs: botPrSyncMs } : {}) } });
   // P7：待办上的 PR 每 2 分钟同步一次（状态 / CI / 评审；合并后自动完成）。
-  schedules.every(60_000, () => void botsV2?.items.syncPrs().catch((error: unknown) => log(`Bot PR 同步失败：${String(error)}`)));
+  schedules.every(botPrSyncMs > 0 ? Math.min(60_000, botPrSyncMs) : 60_000, () => void botsV2?.items.syncPrs().catch((error: unknown) => log(`Bot PR 同步失败：${String(error)}`)));
   // P4：一次性提醒到点就跑，跑完的删掉。
   // P6 后台例行：每分钟看一次谁到点（默认都关）。
   schedules.every(60_000, () => void botsV2?.routines.tick().catch((error: unknown) => log(`Bot 后台例行失败：${String(error)}`)));

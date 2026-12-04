@@ -31,6 +31,8 @@ export interface BotPrDeps {
   readonly github: BotGithub | null;
   tokenOf(teamId: string): Promise<string | null>;
   byTask(taskId: string): Promise<readonly PullRequestLink[]>;
+  /** 同一个 PR 多久查一次（默认 2 分钟；e2e 调小）。 */
+  readonly syncEveryMs?: number;
 }
 /** 会通知 bot 的 PR 变化（其余只写事件）。 */
 const WAKE_ON: readonly PrChange[] = ['merged', 'closed', 'ci_failed', 'changes_requested'];
@@ -280,7 +282,7 @@ export function createBotItemsService(deps: Deps, items: BotItemsStore, core: Bo
     if (!prDeps?.github || syncing) return 0;
     syncing = true;
     try {
-      const due = items.prsDue(now() - PR_SYNC_EVERY_MS, limit);
+      const due = items.prsDue(now() - (prDeps.syncEveryMs ?? PR_SYNC_EVERY_MS), limit);
       for (const prev of due) await syncPr(prev).catch(() => undefined);
       return due.length;
     } finally { syncing = false; }
