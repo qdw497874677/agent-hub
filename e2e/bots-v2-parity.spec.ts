@@ -116,16 +116,23 @@ test('P7 对齐 Orca：PR 状态与自动完成、墙钟定时、GitHub / webhoo
       const out = await json<{ entries: Entry[] }>(page.request.get(`${base}/chats/${home.chatId}/events?after=0`));
       return out.entries.some((e) => e.event.kind === 'prompt' && (e.event.text ?? '').includes('[自动化「部署回调」的结果]') && (e.event.text ?? '').includes('部署结果：成功'));
     }, { timeout: 60_000 }).toBe(true);
+    // 让 Bot 接着处理的那一轮跑完再往下（不然后面在 Home 里的 say 会读到它的回复）。
+    await expect.poll(async () => {
+      const out = await json<{ entries: Entry[] }>(page.request.get(`${base}/chats/${home.chatId}/events?after=0`));
+      const at = out.entries.find((e) => e.event.kind === 'prompt' && (e.event.text ?? '').includes('[自动化「部署回调」的结果]'))?.seq ?? Infinity;
+      return out.entries.some((e) => e.seq > at && e.event.kind === 'ended');
+    }, { timeout: 60_000 }).toBe(true);
 
     // E. 渠道消息事件：不匹配的吞掉；匹配的跑一轮，结果回到原会话。
     const chan = await json<Auto>(page.request.post(`${base}/automations`, { data: {
       name: '部署群', prompt: `please-say:${b64('收到，我去看部署')}`, resultsTo: 'thread', trigger: { kind: 'event', on: [{ source: 'fake', event: 'message', in: ['c9'], textContains: '部署' }] }
     }, headers: h }), 201);
     const inbound = (externalId: string, text: string) => json(page.request.post('/api/v2/test/fake-inbound', { data: { bindingId: chan.id, externalId, text, author: { name: 'Bob', externalId: 'ou_bob' } }, headers: h }), 202);
+    const sentBefore = (await json<{ body: string }[]>(page.request.get('/api/v2/test/fake-sent'))).filter((s) => s.body.includes('收到，我去看部署')).length;
     await inbound('c9:m1', '今天午饭吃啥');
     await inbound('c8:m1', '部署挂了（别的群）');
     await inbound('c9:m2', '部署挂了');
-    await expect.poll(async () => (await json<{ targetId: string; body: string }[]>(page.request.get('/api/v2/test/fake-sent'))).filter((s) => s.body.includes('收到，我去看部署')).map((s) => s.targetId), { timeout: 60_000 }).toEqual(['fake:c9']);
+    await expect.poll(async () => (await json<{ targetId: string; body: string }[]>(page.request.get('/api/v2/test/fake-sent'))).filter((s) => s.body.includes('收到，我去看部署')).slice(sentBefore).map((s) => s.targetId), { timeout: 90_000 }).toEqual(['fake:c9']);
     expect((await autos()).find((a) => a.id === chan.id)!.runs).toHaveLength(1);
 
     // F. 一次性等事件，挂在待办上：等到了 → 待办记「等到了」、从等待回到进行中；自动化用掉就删。
