@@ -25,6 +25,15 @@ function modelExtra(model: ProviderModel): Record<string, unknown> {
 }
 
 export function opencodeProviderConfig(launch: ProviderLaunch, dialect: OpencodeDialect): Record<string, unknown> {
+  if (launch.relayCatalog !== undefined) {
+    const entries = [{ slug: launch.slug, name: launch.name, protocol: launch.protocol, models: launch.models }, ...launch.relayCatalog];
+    const key = dialect === 'v2' ? 'providers' : 'provider';
+    const providers = Object.assign({}, ...entries.map((entry) => {
+      const baseUrl = `${launch.baseUrl.replace(/\/+$/, '')}/catalog/${entry.slug}`;
+      return opencodeProviderConfig({ ...entry, baseUrl, token: launch.token }, dialect)[key];
+    }));
+    return { [key]: providers };
+  }
   const id = `hub-${launch.slug}`;
   if (dialect === 'v2') {
     const pkg =

@@ -22,6 +22,24 @@ test('OpenCode v2 用 providers / package / settings；v1 用 provider', () => {
   assert.equal(opencodeDialect('1.19.4'), 'v1');
 });
 
+test('catalog routes every provider including primary, preserves overlapping model ids and protocol', () => {
+  const catalog = { ...launch, models: [{ id: 'same' }], relayCatalog: [
+    { slug: 'other', name: 'Other', protocol: 'anthropic' as const, models: [{ id: 'same' }] },
+    { slug: 'third', name: 'Third', protocol: 'openai-responses' as const, models: [{ id: 'same' }] }
+  ] };
+  for (const dialect of ['v1', 'v2'] as const) {
+    const config = opencodeProviderConfig(catalog, dialect);
+    const providers = config[dialect === 'v1' ? 'provider' : 'providers'] as Record<string, any>;
+    for (const slug of ['gw', 'other', 'third']) {
+      assert.equal((providers[`hub-${slug}`].options ?? providers[`hub-${slug}`].settings).baseURL, `${launch.baseUrl}/catalog/${slug}`);
+      assert.ok(providers[`hub-${slug}`].models.same);
+    }
+    assert.equal(dialect === 'v1' ? providers['hub-other'].npm : providers['hub-other'].package, dialect === 'v1' ? '@ai-sdk/anthropic' : '@opencode/ai/providers/anthropic-compatible');
+    assert.equal(dialect === 'v1' ? providers['hub-third'].npm : providers['hub-third'].package, dialect === 'v1' ? '@ai-sdk/openai' : '@opencode/ai/providers/openai-compatible/responses');
+    assert.ok(!JSON.stringify(config).includes(TOKEN));
+  }
+});
+
 test('模型 extra 写进配置；保护键被丢弃；name / limit 不被覆盖', () => {
   const extra = {
     temperature: 0.2,
@@ -60,4 +78,3 @@ test('模型 extra 写进配置；保护键被丢弃；name / limit 不被覆盖
   assert.equal(two['tools'], undefined);
   assert.equal(two['name'], 'M');
 });
-

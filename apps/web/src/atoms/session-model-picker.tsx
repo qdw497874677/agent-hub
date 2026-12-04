@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Popover as BasePopover } from '@base-ui/react/popover';
 import { coarsePointer } from '../shell/device.ts';
 import { Icon } from './icons.tsx';
@@ -11,10 +11,11 @@ export interface SessionModelRow {
   readonly keywords?: readonly string[];
   readonly detail?: string;
   readonly unavailable?: string;
+  /** Disabled while eligibility is being checked, rather than known unavailable. */
+  readonly checking?: boolean;
   /** Shared explanation for cross-source actions, including explicit new-session fallback. */
   readonly sourceNotice?: string;
   readonly newSession?: boolean;
-  readonly verifySession?: boolean;
   readonly select: () => void;
 }
 
@@ -29,6 +30,8 @@ export interface SessionModelScope {
 export interface SessionModelPickerProps {
   readonly current: SessionModelScope;
   readonly currentModel: string;
+  readonly freshness: { readonly agent: boolean; readonly model: boolean };
+  readonly onOpenChange?: (open: boolean) => void;
   readonly next?: { readonly text: string; readonly target: string };
   readonly alternatives: readonly SessionModelScope[];
   readonly catalogNotice?: SessionModelScope['notice'];
@@ -78,7 +81,7 @@ function fallbackFocus(scope?: Element | null) {
     .find(visible);
 }
 
-export function SessionModelPicker({ current, currentModel, next, alternatives, catalogNotice, pending, className = '', disabled, onOpen }: SessionModelPickerProps) {
+export function SessionModelPicker({ current, currentModel, freshness, onOpenChange, next, alternatives, catalogNotice, pending, className = '', disabled, onOpen }: SessionModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [touch, setTouch] = useState(false);
   const [module, setModule] = useState(loadedPanel);
@@ -93,11 +96,15 @@ export function SessionModelPicker({ current, currentModel, next, alternatives, 
   const selection = useRef<SessionModelRow | null>(null);
   const title = current.rows.find((row) => row.id === currentModel)?.label ?? currentModel;
   const short = title.slice(title.lastIndexOf('/') + 1) || UNKNOWN;
+  const modelStatus = title ? (freshness.model ? '当前模型' : '最近报告的模型，当前未确认') : UNKNOWN;
+  const agentStatus = freshness.agent ? '会话 Agent，运行中' : '会话 Agent';
   const Body = module?.PickerPanel;
   const Content = module?.PopoverContent;
   const loading = open && !module;
   const loadStatus = loading ? '正在载入模型选择器…'
     : loadFailed ? '模型选择器未载入。请先保留草稿，再刷新页面重试。' : '';
+
+  useEffect(() => { onOpenChange?.(open); return () => onOpenChange?.(false); }, [open, onOpenChange]);
 
   useLayoutEffect(() => {
     if (!loading) return;
@@ -176,15 +183,16 @@ export function SessionModelPicker({ current, currentModel, next, alternatives, 
   }}>
     <BasePopover.Trigger ref={trigger} type="button" className={`flex min-w-0 items-center gap-1.5 text-left max-md:min-h-[44px] max-md:min-w-[44px] [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] ${FOCUS} ${className}`}
       data-testid="session-model-trigger"
-      aria-label={`Agent 与模型：${current.label} · ${title || UNKNOWN}${pending ? '（切换中…）' : ''}`}
+      aria-label={`Agent 与模型：${agentStatus} ${current.label} · ${modelStatus}${title ? ` ${title}` : ''}${pending ? '（切换中…）' : ''}`}
       aria-busy={pending || loading || undefined} aria-describedby={loadStatus ? loadStatusId : undefined} disabled={disabled}
-      title={loadStatus || `${current.label} · ${title || UNKNOWN}`}
+      title={loadStatus || `${agentStatus}：${current.label} · ${modelStatus}${title ? `：${title}` : ''}`}
       onPointerEnter={(event) => { if (event.pointerType === 'mouse') preloadPanel(); }}
       onPointerDown={preloadPanel}
       onKeyDown={(event) => { if (loading && event.key === 'Tab') setOpen(false); }}
       onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
       <span className="flex shrink-0"><SessionAgentMark agentId={current.id} size={14} /></span>
       <span className={`min-w-0 flex-1 truncate ${loadFailed ? 'text-warning' : ''}`}>{loadFailed ? '未载入' : short}</span>
+      {!freshness.model && title ? <span className="shrink-0 text-tertiary">上次</span> : null}
       {pending ? <span title="正在切换" className="shrink-0 text-warning"><Icon name="activity" size={13} /></span> : null}
       {loadFailed ? <Icon name="warning" size={12} className="shrink-0 text-warning" />
         : loading ? <Icon name="activity" size={12} className="shrink-0 text-secondary" />
@@ -201,7 +209,7 @@ export function SessionModelPicker({ current, currentModel, next, alternatives, 
         finalFocus={() => anchorVisible.current && visible(trigger.current) ? true : fallbackFocus(origin.current)}
         className="grid w-[min(410px,calc(100vw-16px),var(--available-width))] grid-cols-[50px_minmax(0,1fr)] overflow-hidden"
         onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
-        <Body key={current.id} current={current} currentModel={currentModel} next={next}
+        <Body key={current.id} current={current} currentModel={currentModel} freshness={freshness} next={next}
           alternatives={alternatives} catalogNotice={catalogNotice} search={search}
           close={() => setOpen(false)} select={(row) => {
             if (selection.current) return;

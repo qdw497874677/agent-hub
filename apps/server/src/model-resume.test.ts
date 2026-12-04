@@ -5,7 +5,7 @@ import { inMemoryDeps, inMemoryDeliveries } from '@agent-hub/domain/testing';
 import { createModelResume } from './model-resume.ts';
 import type { ModelResumeClaim } from '@agent-hub/storage-sqlite';
 
-async function fixture(model = 'hub-old/model', startupBusy: (id: string) => boolean = () => false) {
+async function fixture(model = 'hub-old/model', startupBusy: (id: string) => boolean = () => false, relay = false) {
   const w = inMemoryDeps();
   w.agents.push({ id: asAgentId('opencode'), label: 'OpenCode', models: ['m1'], defaultModel: 'm1', options: [], capabilities: capabilityMatrix({ prompt: available, interrupt: available, fork: available, resume: available, tool_calls: available, artifacts: available, structured_events: available, attachments: available }) });
   const project = await createProjectUseCase(w.deps, { name: 'demo', rootPath: '/tmp/demo' }); assert.ok(project.ok);
@@ -21,7 +21,7 @@ async function fixture(model = 'hub-old/model', startupBusy: (id: string) => boo
     claim(input: ModelResumeClaim) { if (record) return false; record = { ...input, state: 'claimed' }; return true; },
     unknown(input: ModelResumeClaim) { if (record?.attemptId !== input.attemptId) return false; record = { ...record, state: 'unknown' }; return true; },
     restore(input: ModelResumeClaim) { if (record?.state !== 'unknown' || input.target !== record.originalModel || input.attemptId === record.attemptId) return false; record = { ...input, state: 'claimed' }; return true; },
-    settle(input: ModelResumeClaim, ref: string, actual: string) { if (record?.attemptId !== input.attemptId || ref !== input.ref || actual !== input.target) return false; record = null; return true; }
+    settle(input: ModelResumeClaim, ref: string, actual: string) { if (record?.attemptId !== input.attemptId || ref !== input.ref || actual !== input.target) return false; record = null; if (relay) void w.deps.sessions.save({ ...session, model: actual }); return true; }
   };
   let current = true;
   let readiness: SessionStartReadiness = { state: 'ready', startAttemptId: 'initial' };
@@ -30,24 +30,294 @@ async function fixture(model = 'hub-old/model', startupBusy: (id: string) => boo
   let inspectionSupported = true;
   type Observation = { state: 'matched'; generation: string } | { state: 'absent' | 'busy' | 'unverified' | 'mismatch' };
   let observation: Observation = { state: 'absent' };
-  let afterInspection: () => void = () => {};
+  let afterInspection: () => void | Promise<void> = () => {};
   let providerAllowed = true;
+  let actorAllowed = true;
   let reservationAllowed = true;
-  let afterReserve: () => void = () => {};
+  let afterReserve: () => void | Promise<void> = () => {};
   const reservations: { command: unknown; phase: string }[] = [];
   const inspections: unknown[] = [];
   const checkedModels: string[] = [];
   const deps = { ...w.deps, deliveries: inMemoryDeliveries(), gateway: { ...w.deps.gateway,
     sessionModelResumeConnection: (_worker: string, requireReverify?: boolean) => requireReverify && !reverifySupported ? null : socket,
     sessionModelResumeInspectionConnection: () => reverifySupported && inspectionSupported ? socket : null,
-    inspectModelResume: async (input: unknown) => { inspections.push(input); afterInspection(); return ok(observation); },
-    sessionStartReadiness: () => readiness, acceptModelResume: () => true,
-    prepareModelResume: async (command: unknown, phase: 'reserve' | 'cutover') => { reservations.push({ command, phase }); afterReserve(); return reservationAllowed ? ok(undefined) : err(forbidden('reservation refused')); }
+    inspectModelResume: async (input: unknown) => { inspections.push(input); await afterInspection(); return ok(observation); },
+    sessionStartReadiness: () => readiness, acceptModelResume: () => true, supportsOpenCodeRelayCatalog: () => relay,
+    prepareModelResume: async (command: unknown, phase: 'reserve' | 'cutover') => { reservations.push({ command, phase }); await afterReserve(); return reservationAllowed ? ok(undefined) : err(forbidden('reservation refused')); }
   } };
-  const service = createModelResume(deps, store as never, { modelSwitchable: async (_actor: unknown, model: string) => { checkedModels.push(model); return providerAllowed ? ok(undefined) : err(forbidden('provider denied')); } } as never, startupBusy);
-  const metadata = { attemptId: 'initial', connectionId: 'socket', isCurrent: () => current, ready: { agentSessionRef: 'native-ref', options: [modelOption] } };
-  return { ...w, deps, store, service, session, metadata, reservations, inspections, checkedModels, retire: () => { current = false; }, setSocket: (value: string | null) => { socket = value; }, setProviderAllowed: (value: boolean) => { providerAllowed = value; }, setReverifySupported: (value: boolean) => { reverifySupported = value; }, setReservationAllowed: (value: boolean) => { reservationAllowed = value; }, setObservation: (value: Observation) => { observation = value; }, setInspectionSupported: (value: boolean) => { inspectionSupported = value; }, onInspection: (fn: () => void) => { afterInspection = fn; }, onReserve: (fn: () => void) => { afterReserve = fn; }, setReadiness: (value: SessionStartReadiness) => { readiness = value; } };
+  const sent: { requestId: string; value: string }[] = [];
+  let denied = false;
+  let denials = 0;
+  const service = createModelResume(deps, store as never, { modelSwitchable: async (_actor: unknown, model: string) => { checkedModels.push(model); return providerAllowed && actorAllowed ? ok(undefined) : err(forbidden('provider denied')); }, hotRelayModels: async () => providerAllowed ? ['hub-new/model'] : [], prepareHotRelay: async () => 'token', revalidateHotRelay: async () => providerAllowed, commitHotRelay: () => providerAllowed, abortHotRelay: () => { denied = true; denials++; return true; }, revoke: () => { denied = true; denials++; } } as never, startupBusy, relay ? async (command) => { sent.push(command); return ok(undefined); } : undefined, async (actor) => actorAllowed ? actor ?? {} as never : null);
+  const metadata = { attemptId: 'initial', connectionId: 'socket', isCurrent: () => current, ready: { agentSessionRef: 'native-ref', ...(relay ? { modelCurrent: model } : {}), options: [modelOption] } };
+  return { ...w, deps, store, service, session, metadata, reservations, inspections, checkedModels, sent, isDenied: () => denied, denialCount: () => denials, retire: () => { current = false; }, setSocket: (value: string | null) => { socket = value; }, setProviderAllowed: (value: boolean) => { providerAllowed = value; }, setActorAllowed: (value: boolean) => { actorAllowed = value; }, setReverifySupported: (value: boolean) => { reverifySupported = value; }, setReservationAllowed: (value: boolean) => { reservationAllowed = value; }, setObservation: (value: Observation) => { observation = value; }, setInspectionSupported: (value: boolean) => { inspectionSupported = value; }, onInspection: (fn: () => void | Promise<void>) => { afterInspection = fn; }, onReserve: (fn: () => void | Promise<void>) => { afterReserve = fn; }, setReadiness: (value: SessionStartReadiness) => { readiness = value; } };
 }
+
+test('guarded relay hot hides and rejects unauthorized actor, and fences revocation before receipt', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  await f.service.changed('local', f.session.id, f.metadata);
+  f.setActorAllowed(false);
+  assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'available' }));
+  assert.equal((await f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: f.session.model, mode: 'hot' })).ok, false);
+  assert.equal(f.store.byId(), null); assert.equal(f.sent.length, 0);
+  f.setActorAllowed(true);
+  const pending = f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: f.session.model, mode: 'hot' });
+  while (!f.sent.length) await new Promise((resolve) => setImmediate(resolve));
+  f.setActorAllowed(false);
+  assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'switching', mode: 'hot' }));
+  await f.service.relayHotReceipt('local', f.session.id, f.sent[0]!.requestId, 'model', 'applied', undefined, () => true, { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: 'hub-new/model' });
+  assert.deepEqual(await pending, ok({ state: 'unknown', target: 'hub-new/model', mode: 'hot', restoreAllowed: true }));
+  assert.equal(f.store.byId()?.state, 'unknown'); assert.equal(f.isDenied(), true);
+});
+
+test('guarded relay hot switch settles only keyed exact live attestation', async () => {
+  for (const failure of ['none', 'attestation', 'model', 'ref', 'start', 'socket', 'revoked', 'busy'] as const) {
+    const f = await fixture('hub-old/model', () => false, true);
+    await f.service.changed('local', f.session.id, f.metadata);
+    assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'available', hotModels: ['hub-new/model'], hotSource: 'hub-old/model' }));
+    const result = f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: 'hub-old/model', mode: 'hot' });
+    while (!f.sent.length) await new Promise((resolve) => setImmediate(resolve));
+    const id = f.sent[0]!.requestId;
+    assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'switching', target: 'hub-new/model', mode: 'hot' }));
+    if (failure === 'socket') f.setSocket('new-socket');
+    if (failure === 'revoked') f.setProviderAllowed(false);
+    if (failure === 'busy') f.deps.deliveries.pendingFor = async () => [{ id: 'queued' }] as never;
+    const attestation = failure === 'attestation' ? undefined : { startAttemptId: failure === 'start' ? 'other' : 'initial', agentSessionRef: failure === 'ref' ? 'other' : 'native-ref', modelCurrent: failure === 'model' ? 'other' : 'hub-new/model' };
+    await f.service.relayHotReceipt('local', f.session.id, id, 'model', 'applied', undefined, () => true, attestation);
+    assert.deepEqual(await result, failure === 'none' ? ok({ state: 'applied', target: 'hub-new/model' }) : ok({ state: 'unknown', target: 'hub-new/model', mode: 'hot', restoreAllowed: true }), failure);
+    assert.equal(f.store.byId()?.state ?? null, failure === 'none' ? null : 'unknown', failure);
+    assert.equal(f.isDenied(), failure !== 'none', failure);
+  }
+});
+
+test('restore cannot replace a held live hot claim; stale callbacks cannot revoke it', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  await f.service.changed('local', f.session.id, f.metadata);
+  const pending = f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: f.session.model, mode: 'hot' });
+  while (!f.sent.length) await new Promise((resolve) => setImmediate(resolve));
+  const id = f.sent[0]!.requestId;
+  const restore = await f.service.start(null, f.session.id, { restore: true });
+  assert.equal(restore.ok, false);
+  assert.equal(f.reservations.length, 0);
+  assert.equal(f.store.byId()?.attemptId, id);
+  assert.equal(f.isDenied(), false);
+  f.service.failRelayHot(f.session.id, 'old-hot-attempt');
+  await f.service.relayHotReceipt('local', f.session.id, 'old-hot-attempt', 'model', 'applied', undefined, () => true, { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: 'hub-new/model' });
+  await f.service.changed('local', f.session.id, { attemptId: id, connectionId: 'socket', isCurrent: () => true, ready: { agentSessionRef: 'native-ref', modelResume: 'hub-new/model' } });
+  assert.equal(f.store.byId()?.attemptId, id);
+  assert.equal(f.isDenied(), false);
+  await f.service.relayHotReceipt('local', f.session.id, id, 'model', 'applied', undefined, () => true, { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: 'hub-new/model' });
+  assert.deepEqual(await pending, ok({ state: 'applied', target: 'hub-new/model' }));
+  assert.equal(f.isDenied(), false);
+});
+
+test('disconnected hot claim is aborted before restore; old callbacks cannot revoke successor', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  await f.service.changed('local', f.session.id, f.metadata);
+  const pending = f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: f.session.model, mode: 'hot' });
+  while (!f.sent.length) await new Promise((resolve) => setImmediate(resolve));
+  const old = f.sent[0]!.requestId;
+  f.setSocket('new-socket');
+  assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'unknown', target: 'hub-new/model', mode: 'hot', restoreAllowed: true }));
+  const restore = await f.service.start(null, f.session.id, { restore: true });
+  assert.equal(restore.ok, true);
+  assert.deepEqual(await pending, ok({ state: 'unknown', target: 'hub-new/model', mode: 'hot', restoreAllowed: true }));
+  assert.equal(f.isDenied(), true);
+  const successor = f.store.byId();
+  assert.ok(successor); assert.notEqual(successor.attemptId, old);
+  const deniedBefore = f.denialCount();
+  f.service.failRelayHot(f.session.id, old);
+  await f.service.relayHotReceipt('local', f.session.id, old, 'model', 'applied', undefined, () => true, { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: 'hub-new/model' });
+  assert.equal(f.denialCount(), deniedBefore);
+  assert.equal(f.store.byId()?.attemptId, successor.attemptId);
+});
+
+test('hot callback with superseded durable attempt cannot revoke successor', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  await f.service.changed('local', f.session.id, f.metadata);
+  const pending = f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: f.session.model, mode: 'hot' });
+  while (!f.sent.length) await new Promise((resolve) => setImmediate(resolve));
+  const old = f.store.byId()!;
+  f.store.unknown(old);
+  const next = { ...old, target: old.originalModel, attemptId: 'new-attempt' };
+  assert.equal(f.store.restore(next), true);
+  f.service.failRelayHot(f.session.id, old.attemptId);
+  assert.deepEqual(await pending, ok({ state: 'unknown', target: old.target, mode: 'hot', restoreAllowed: true }));
+  await f.service.relayHotReceipt('local', f.session.id, old.attemptId, 'model', 'applied', undefined, () => true, { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: old.target });
+  assert.equal(f.denialCount(), 0);
+  assert.equal(f.store.byId()?.attemptId, next.attemptId);
+});
+
+test('guarded relay hot rejects missing catalog, stale expected model and old Worker', async () => {
+  for (const failure of ['catalog', 'stale', 'worker'] as const) {
+    const f = await fixture('hub-old/model', () => false, failure !== 'worker');
+    await f.service.changed('local', f.session.id, f.metadata);
+    if (failure === 'catalog') f.setProviderAllowed(false);
+    const result = await f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: failure === 'stale' ? 'stale' : f.session.model, mode: 'hot' });
+    assert.equal(result.ok, false); assert.equal(f.store.byId(), null); assert.equal(f.sent.length, 0);
+  }
+});
+
+test('guarded relay hot revocation prevents stale receipt from recovering proof', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  await f.service.changed('local', f.session.id, f.metadata);
+  const result = f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: f.session.model, mode: 'hot' });
+  while (!f.sent.length) await new Promise((resolve) => setImmediate(resolve));
+  const id = f.sent[0]!.requestId;
+  f.service.invalidate(f.session.id);
+  assert.deepEqual(await result, ok({ state: 'unknown', target: 'hub-new/model', mode: 'hot', restoreAllowed: true }));
+  await f.service.relayHotReceipt('local', f.session.id, id, 'model', 'applied', undefined, () => true, { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: 'hub-new/model' });
+  assert.equal(f.store.byId()?.state, 'unknown'); assert.equal(f.isDenied(), true);
+});
+
+test('legacy model snapshot does not qualify for guarded relay hot', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  await f.service.changed('local', f.session.id, { ...f.metadata, ready: { agentSessionRef: 'native-ref', options: f.metadata.ready.options } });
+  assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'available' }));
+  assert.equal((await f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: f.session.model, mode: 'hot' })).ok, false);
+  assert.equal(f.store.byId(), null); assert.equal(f.sent.length, 0);
+});
+
+test('hot receipt rotates only a current exact raw proof after durable save', async () => {
+  for (const failure of ['none', 'missing', 'model', 'ref', 'attempt', 'socket', 'retired', 'revoked', 'unkeyed', 'start'] as const) {
+    const f = await fixture();
+    await f.service.changed('local', f.session.id, f.metadata);
+    await f.service.beginHotChange(f.session.id, failure === 'unkeyed' ? undefined : 'request', 'hub-old/new');
+    await f.deps.sessions.save({ ...f.session, model: 'hub-old/new' });
+    if (failure === 'socket') f.setSocket('other');
+    if (failure === 'retired') f.retire();
+    if (failure === 'revoked') f.service.invalidate(f.session.id);
+    if (failure === 'start') f.setReadiness({ state: 'ready', startAttemptId: 'other' });
+    const attestation = failure === 'missing' ? undefined : {
+      startAttemptId: failure === 'attempt' ? 'other' : 'initial',
+      agentSessionRef: failure === 'ref' ? 'other' : 'native-ref',
+      modelCurrent: failure === 'model' ? 'wrong' : 'hub-old/new'
+    };
+    await f.service.confirmHotChange('local', f.session.id, 'request', 'hub-old/new', attestation, () => true);
+    assert.deepEqual(await f.service.get(null, f.session.id), failure === 'none'
+      ? ok({ state: 'available' }) : ok({ state: 'unavailable', reason: 'runtime_unverified' }), failure);
+  }
+});
+
+test('hot confirmation cannot survive revocation while pending-work inspection is in flight', async () => {
+  const f = await fixture();
+  await f.service.changed('local', f.session.id, f.metadata);
+  await f.service.beginHotChange(f.session.id, 'request', 'hub-old/new');
+  await f.deps.sessions.save({ ...f.session, model: 'hub-old/new' });
+  let entered!: () => void; let release!: () => void;
+  const pending = new Promise<void>((resolve) => { entered = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  f.deps.deliveries.pendingFor = async () => { entered(); await gate; return []; };
+  const confirmation = f.service.confirmHotChange('local', f.session.id, 'request', 'hub-old/new',
+    { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: 'hub-old/new' }, () => true);
+  await pending;
+  f.service.invalidate(f.session.id);
+  release(); await confirmation;
+  assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'unavailable', reason: 'runtime_unverified' }));
+});
+
+test('confirmed absent original resumes directly to the requested native target with exact receipt', async () => {
+  const f = await fixture(); f.setReadiness({ state: 'untracked' });
+  const before = await f.deps.sessions.byId(f.session.id);
+  const count = f.dispatched.length;
+  assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'verification_required' }));
+  assert.equal(f.store.byId(), null); assert.equal(f.dispatched.length, count);
+  const result = await f.service.start(null, f.session.id, { model: 'native/model', expectedModel: f.session.model });
+  assert.deepEqual(result, ok({ state: 'restarting', target: 'native/model' }));
+  assert.equal(f.inspections.length, 2);
+  const claim = f.store.byId()!;
+  assert.equal(claim.originalModel, f.session.model); assert.equal(claim.target, 'native/model');
+  const command = f.dispatched.at(-1)!;
+  assert.equal(command.kind, 'start_session');
+  if (command.kind !== 'start_session') throw new Error('expected start');
+  assert.equal(command.resume?.agentSessionRef, f.session.agentSessionRef);
+  assert.equal(command.options.model, 'native/model');
+  assert.equal(command.requireModelResume, true); assert.equal(command.requireModelResumeCutover, true);
+  assert.deepEqual(command.expectedLiveModelResume, { absent: true });
+  assert.deepEqual(f.reservations, [{ command, phase: 'reserve' }]);
+  assert.deepEqual(await f.deps.sessions.byId(f.session.id), before);
+  const receipt = { attemptId: claim.attemptId, connectionId: claim.connectionId, isCurrent: () => true };
+  for (const ready of [{ agentSessionRef: 'wrong', modelResume: claim.target }, { agentSessionRef: claim.ref, modelResume: claim.originalModel }]) {
+    await f.service.changed('local', f.session.id, { ...receipt, ready });
+    assert.equal(f.store.byId()?.state, 'claimed');
+    assert.deepEqual(await f.deps.sessions.byId(f.session.id), before);
+  }
+  f.setReadiness({ state: 'ready', startAttemptId: claim.attemptId });
+  await f.service.changed('local', f.session.id, { ...receipt, ready: { agentSessionRef: claim.ref, modelResume: claim.target } });
+  assert.equal(f.store.byId(), null); assert.equal(f.dispatched.length, count + 1);
+});
+
+test('confirmed switch rechecks absence, original and reservation before claim', async () => {
+  for (const failure of ['stale', 'appeared', 'changed-during-inspection', 'changed-during-reserve', 'socket', 'reservation'] as const) {
+    const f = await fixture(); f.setReadiness({ state: 'untracked' });
+    const count = f.dispatched.length;
+    assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'verification_required' }));
+    if (failure === 'appeared') f.setObservation({ state: 'matched', generation: 'new' });
+    if (failure === 'changed-during-inspection') f.onInspection(async () => { await f.deps.sessions.save({ ...f.session, model: 'changed/model' }); });
+    if (failure === 'changed-during-reserve') f.onReserve(async () => { await f.deps.sessions.save({ ...f.session, model: 'changed/model' }); });
+    if (failure === 'socket') f.onReserve(() => f.setSocket('replacement'));
+    if (failure === 'reservation') f.setReservationAllowed(false);
+    const result = await f.service.start(null, f.session.id, { model: 'native/model', expectedModel: failure === 'stale' ? 'stale/model' : f.session.model });
+    assert.equal(result.ok, false, failure);
+    assert.equal(f.store.byId(), null, failure); assert.equal(f.dispatched.length, count, failure);
+  }
+});
+
+test('confirmed switch validates the selected target and does not authorize the old Hub model', async () => {
+  const native = await fixture(); native.setReadiness({ state: 'untracked' }); native.setProviderAllowed(false);
+  assert.ok((await native.service.start(null, native.session.id, { model: 'native/model', expectedModel: native.session.model })).ok);
+  assert.deepEqual(native.checkedModels, []);
+  const hub = await fixture('native/model'); hub.setReadiness({ state: 'untracked' }); hub.setProviderAllowed(false);
+  const count = hub.dispatched.length;
+  assert.equal((await hub.service.start(null, hub.session.id, { model: 'hub-new/model', expectedModel: hub.session.model })).ok, false);
+  assert.deepEqual(hub.checkedModels, ['hub-new/model']);
+  assert.equal(hub.store.byId(), null); assert.equal(hub.dispatched.length, count);
+  hub.setProviderAllowed(true);
+  assert.ok((await hub.service.start(null, hub.session.id, { model: 'hub-new/model', expectedModel: hub.session.model })).ok);
+  assert.equal(hub.store.byId()?.target, 'hub-new/model');
+  const unselectable = await fixture(); unselectable.setReadiness({ state: 'untracked' });
+  assert.equal((await unselectable.service.start(null, unselectable.session.id, { model: 'native/unreported', expectedModel: unselectable.session.model })).ok, false);
+  assert.equal(unselectable.store.byId(), null);
+  assert.equal((await unselectable.service.start(null, unselectable.session.id, { model: 'native/model' })).ok, false);
+});
+
+test('confirmed absent switch permits distinct validated same-source models but warm and identical requests do not', async () => {
+  const hub = await fixture(); hub.setReadiness({ state: 'untracked' });
+  hub.setProviderAllowed(false);
+  assert.equal((await hub.service.start(null, hub.session.id, { model: 'hub-old/other', expectedModel: hub.session.model })).ok, false);
+  assert.deepEqual(hub.checkedModels, ['hub-old/other']); assert.equal(hub.store.byId(), null);
+  hub.setProviderAllowed(true);
+  assert.ok((await hub.service.start(null, hub.session.id, { model: 'hub-old/other', expectedModel: hub.session.model })).ok);
+  assert.equal(hub.store.byId()?.target, 'hub-old/other');
+  const command = hub.dispatched.at(-1)!;
+  assert.ok(command.kind === 'start_session');
+  assert.equal(command.resume?.agentSessionRef, hub.session.agentSessionRef);
+  assert.deepEqual(command.expectedLiveModelResume, { absent: true });
+
+  const native = await fixture('native/old'); native.setReadiness({ state: 'untracked' });
+  assert.equal((await native.service.start(null, native.session.id, { model: 'native/unreported', expectedModel: native.session.model })).ok, false);
+  assert.equal(native.store.byId(), null);
+  assert.ok((await native.service.start(null, native.session.id, { model: 'native/model', expectedModel: native.session.model })).ok);
+  assert.equal(native.store.byId()?.target, 'native/model');
+
+  const warm = await fixture(); await warm.service.changed('local', warm.session.id, warm.metadata);
+  assert.equal((await warm.service.start(null, warm.session.id, { model: 'hub-old/other' })).ok, false);
+  assert.equal(warm.store.byId(), null); assert.equal(warm.reservations.length, 0);
+  const identical = await fixture(); identical.setReadiness({ state: 'untracked' });
+  const count = identical.dispatched.length;
+  assert.equal((await identical.service.start(null, identical.session.id, { model: identical.session.model, expectedModel: identical.session.model })).ok, false);
+  assert.equal(identical.store.byId(), null); assert.equal(identical.reservations.length, 0); assert.equal(identical.dispatched.length, count);
+});
+
+test('confirmed switch denies mismatched saved model and pending work', async () => {
+  const mismatch = await fixture(); mismatch.setReadiness({ state: 'untracked' });
+  await mismatch.deps.sessions.save({ ...mismatch.session, optionSpec: [{ ...mismatch.session.optionSpec[0]!, current: 'other' }] });
+  assert.equal((await mismatch.service.start(null, mismatch.session.id, { model: 'native/model', expectedModel: mismatch.session.model })).ok, false);
+  const busy = await fixture(); busy.setReadiness({ state: 'untracked' });
+  busy.deps.deliveries.pendingFor = async () => [{}] as never;
+  assert.equal((await busy.service.start(null, busy.session.id, { model: 'native/model', expectedModel: busy.session.model })).ok, false);
+  for (const f of [mismatch, busy]) { assert.equal(f.store.byId(), null); assert.equal(f.reservations.length, 0); }
+});
 
 test('untracked saved model requires explicit keyed verification with the original model', async () => {
   const f = await fixture();
@@ -234,6 +504,7 @@ test('requires an exact current keyed original model proof; blank defaults are u
   f.service.invalidate(f.session.id);
   await f.service.changed('local', f.session.id, f.metadata);
   assert.deepEqual(await state(), { state: 'unavailable', reason: 'runtime_unverified' });
+  f.setReadiness({ state: 'ready', startAttemptId: 'fresh' });
   await f.service.changed('local', f.session.id, { ...f.metadata, attemptId: 'fresh' });
   assert.deepEqual(await state(), { state: 'available' });
   f.retire();

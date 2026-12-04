@@ -14,8 +14,8 @@ export interface SessionOptionsView {
  * 会话里的可调项清单：`session.optionSpec` 只有 agent 自己上报的原生模型，
  * 这里补上 hub 提供商给的 `hub-<slug>/<model>`——和派生对话框（`withHubModels`）做同一件事。
  *
- * 协议按「这台机器上这个 agent 认哪些」过滤；老 Worker 不报 `providers` 时当作不知道，
- * 不过滤（宁可多列，也别把人想要的模型藏掉）。
+ * 协议按「这台在线机器上这个 Agent 认哪些」过滤。不知道时仅保留会话报告，
+ * 项目目录本身不能证明某个 Agent 可以使用其中的模型。
  *
  * 只负责算清单和提醒，渲染留给宿主：底栏和卡片对那一行小字的位置要求不同。
  */
@@ -26,8 +26,10 @@ export function useSessionOptions(
   agentId: string
 ): SessionOptionsView {
   const workers = useWorkers();
-  const agent = resolveWorker(workers.list, workerId)?.agentModels?.find((entry) => entry.agentId === agentId);
-  const protocols = agent === undefined ? null : (agent.providers ?? null);
+  const worker = resolveWorker(workers.list, workerId);
+  const protocols = !workers.failed && worker?.state === 'online'
+    && (!worker.capabilities || worker.capabilities.includes('sessions'))
+    ? worker.agentModels?.find((entry) => entry.agentId === agentId)?.providers : undefined;
   const hub = useQuery({
     queryKey: ['hub-models', 'project', projectId],
     queryFn: () => providersApi.modelsExplained({ projectId }),
@@ -36,7 +38,7 @@ export function useSessionOptions(
     // 提供商配置不常改：切会话、切视图别每次都重查。
     staleTime: 30_000
   });
-  const merged = mergeHubModelChoices(options, hub.data?.providers ?? [], protocols);
+  const merged = mergeHubModelChoices(options, hub.isError ? [] : hub.data?.providers ?? [], protocols);
   return { options: merged, note: hubSwitchNote(merged) };
 }
 

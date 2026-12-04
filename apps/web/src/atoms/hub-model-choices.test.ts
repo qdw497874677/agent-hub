@@ -71,13 +71,13 @@ test('合并：目录不填当前值，也不覆盖运行时禁用的同 ID 模�
   assert.deepEqual(merged[0]?.choices[0], disabled);
 });
 
-test('合并：拿不到协议信息（null / undefined）时不过滤，宁可多列', () => {
+test('合并：拿不到该 Agent 的协议证明时，不把项目目录当作机器能力', () => {
   const spec = [option([value('my-codex/glm-5')])];
   for (const protocols of [null, undefined]) {
     const choices = choicesOf(mergeHubModelChoices(spec, hub, protocols));
     assert.deepEqual(
       choices.map((choice) => (choice.kind === 'value' ? choice.value.value : 'group')),
-      ['my-codex/glm-5', 'hub-team-1/glm-5', 'hub-team-1/kimi', 'hub-mine/claude']
+      ['my-codex/glm-5']
     );
   }
 });
@@ -129,7 +129,8 @@ test('合并：没有 model 选项（或它是开关）时原样返回', () => {
 test('提醒：hub 与原生模型并存时才出现', () => {
   const mixed = mergeHubModelChoices([option([value('my-codex/glm-5')])], hub, ['openai-chat']);
   assert.equal(hubSwitchNote(mixed), HUB_SWITCH_NOTE);
-  assert.match(String(hubSwitchNote(mixed)), /重启/);
+  assert.match(String(hubSwitchNote(mixed)), /取决于/);
+  assert.doesNotMatch(String(hubSwitchNote(mixed)), /重启/);
 
   const nativeOnly = [option([value('my-codex/glm-5'), value('my-codex/kimi')])];
   assert.equal(hubSwitchNote(nativeOnly), undefined);

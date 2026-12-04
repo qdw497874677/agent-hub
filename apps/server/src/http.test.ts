@@ -829,3 +829,37 @@ test('derive 带 firstPrompt：建会话的同一个请求里记下第一句并�
   assert.equal(plain.status, 201);
   assert.equal('firstPrompt' in (plain.body as object), false);
 });
+
+test('排队消息：edit 原位替换、已发出 409；promote 只给队首、要显式 interrupt，并中断当前回合', async () => {
+  const deliveries = inMemoryDeliveries();
+  const { deps, call, dispatched } = harness(null, undefined, deliveries);
+  const sessionId = await seedSession(call, deps);
+  for (const text of ['A', 'B', 'C']) {
+    const sent = await call(`/api/sessions/${sessionId}/prompt`, { method: 'POST', body: JSON.stringify({ text }) });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  const [a, b, c] = await deliveries.pendingFor(sessionId);
+  assert.equal(a?.state, 'sending');
+  const path = (id: string, action: string) => `/api/sessions/${sessionId}/deliveries/${id}/${action}`;
+
+  assert.equal((await call(path(b!.id, 'edit'), { method: 'POST', body: JSON.stringify({}) })).status, 400);
+  assert.equal((await call(path(a!.id, 'edit'), { method: 'POST', body: JSON.stringify({ text: 'x' }) })).status, 409, '在途的不能改');
+  assert.equal((await call(`/api/sessions/other/deliveries/${b!.id}/edit`, { method: 'POST', body: JSON.stringify({ text: 'x' }) })).status, 404);
+  const edited = await call(path(b!.id, 'edit'), { method: 'POST', body: JSON.stringify({ text: 'B2' }) });
+  assert.equal(edited.status, 200, JSON.stringify(edited.body));
+  const value = edited.body as { ok: true; deliveryId: string; seq: number };
+  assert.deepEqual((await deliveries.pendingFor(sessionId)).map((d) => d.id), [a!.id, value.deliveryId, c!.id]);
+  const entries = (await call(`/api/sessions/${sessionId}/events`)).body as JournalEntry[];
+  const last = entries.at(-1)!;
+  assert.ok(last.seq === value.seq && last.event.kind === 'prompt' && last.event.text === 'B2');
+  assert.equal((await call(path(b!.id, 'edit'), { method: 'POST', body: JSON.stringify({ text: 'again' }) })).status, 409, '旧 id 已撤回');
+
+  assert.equal((await call(path(value.deliveryId, 'promote'), { method: 'POST', body: JSON.stringify({}) })).status, 400, '必须写明 interrupt');
+  assert.equal((await call(path(c!.id, 'promote'), { method: 'POST', body: JSON.stringify({ interrupt: true }) })).status, 409, '不是队首');
+  const before = dispatched.filter((command) => command.kind === 'interrupt').length;
+  const promoted = await call(path(value.deliveryId, 'promote'), { method: 'POST', body: JSON.stringify({ interrupt: true }) });
+  assert.equal(promoted.status, 200, JSON.stringify(promoted.body));
+  assert.deepEqual(promoted.body, { ok: true, interrupted: true });
+  assert.equal(dispatched.filter((command) => command.kind === 'interrupt').length, before + 1);
+});
