@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { DeliveryDto } from '@agent-hub/contract';
 import type { PendingPrompt } from './pending-prompt.ts';
 import type { TurnProgress } from './turn-progress.ts';
-import { deliveryNeedsAction, queuedBehind, queuedDeliveryText, turnHint, uncertainTurnDeliveryIds, neutralizeUncertainStops, stallNoticeText } from './turn-hint.ts';
+import { deliveryNeedsAction, queuedBehind, queuedDeliveryText, stalePassiveSending, turnHint, turnHintPlacement, uncertainTurnDeliveryIds, neutralizeUncertainStops, stallNoticeText } from './turn-hint.ts';
 
 const T0 = 1_700_000_000_000;
 
@@ -31,6 +31,15 @@ const writing: TurnProgress = { phase: 'writing', label: '正在输出…', seco
 const starting: TurnProgress = { phase: 'starting', label: '等 Codex 的第一条输出…', seconds: 6, detail: 'Codex 正在回复：等 Codex 的第一条输出…' };
 const waiting: TurnProgress = { phase: 'waiting', label: '等待模型回应…', seconds: 8, detail: 'Codex 正在回复：等待模型回应…' };
 const toolWait: TurnProgress = { phase: 'tool-wait', label: '工具已结束 · 等待模型回应…', seconds: 8, detail: 'Codex 正在回复：工具已结束 · 等待模型回应…' };
+
+test('仅隐藏有同一投递明确结束证据的被动发送，不隐藏未知和操作状态', () => {
+  assert.equal(stalePassiveSending(delivery(4, 'sending'), ['d4'], []), true);
+  assert.equal(stalePassiveSending(delivery(5, 'sending'), ['d4'], []), false);
+  assert.equal(stalePassiveSending(delivery(4, 'sending'), ['d4'], ['d4']), false);
+  for (const state of ['queued', 'undelivered', 'cancelled', 'delivered'] as const) {
+    assert.equal(stalePassiveSending(delivery(4, state), ['d4'], []), false);
+  }
+});
 
 test('刷新后以 interrupted 和精确 sending 推导不确定，不把状态或其他回执当作证据', () => {
   const sending = delivery(4, 'sending');
@@ -76,7 +85,7 @@ test('有回执（带 seq）就改用服务端的送达状态：投递在途', (
     deliveries: [delivery(4, 'sending')],
     progress: null
   });
-  assert.equal(hint?.text, '等待模型首次回应');
+  assert.equal(hint?.text, '处理中…');
   assert.equal(hint?.stage, 'delivery');
   assert.match(hint?.detail ?? '', /还没有看到本轮输出/);
 });
@@ -85,7 +94,7 @@ test('交出去但一个字都没吐：还是送达层，不因为「没有块�
   const sent = delivery(4, 'sending');
   const hint = turnHint({ pending: [], delivery: sent, deliveries: [sent], progress: starting });
   assert.equal(hint?.stage, 'delivery');
-  assert.equal(hint?.text, '等待模型首次回应');
+  assert.equal(hint?.text, '处理中…');
   assert.equal(hint?.phase, 'sending');
 });
 
@@ -93,7 +102,7 @@ test('只有登记块（附件 / 批准卡这类）：也不算 agent 在动', (
   const sent = delivery(4, 'sending');
   const hint = turnHint({ pending: [], delivery: sent, deliveries: [sent], progress: waiting });
   assert.equal(hint?.stage, 'delivery');
-  assert.equal(hint?.text, '等待模型首次回应');
+  assert.equal(hint?.text, '处理中…');
 });
 
 test('工具已结束后说等待后续，不说首次回应；投递不确定或更新消息仍优先', () => {
@@ -152,7 +161,7 @@ test('超时只是「不确定」：不推成失败，也不自己编一行状�
 test('时间过去多久都不改口：sending 一直是在发', () => {
   const old = delivery(5, 'sending', { createdAt: T0 - 3_600_000, updatedAt: T0 - 3_600_000 });
   const hint = turnHint({ pending: [], delivery: old, deliveries: [old], progress: null });
-  assert.equal(hint?.text, '等待模型首次回应');
+  assert.equal(hint?.text, '处理中…');
   assert.equal(hint?.stage, 'delivery');
 });
 
@@ -204,4 +213,18 @@ test('前序结果不确定时等待确认，单次迭代器也能识别前序',
   assert.equal(queuedDeliveryText(2, [first, next], [first.id]), '已排队 · 等待上一轮状态确认');
   const hint = turnHint({ pending: [], delivery: next, deliveries: new Map([[1, first], [2, next]]).values(), progress: null, uncertainDeliveryIds: [first.id] });
   assert.equal(hint?.text, '已排队 · 等待上一轮状态确认');
+});
+
+test('时间线位置随真实投递和运行时证据转换；审批与未知不重复工作行', () => {
+  const sent = delivery(4, 'sending');
+  const sending = turnHint({ pending: [], delivery: sent, deliveries: [sent], progress: starting });
+  const working = turnHint({ pending: [], delivery: sent, deliveries: [sent], progress: writing });
+  const unknown = turnHint({ pending: [], delivery: sent, deliveries: [sent], progress: writing, uncertainDeliveryIds: [sent.id] });
+  assert.equal(turnHintPlacement(sending, false), 'end');
+  assert.equal(turnHintPlacement(sending, false, true), 'after-prompt');
+  assert.equal(turnHintPlacement(sending, true), 'end');
+  assert.equal(turnHintPlacement(working, false), 'after-prompt');
+  assert.equal(turnHintPlacement(working, true), null);
+  assert.equal(turnHintPlacement(unknown, false), null);
+  assert.equal(turnHintPlacement(null, false), null);
 });

@@ -82,3 +82,83 @@ export function nextAckDelay(
   }
   return soonest;
 }
+
+/** 排队那一摞需要的送达字段（DeliveryDto 的子集，免得这里依赖 api.ts）。 */
+export interface StackDelivery {
+  readonly id: string;
+  readonly seq: number;
+  readonly state: string;
+  readonly attempt: number;
+  readonly createdAt: number;
+}
+
+/**
+ * 输入框上方的排队消息（设计 01）：一次都没送过、还在排队的 prompt（state=queued、attempt=0），
+ * 按队列顺序（createdAt、seq）排。文字和附件数取自时间线里同 seq 的 prompt 块。
+ *
+ * `hidden` 是时间线里不再画的 prompt：在这一摞里的，以及从这一摞撤回 / 改掉的
+ * （cancelled 且 attempt=0，从没发给 agent，不算对话的一部分）。重试过又撤回的仍留在原位并带说明。
+ */
+export function queuedStack(
+  deliveries: Iterable<StackDelivery>,
+  blocks: readonly { readonly kind: string; readonly seq: number; readonly text?: unknown; readonly attachments?: unknown }[]
+): { readonly items: readonly { id: string; seq: number; text: string; attachments: number }[]; readonly hidden: ReadonlySet<number> } {
+  const hidden = new Set<number>();
+  const queued: StackDelivery[] = [];
+  for (const d of deliveries) {
+    if (d.attempt !== 0) continue;
+    if (d.state === 'queued') queued.push(d);
+    if (d.state === 'queued' || d.state === 'cancelled') hidden.add(d.seq);
+  }
+  queued.sort((a, b) => a.createdAt - b.createdAt || a.seq - b.seq);
+  const bySeq = new Map(blocks.filter((b) => b.kind === 'prompt').map((b) => [b.seq, b]));
+  const items = queued.flatMap((d) => {
+    const block = bySeq.get(d.seq);
+    // 时间线里还没有这条（事件还没到）：先不进这一摞，也不藏，等下一次刷新
+    if (!block) {
+      hidden.delete(d.seq);
+      return [];
+    }
+    return [{ id: d.id, seq: d.seq, text: typeof block.text === 'string' ? block.text : '', attachments: Array.isArray(block.attachments) ? block.attachments.length : 0 }];
+  });
+  return { items, hidden };
+}
+
+/** 从时间线里拿掉 `hidden` 里的 prompt 块；一个都没拿掉时返回原数组。 */
+export function withoutPrompts<B extends TimelineBlock>(blocks: readonly B[], hidden: ReadonlySet<number>): readonly B[] {
+  if (hidden.size === 0) return blocks;
+  const next = blocks.filter((block) => block.kind !== 'prompt' || !hidden.has(block.seq));
+  return next.length === blocks.length ? blocks : next;
+}
+
+/**
+ * 排队的消息送达后摆在哪（设计 01）：journal 里它记在上一轮还在跑的时候，按 seq 会插在上一轮回答的中间。
+ * 它在时间线里不再以排队气泡出现，送达后就应该从上一轮结束的地方开始：
+ * 按队列顺序，前一条送达的精确 ended（`endedSeqs[前一条.id]`）在它之后时，把它挪到那条 ended 之后。
+ * 只挪已经发出去的（sending / delivered）；没有精确 ended 的老数据不动。
+ */
+export function placeAfterTurns<B extends TimelineBlock>(
+  blocks: readonly B[],
+  deliveries: Iterable<StackDelivery>,
+  endedSeqs: Readonly<Record<string, number>> | undefined
+): readonly B[] {
+  if (!endedSeqs) return blocks;
+  const order = [...deliveries].filter((d) => d.state !== 'cancelled').sort((a, b) => a.createdAt - b.createdAt || a.seq - b.seq);
+  let next: B[] | null = null;
+  for (let index = 1; index < order.length; index++) {
+    const current = order[index]!;
+    const endSeq = endedSeqs[order[index - 1]!.id];
+    if (endSeq === undefined || endSeq <= current.seq || (current.state !== 'sending' && current.state !== 'delivered')) continue;
+    const list: B[] = next ?? [...blocks];
+    const from = list.findIndex((block) => block.kind === 'prompt' && block.seq === current.seq);
+    if (from < 0) continue;
+    const [prompt] = list.splice(from, 1);
+    let to = list.length;
+    for (let at = 0; at < list.length; at++) {
+      if (list[at]!.seq > endSeq) { to = at; break; }
+    }
+    list.splice(to, 0, prompt!);
+    next = list;
+  }
+  return next ?? blocks;
+}

@@ -1,4 +1,4 @@
-import type { DeliveryDto, PreviewLinkDto, SessionDto } from '@agent-hub/contract';
+import type { DeliveryDto, ModelSwitchReply, ModelSwitchRequest, ModelSwitchStatus, PreviewLinkDto, SessionDto } from '@agent-hub/contract';
 import { call, post, RequestFailed, sq } from './http.ts';
 import type { PreviewDiagnostic, PreviewWorkflow, PreviewWorkflowTarget } from './preview-types.ts';
 
@@ -15,14 +15,10 @@ export const sessionStartupApi = {
   get: (sessionId: string) => call<SessionStartupDto>(`${sq(sessionId)}/startup`, { cache: 'no-store' })
 };
 
-export type ModelSwitchUnavailableReason = 'worker_offline' | 'worker_upgrade_required' | 'runtime_starting' | 'runtime_unverified' | 'original_model_missing' | 'original_model_mismatch' | 'original_session_unverified' | 'workspace_unverified' | 'runtime_busy';
-export type ModelSwitchStatus =
-  | { readonly state: 'unavailable'; readonly reason?: ModelSwitchUnavailableReason; readonly target?: string }
-  | { readonly state: 'available' | 'verification_required' | 'restarting' | 'unknown'; readonly target?: string };
+export type { ModelSwitchUnavailableReason, ModelSwitchStatus } from '@agent-hub/contract';
 export const modelSwitchApi = {
   get: (sessionId: string) => call<ModelSwitchStatus>(`${sq(sessionId)}/model-switch`, { cache: 'no-store' }),
-  set: (sessionId: string, body: { model: string } | { restore: true } | { verify: true; expectedModel: string }) =>
-    post<ModelSwitchStatus | { readonly state: 'applied' }>(`${sq(sessionId)}/model-switch`, body)
+  set: (sessionId: string, body: ModelSwitchRequest) => post<ModelSwitchReply>(`${sq(sessionId)}/model-switch`, body)
 };
 
 /** 会话详情里的「谁做了什么」。 */
@@ -235,7 +231,11 @@ export const rewindApi = {
 export const deliveryApi = {
   list: (sessionId: string) => call<DeliveryDto[]>(`${sq(sessionId)}/deliveries`),
   retry: (sessionId: string, id: string) => post<{ ok: true }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/retry`, {}),
-  cancel: (sessionId: string, id: string) => post<{ ok: true }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/cancel`, {})
+  cancel: (sessionId: string, id: string) => post<{ ok: true }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/cancel`, {}),
+  /** 原位改一条还在排队的消息；已经发出去返回 409。 */
+  edit: (sessionId: string, id: string, text: string) => post<{ ok: true; deliveryId: string; seq: number }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/edit`, { text }),
+  /** 排队队首「中断并发送」：中断正在跑的一轮，收尾后先发这条。 */
+  promote: (sessionId: string, id: string) => post<{ ok: true; interrupted: boolean }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/promote`, { interrupt: true })
 };
 
 /** 任务来历（ADR 0031 D3）。 */

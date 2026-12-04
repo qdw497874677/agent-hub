@@ -8,6 +8,7 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./model-source": "./src/model-source.ts",
     "./testing": {
       "types": "./src/testing/in-memory.ts",
       "default": "./src/testing/in-memory.ts"

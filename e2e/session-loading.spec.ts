@@ -287,7 +287,7 @@ for (const width of [1280, 390]) {
       await expect.poll(async () => Number(await page.locator('html').getAttribute('data-live-stream-opens'))).toBeGreaterThan(opens);
       await expect(streamStatus).toHaveCount(0);
       await expect(sync).toHaveAttribute('data-state', 'syncing');
-      await expect(composer).toHaveValue('回执期间写的草稿');
+      await expectDraft(composer, '回执期间写的草稿');
       manualGate.release();
       await expect(sync).toHaveCount(0);
       await expect(log.getByText(missedText, { exact: true })).toHaveCount(1);
