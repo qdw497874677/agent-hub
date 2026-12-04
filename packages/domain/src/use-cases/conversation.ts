@@ -10,7 +10,8 @@ import type { SessionId } from '../ids.ts';
 import { asSessionId } from '../ids.ts';
 import type { DomainError } from '../errors.ts';
 import type { Delivery } from '../delivery.ts';
-import { forbidden, invalid, notFound, unavailable } from '../errors.ts';
+import { conflict, forbidden, invalid, notFound, unavailable } from '../errors.ts';
+import type { TurnModelSelection } from '../turn-model.ts';
 import { promptOpening } from '../messaging.ts';
 import type { AttachmentInput, PromptPart, StoredAttachment } from '../attachment.ts';
 import { attachmentPath, base64Bytes, validateAttachments } from '../attachment.ts';
@@ -49,6 +50,9 @@ export interface PromptCommand {
   readonly handoff?: HandoffStats;
   /** 客户端生成的幂等键：同一 (sessionId, clientMessageId) 重试只会落一条 prompt。 */
   readonly clientMessageId?: string;
+  /** Set only by authenticated HTTP ingress, never request JSON. */
+  readonly humanIdentity?: { readonly actorId: string; readonly loginId: string };
+  readonly modelSelection?: TurnModelSelection;
 }
 
 /**
@@ -159,13 +163,16 @@ async function peerBriefingFor(
 type PromptSessionDeps = Pick<Deps,'botDirect'> & Pick<
   Deps,
   'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workspaceGroups' | 'bots'
-> & Partial<Pick<Deps, 'workLog' | 'memoryGuidance' | 'sessionInstructions' | 'deliveries' | 'links' | 'peerBriefing' | 'branchAttempts' | 'agentHandoffs' | 'plannedWorktreeGuard' | 'modelResumes'>>;
+> & Partial<Pick<Deps, 'workLog' | 'memoryGuidance' | 'sessionInstructions' | 'deliveries' | 'links' | 'peerBriefing' | 'branchAttempts' | 'agentHandoffs' | 'plannedWorktreeGuard' | 'modelResumes' | 'humanPrompts' | 'turnModels'>>;
 
 export async function promptSessionUseCase(
   deps: PromptSessionDeps,
   command: PromptCommand,
   admission?: (input: { event: Extract<SessionEvent, { kind: 'prompt' }>; payload: Delivery['payload']; now: number }) => Promise<Result<{ ack: PromptAck; publishedSession: Session | null; publishedEvent?: Extract<SessionEvent, { kind: 'prompt' }> }, DomainError>>
 ): Promise<Result<PromptAck, DomainError>> {
+  const deliveryDeps = deps;
+  if (command.modelSelection && (!command.humanIdentity || !deps.humanPrompts || !deps.turnModels || !deps.deliveries)) return err(unavailable('模型选择暂不可用'));
+  if (command.humanIdentity && command.clientMessageId?.startsWith('diff-review:')) return err(invalid('clientMessageId 使用了保留前缀'));
   if (deps.botDirect?.isBound(command.sessionId)) return err(forbidden('请通过本人获准的 Bot 项目会话发送'));
   if (command.messageOrigin !== undefined && typeof command.messageBody !== 'string') return err(invalid('消息正文缺失'));
   // Reserved for internally admitted reviews; public prompt IDs cannot impersonate them.
@@ -173,7 +180,14 @@ export async function promptSessionUseCase(
   const sessionId = asSessionId(command.sessionId);
   const session = await deps.sessions.byId(sessionId);
   if (!session) return err(notFound('会话不存在'));
-  const ingress = await admitHandoffIngress(deps, sessionId, command.clientMessageId);
+  if (command.modelSelection) {
+    if (session.agentId !== 'opencode' || command.modelSelection.agentId !== session.agentId || session.botId || !deps.turnModels?.admit) return err(conflict('当前会话不支持逐条模型选择'));
+    try { if (!await deps.turnModels.admit(session)) return err(conflict('当前会话不支持逐条模型选择')); }
+    catch { return err(unavailable('无法确认会话是否支持逐条模型选择')); }
+  }
+  const fingerprint = JSON.stringify({ text: command.text, attachments: (command.attachments ?? []).map((a) => a.kind === 'mention' ? [a.kind, a.path] : [a.kind, a.name, a.mimeType, a.data]), modelSelection: command.modelSelection ? [command.modelSelection.agentId, command.modelSelection.model] : null });
+  const ingressDeps = command.humanIdentity && deps.turnModels?.allowIngress(sessionId) ? { ...deps, modelResumes: undefined } : deps;
+  const ingress = await admitHandoffIngress(ingressDeps, sessionId, command.clientMessageId);
   if (!ingress.ok) return ingress;
   if (admission && !deps.deliveries) return err(unavailable('送达队列不可用，暂时不能继续'));
   if (!deps.deliveries) {
@@ -184,15 +198,42 @@ export async function promptSessionUseCase(
 
   // 幂等（§5.3）：客户端超时重试用同一个 clientMessageId。已经收过就只回执，
   // 不再写 journal、不再派发；没带 id 的老调用方行为完全不变。
-  if (!admission && command.clientMessageId !== undefined) {
+  if (!admission && (!command.humanIdentity || !deps.humanPrompts) && command.clientMessageId !== undefined) {
+    if (await deps.humanPrompts?.hasReceipt(sessionId, command.clientMessageId)) return err(conflict('消息编号已被其他请求使用'));
     const hit = findClientMessage(await deps.sessions.tail(sessionId, CLIENT_MESSAGE_WINDOW), command.clientMessageId);
     if (hit) {
       return ok({ seq: hit.seq, deliveryId: await deliveryIdOf(deps, sessionId, hit.seq), state: 'queued', turn: session.turn });
     }
   }
+  if (!admission && command.humanIdentity && deps.humanPrompts && command.clientMessageId !== undefined) {
+    const prior = await deps.humanPrompts.lookup(sessionId, command.clientMessageId, command.humanIdentity.actorId, fingerprint);
+    if (prior.kind === 'conflict') return err(conflict('消息编号已被其他请求使用'));
+    if (prior.kind === 'replay') return ok(prior.ack);
+  }
 
-  const admitted = await admitBranchSession(deps, sessionId);
+  const admitted = await admitBranchSession(ingressDeps, sessionId);
   if (!admitted.ok) return admitted;
+  if (command.humanIdentity && deps.humanPrompts && deps.deliveries && !admission) {
+    const identity = command.humanIdentity;
+    const store = deps.humanPrompts;
+    const deliveries = deps.deliveries;
+    let admittedDelivery: Delivery | undefined;
+    const replay = command.clientMessageId === undefined ? undefined : async () => {
+      const prior = await store.lookup(sessionId, command.clientMessageId!, identity.actorId, fingerprint);
+      return prior.kind === 'missing' ? null : prior.kind === 'conflict' ? err(conflict('消息编号已被其他请求使用')) : ok(prior.ack);
+    };
+    const result = await withActiveTask(deps, session.taskId, () => promptSessionAdmitted(deps, command, session, sessionId, async ({ event, payload, now }) => {
+      const body = { ...(payload as object), ...(command.modelSelection ? { modelSelection: command.modelSelection, modelActorId: identity.actorId, modelLoginId: identity.loginId } : {}) };
+      const stored = await store.admit({ sessionId, actorId: identity.actorId, clientMessageId: command.clientMessageId, fingerprint, event, payload: body, deliveryId: randomDeliveryId(), now });
+      if (stored.kind === 'conflict') return err(conflict('消息编号已被其他请求使用'));
+      if (stored.kind === 'replay') return ok({ ack: stored.ack, publishedSession: null });
+      if (stored.send) admittedDelivery = stored.delivery;
+      return ok({ ack: stored.ack, publishedSession: stored.session, publishedEvent: stored.event });
+    }, replay));
+    if (result.ok && admittedDelivery) void attemptDelivery({ ...deliveryDeps, deliveries }, admittedDelivery).catch(() => undefined);
+    return result;
+  }
+  if (command.modelSelection) return err(unavailable('模型选择暂不可用'));
   return withActiveTask(deps, session.taskId, () => promptSessionAdmitted(deps, command, session, sessionId, admission));
 }
 
@@ -201,16 +242,23 @@ async function promptSessionAdmitted(
   command: PromptCommand,
   session: Session,
   sessionId: SessionId,
-  admission?: (input: { event: Extract<SessionEvent, { kind: 'prompt' }>; payload: Delivery['payload']; now: number }) => Promise<Result<{ ack: PromptAck; publishedSession: Session | null; publishedEvent?: Extract<SessionEvent, { kind: 'prompt' }> }, DomainError>>
+  admission?: (input: { event: Extract<SessionEvent, { kind: 'prompt' }>; payload: Delivery['payload']; now: number }) => Promise<Result<{ ack: PromptAck; publishedSession: Session | null; publishedEvent?: Extract<SessionEvent, { kind: 'prompt' }> }, DomainError>>,
+  replay?: () => Promise<Result<PromptAck, DomainError> | null>
 ): Promise<Result<PromptAck, DomainError>> {
   const attachments = command.attachments ?? [];
   if (command.text.trim() === '' && attachments.length === 0) return err(invalid('消息不能为空'));
   if (admission) {
     return deps.queue.run(sessionId, async () => {
-      const ingress = await admitHandoffIngress(deps, sessionId, command.clientMessageId);
+      const ingressDeps = command.humanIdentity && deps.turnModels?.allowIngress(sessionId) ? { ...deps, modelResumes: undefined } : deps;
+      const ingress = await admitHandoffIngress(ingressDeps, sessionId, command.clientMessageId);
       if (!ingress.ok) return ingress;
+      const admitted = await admitBranchSession(ingressDeps, sessionId);
+      if (!admitted.ok) return admitted;
       const current = await deps.sessions.byId(sessionId);
       if (!current) return err(notFound('会话不存在'));
+      if (command.modelSelection && (current.agentId !== command.modelSelection.agentId || current.agentId !== 'opencode' || current.botId || !deps.turnModels?.admit || !await deps.turnModels.admit(current))) return err(conflict('当前会话不支持逐条模型选择'));
+      const previous = await replay?.();
+      if (previous) return previous;
       const prepared = await prepareAttachments(deps, current, attachments);
       if (!prepared.ok) return prepared;
       const { stored, parts } = prepared.value;
@@ -257,6 +305,8 @@ async function promptSessionAdmitted(
   const logged = await deps.queue.run(sessionId, async () => {
     const ingress = await admitHandoffIngress(deps, sessionId, command.clientMessageId);
     if (!ingress.ok) return ingress;
+    // A human admission may have won after the initial legacy replay lookup.
+    if (command.clientMessageId !== undefined && await deps.humanPrompts?.hasReceipt(sessionId, command.clientMessageId)) return err(conflict('消息编号已被其他请求使用'));
     // A queued prompt is not evidence that an interrupted in-flight turn is alive.
     // This exact query and the journal append share the session queue.
     const inFlight = await deps.deliveries?.inFlight(sessionId);

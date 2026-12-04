@@ -38,6 +38,7 @@ import { createSqliteContextSettings } from './context-settings.ts';
 import { createSqliteSessionBases } from './session-bases.ts';
 import { createSqliteCheckpoints, createSqliteTurnRefs } from './turn-checkpoints.ts';
 import { createSqliteDeliveries } from './deliveries.ts';
+import { createSqliteHumanPrompts } from './human-prompts.ts';
 import { createSqliteBranchAttempts, ensureBranchAttemptTable } from './branch-attempts.ts';
 import { createSqliteAgentHandoffs, ensureAgentHandoffTable } from './agent-handoffs.ts';
 import { createSqliteDiffReview } from './diff-review.ts';
@@ -99,6 +100,7 @@ export interface SqliteStore extends RepositorySet {
   readonly turnRefs: TurnRefStore;
   /** 送达队列（ADR 0031）。 */
   readonly deliveries: DeliveryQueue;
+  readonly humanPrompts: import('@agent-hub/domain').HumanPromptStore;
   readonly branchAttempts: import('@agent-hub/domain').BranchAttemptStore;
   readonly agentHandoffs: import('@agent-hub/domain').AgentHandoffStore;
   readonly diffReview: import('@agent-hub/domain').DiffReviewStore;
@@ -646,6 +648,7 @@ export function openSqliteStore(file: string): SqliteStore {
     checkpoints: createSqliteCheckpoints(db),
     turnRefs: createSqliteTurnRefs(db),
     deliveries,
+    humanPrompts: createSqliteHumanPrompts(db),
     branchAttempts: createSqliteBranchAttempts(db, saveSession),
     agentHandoffs: createSqliteAgentHandoffs(db, saveSession),
     diffReview: createSqliteDiffReview(db),

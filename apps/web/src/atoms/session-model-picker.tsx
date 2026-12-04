@@ -1,3 +1,4 @@
+import { pickerModelDisplay } from './model-choice.ts';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Popover as BasePopover } from '@base-ui/react/popover';
 import { coarsePointer } from '../shell/device.ts';
@@ -30,6 +31,8 @@ export interface SessionModelScope {
 export interface SessionModelPickerProps {
   readonly current: SessionModelScope;
   readonly currentModel: string;
+  /** Draft intent, never a runtime observation. Empty string follows the session model. */
+  readonly draftModel?: string;
   readonly freshness: { readonly agent: boolean; readonly model: boolean };
   readonly onOpenChange?: (open: boolean) => void;
   readonly next?: { readonly text: string; readonly target: string };
@@ -42,7 +45,6 @@ export interface SessionModelPickerProps {
 }
 
 const FOCUS = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring';
-const UNKNOWN = '当前模型未确认';
 
 type Panel = typeof import('./session-model-picker-panel.tsx');
 let loadedPanel: Panel | undefined;
@@ -81,7 +83,7 @@ function fallbackFocus(scope?: Element | null) {
     .find(visible);
 }
 
-export function SessionModelPicker({ current, currentModel, freshness, onOpenChange, next, alternatives, catalogNotice, pending, className = '', disabled, onOpen }: SessionModelPickerProps) {
+export function SessionModelPicker({ current, currentModel, draftModel, freshness, onOpenChange, next, alternatives, catalogNotice, pending, className = '', disabled, onOpen }: SessionModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [touch, setTouch] = useState(false);
   const [module, setModule] = useState(loadedPanel);
@@ -94,9 +96,7 @@ export function SessionModelPicker({ current, currentModel, freshness, onOpenCha
   const origin = useRef<Element | null>(null);
   const anchorVisible = useRef(true);
   const selection = useRef<SessionModelRow | null>(null);
-  const title = current.rows.find((row) => row.id === currentModel)?.label ?? currentModel;
-  const short = title.slice(title.lastIndexOf('/') + 1) || UNKNOWN;
-  const modelStatus = title ? (freshness.model ? '当前模型' : '最近报告的模型，当前未确认') : UNKNOWN;
+  const { title, short, status: modelStatus } = pickerModelDisplay(currentModel, draftModel, (model) => current.rows.find((row) => row.id === model)?.label ?? model, freshness.model);
   const agentStatus = freshness.agent ? '会话 Agent，运行中' : '会话 Agent';
   const Body = module?.PickerPanel;
   const Content = module?.PopoverContent;
@@ -192,7 +192,7 @@ export function SessionModelPicker({ current, currentModel, freshness, onOpenCha
       onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
       <span className="flex shrink-0"><SessionAgentMark agentId={current.id} size={14} /></span>
       <span className={`min-w-0 flex-1 truncate ${loadFailed ? 'text-warning' : ''}`}>{loadFailed ? '未载入' : short}</span>
-      {!freshness.model && title ? <span className="shrink-0 text-tertiary">上次</span> : null}
+      {draftModel === undefined && !freshness.model && title ? <span className="shrink-0 text-tertiary">上次</span> : null}
       {pending ? <span title="正在切换" className="shrink-0 text-warning"><Icon name="activity" size={13} /></span> : null}
       {loadFailed ? <Icon name="warning" size={12} className="shrink-0 text-warning" />
         : loading ? <Icon name="activity" size={12} className="shrink-0 text-secondary" />
@@ -209,7 +209,7 @@ export function SessionModelPicker({ current, currentModel, freshness, onOpenCha
         finalFocus={() => anchorVisible.current && visible(trigger.current) ? true : fallbackFocus(origin.current)}
         className="grid w-[min(410px,calc(100vw-16px),var(--available-width))] grid-cols-[50px_minmax(0,1fr)] overflow-hidden"
         onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
-        <Body key={current.id} current={current} currentModel={currentModel} freshness={freshness} next={next}
+        <Body key={current.id} current={current} currentModel={currentModel} draftModel={draftModel} freshness={freshness} next={next}
           alternatives={alternatives} catalogNotice={catalogNotice} search={search}
           close={() => setOpen(false)} select={(row) => {
             if (selection.current) return;

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { AttachmentInputDto, CanvasDto, ProjectDto, PromptAckDto, SessionDto, TaskDto } from './api.ts';
+import type { ModelSelection } from './api/sessions.ts';
 import { api, RequestFailed } from './api.ts';
 import { projectKeys } from './query-keys.ts';
 import { matchingBotContainer } from './bot-container.ts';
@@ -172,7 +173,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
   const [newModelSession, setNewModelSession] = useState<{ projectId: string; source: SessionDto; model: string } | null>(null);
   const [taskDetail, setTaskDetail] = useState<string | null>(null);
   const [search, setSearch] = useState(false);
-  const { drafts, setDrafts } = useWorkbenchDrafts();
+  const { drafts, setDrafts, store } = useWorkbenchDrafts();
   // 跳到某个节点：nonce 让「同一条命中点第二次」也能重新居中。
   const [focus, setFocus] = useState<{ id: string; nonce: number } | null>(null);
   // 侧栏菜单「在画布中展开」：切到画布后由画布自己开窗口（窗口状态在画布里）。
@@ -296,9 +297,10 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
       sessionId: string,
       text: string,
       clientMessageId: string,
-      attachments: readonly AttachmentInputDto[] = []
+      attachments: readonly AttachmentInputDto[] = [],
+      modelSelection?: ModelSelection
     ): Promise<PromptAckDto> => {
-      const ack = await api.prompt(sessionId, text, [...attachments], clientMessageId);
+      const ack = await api.prompt(sessionId, text, [...attachments], clientMessageId, modelSelection);
       refresh();
       return ack;
     },
@@ -987,9 +989,13 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
         <CoordinatorDialog
           canvas={canvas.data}
           onClose={() => setNewCoordinator(false)}
-          onStarted={(session) => {
+          onStarted={(session, created, selection) => {
             // 开好（或早就开过）就直接进去：开它就是为了说话。
             setNewCoordinator(false);
+            if (created && selection && session.agentId === selection.agentId && !store.getEntry(session.id).modelSelection) {
+              store.setModelSelection(session.id, selection);
+            }
+            retainCreatedSession(session);
             openSession(session.id);
           }}
         />
@@ -1005,6 +1011,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
           onDerived={(session) => {
             // 刚开的会话直接进对话：开它就是为了说话。
             setDeriveFor(null);
+            retainCreatedSession(session);
             if (workdirDerive && view === 'workdir' && session.workspaceId === workdirDerive.id && !session.groupId) { setWorkdirOpenSession(session.id); setWorkdirDerive(null); } else { setWorkdirDerive(null); openSession(session.id); }
           }}
         />

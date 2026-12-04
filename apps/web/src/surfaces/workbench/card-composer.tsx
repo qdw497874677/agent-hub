@@ -1,5 +1,6 @@
+import { promptModelSelection, switchBlocksPrompt } from '../../atoms/model-choice.ts';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { AttachmentInputDto, SessionDto } from '../../shell/api.ts';
+import type { AttachmentInputDto, ModelSelection, SessionDto } from '../../shell/api.ts';
 import { useOfflineNotice } from '../../shell/workers.tsx';
 import { ActionDot, OfflineNotice } from '../../atoms/composer-parts.tsx';
 import { composerKeyAction, currentPlatform, sendKeyHint } from '../../atoms/composer-keys.ts';
@@ -33,7 +34,7 @@ export function CardComposer({
   readonly projectId: string;
   readonly draft: string;
   readonly onDraftChange: (text: string) => void;
-  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>;
+  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[], modelSelection?: ModelSelection) => Promise<boolean | 'unknown'>;
   /**
    * ⌘/Ctrl+Shift+Enter：这一句照样发，发成功后宿主在同一张画布上再开一张卡。
    * 不传就退回普通发送（和专注对话那边同一条规矩）。
@@ -79,10 +80,11 @@ export function CardComposer({
   const offline = useOfflineNotice(session.workerId);
   const modelSwitch = useModelSwitch(session.id, session.agentId, projectId);
   const [{ sendKey }] = useDisplaySettings();
-  const canSend = (filled || entry.items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked;
+  const switchBlocksSend = switchBlocksPrompt(session.agentId, modelSwitch.blocked, modelSwitch.state, entry.modelSelection);
+  const canSend = (filled || entry.items.length > 0) && !busy && !entry.pending && !switchBlocksSend;
 
   async function send(derive = false): Promise<void> {
-    if (busy || modelSwitch.blocked) return;
+    if (busy || switchBlocksSend) return;
     const originHash = window.location.hash;
     const originRouteVersion = routeVersion.current;
     const claim = store.claim(session.id);
@@ -92,7 +94,7 @@ export function CardComposer({
     let sent = false;
     let consumed = false;
     try {
-      const result = await onSend(claim.text.trim(), claim.items.map(toInput));
+      const result = await onSend(claim.text.trim(), claim.items.map(toInput), promptModelSelection(session.agentId, claim.modelSelection));
       sent = result === true;
       consumed = result === 'unknown';
     } finally {

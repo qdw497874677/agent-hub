@@ -1,3 +1,5 @@
+import type { ModelSelection } from '../shell/api/model-selection.ts';
+export type { ModelSelection } from '../shell/api/model-selection.ts';
 import { createContext, useContext, useSyncExternalStore } from 'react';
 
 /**
@@ -57,4 +59,28 @@ export const ComposerInlineContext = createContext<ComposerInline | null>(null);
 
 export function useComposerInline(): ComposerInline | null {
   return useContext(ComposerInlineContext);
+}
+
+/** Only OpenCode's composer opts into per-prompt selection. */
+export function promptModelSelection(agentId: string, selected?: ModelSelection): ModelSelection | undefined {
+  return agentId === 'opencode' && selected?.agentId === agentId && selected.model ? { ...selected } : undefined;
+}
+
+/** A failed eligibility read alone is not an active disruptive switch. */
+export function switchBlocksPrompt(agentId: string, blocked: boolean, state?: { readonly state: string; readonly target?: string; readonly original?: string; readonly durableUnknown?: boolean; readonly writing?: boolean; readonly deliveryOwned?: true }, selection?: ModelSelection): boolean {
+  if (agentId !== 'opencode') return blocked;
+  // Only the Hub can establish ownership; a target or transition alone is not proof.
+  if (blocked && state?.deliveryOwned === true && !state.writing && !state.durableUnknown && (state.state === 'switching' || state.state === 'restarting') && promptModelSelection(agentId, selection)) return false;
+  return blocked && !!state && (state.state === 'restarting' || state.state === 'switching' || !!state.target || !!state.original || state.durableUnknown === true || state.writing === true);
+}
+
+/** A draft choice is intent, not a runtime observation. */
+export function pickerModelDisplay(currentModel: string, draftModel: string | undefined, label: (model: string) => string, confirmed: boolean) {
+  const model = draftModel === undefined ? currentModel : draftModel;
+  const title = model ? label(model) : '';
+  return {
+    title,
+    short: title.slice(title.lastIndexOf('/') + 1) || (draftModel === undefined ? '当前模型未确认' : '沿用会话模型'),
+    status: draftModel !== undefined ? (title ? '已选模型（随消息发送）' : '沿用会话模型') : title ? (confirmed ? '当前模型' : '最近报告的模型，当前未确认') : '当前模型未确认'
+  };
 }

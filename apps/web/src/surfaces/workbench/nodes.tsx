@@ -1,4 +1,5 @@
 import { modelLabel } from '../../atoms/model-label.ts';
+import type { ModelSelection } from '../../shell/api/sessions.ts';
 import { AuthorTag } from '../../atoms/author.tsx';
 import { projectMessage } from '../../atoms/message-provenance.ts';
 import { ProvenanceView } from '../../atoms/message-provenance-view.tsx';
@@ -90,7 +91,8 @@ export type SessionNode = Node<
     onSend: (
       text: string,
       clientMessageId: string,
-      attachments?: readonly AttachmentInputDto[]
+      attachments?: readonly AttachmentInputDto[],
+      modelSelection?: ModelSelection
     ) => Promise<PromptAckDto>;
     /** 发完这一句之后，在同一张画布上再开一张卡（沿用「新建会话」那条路，不另写一套派生）。没有归属任务的会话不提供这条动作。 */
     onSendAndNew?: () => void;
@@ -341,7 +343,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
   const delivery = usePromptDelivery({
     sessionId: session.id,
     blocks,
-    send: (text, attachments, clientMessageId) => onSend(text, clientMessageId, attachments)
+    send: (text, attachments, clientMessageId, modelSelection) => onSend(text, clientMessageId, attachments, modelSelection)
   });
   // 卡片仅在有本地待回显消息时核对启动状态；未知机器不能推断成离线。
   const startupQuery = useQuery({
@@ -379,11 +381,11 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
   const showCardWork = data.online !== false && worker?.state !== 'offline' && turnHintPlacement(cardHint, approvalPending,
     cardLastDelivery?.state === 'sending' && (newestPending === undefined || newestPending.seq === lastPrompt)) === 'after-prompt';
 
-  async function send(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean | 'unknown'> {
+  async function send(text: string, attachments: readonly AttachmentInputDto[], modelSelection?: ModelSelection): Promise<boolean | 'unknown'> {
     setBusy(true);
     setError(null);
     try {
-      const ack = await delivery.deliver(text, attachments);
+      const ack = await delivery.deliver(text, attachments, modelSelection);
       return ack ? true : 'unknown';
     } catch (failure) {
       setError((failure as Error).message);

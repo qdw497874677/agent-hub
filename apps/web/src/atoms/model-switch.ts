@@ -23,6 +23,11 @@ export function useModelSwitch(sessionId: string, agentId: string, projectId: st
       if (previous?.writing || previous?.eligibilityChecking || previous?.state === 'unknown') return previous;
       try {
         const status = await modelSwitchApi.get(sessionId);
+        // A delivery-owned operation is observed, not a manual write by this
+        // client. Never synthesize a receipt or a manual timeout for it.
+        if (('deliveryOwned' in status && status.deliveryOwned) || (previous && 'deliveryOwned' in previous && previous.deliveryOwned)) {
+          return { ...status, mode: status.state === 'switching' ? 'hot' : 'mode' in status ? status.mode : undefined, durableUnknown: restoreOffered(status, previous?.mode) };
+        }
         if (previous?.state !== 'restarting' && previous?.state !== 'switching') return { ...status, mode: status.state === 'switching' ? 'hot' : 'mode' in status ? status.mode : undefined, durableUnknown: restoreOffered(status, previous?.mode) };
         if (status.state === 'available') {
           if (previous.state === 'switching' && !previous.receipt) return { state: 'unknown', target: previous.target, original: previous.original, mode: previous.mode, error: '未收到切换回执，请重新查看状态' };
@@ -138,7 +143,7 @@ export function useModelSwitch(sessionId: string, agentId: string, projectId: st
       else if (result.state === 'verification_required' || result.state === 'unavailable') write({ state: 'unknown', target, original, mode: next.mode, error: '操作结果未确认，请重新查看状态' });
       else write({ ...result, target: result.target ?? target, original, mode: next.mode, durableUnknown: restoreOffered(result, next.mode) });
     } catch (error) {
-      if (hot && error instanceof RequestFailed && hotRequestDenied(error.status) && previous.state === 'available') { write({ ...previous, hotModels: undefined, error: error.message, rejected: true }); return; }
+      if (error instanceof RequestFailed && hotRequestDenied(error.status) && previous.state === 'available') { write({ ...previous, ...(hot ? { hotModels: undefined } : {}), error: error.message, rejected: true }); return; }
       write({ ...next, state: 'unknown', writing: false, error: (error as Error).message });
     }
   }

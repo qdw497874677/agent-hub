@@ -1,4 +1,5 @@
 import type { AttachmentInputDto } from '@agent-hub/contract';
+import type { ModelSelection } from '../shell/api/model-selection.ts';
 
 /**
  * 还没写进对话记录的那条消息：本地先画气泡，等 journal 回显再让位。
@@ -20,6 +21,7 @@ export interface PendingPrompt {
   readonly text: string;
   /** 重试时原样再带上（服务端幂等，第二次会被忽略）。 */
   readonly attachments: readonly AttachmentInputDto[];
+  readonly modelSelection?: ModelSelection;
   readonly state: PendingPromptState;
   /** 服务端回执里的 journal 位置；sending / unknown 时没有。 */
   readonly seq?: number;
@@ -29,6 +31,16 @@ export interface PendingPrompt {
   readonly recovered?: boolean;
   /** The journal confirmed this identity; wait for the transcript to catch up. */
   readonly checkedFound?: boolean;
+}
+
+/** Freeze one request's identity and intent before anything can change the composer draft. */
+export function pendingRequest(id: string, text: string, attachments: readonly AttachmentInputDto[], modelSelection: ModelSelection | undefined, sentAt: number): PendingPrompt {
+  return { id, text, attachments: [...attachments], ...(modelSelection ? { modelSelection: { ...modelSelection } } : {}), state: 'sending', sentAt };
+}
+
+/** The exact same payload and id are used for an explicit retry. */
+export function pendingRequestArgs(prompt: PendingPrompt): [string, readonly AttachmentInputDto[], string, ModelSelection | undefined] {
+  return [prompt.text, prompt.attachments, prompt.id, prompt.modelSelection];
 }
 
 /** 回执等这么久还没来，送达结果仍未知。 */

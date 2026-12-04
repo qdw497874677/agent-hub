@@ -30,3 +30,26 @@ test('按会话记账，互不影响', () => {
   assert.equal(deferredModel('s2')?.model, 'b');
   setDeferredModel('s2', null);
 });
+
+test('OpenCode draft is intent rather than a current-model observation', async () => {
+  const { pickerModelDisplay, promptModelSelection, switchBlocksPrompt } = await import('./model-choice.ts');
+  assert.deepEqual(pickerModelDisplay('old/model', '', (v) => v, true), { title: '', short: '沿用会话模型', status: '沿用会话模型' });
+  assert.deepEqual(pickerModelDisplay('old/model', 'new/model', (v) => v, true), { title: 'new/model', short: 'model', status: '已选模型（随消息发送）' });
+  assert.equal(pickerModelDisplay('old/model', undefined, (v) => v, true).status, '当前模型');
+  assert.deepEqual(promptModelSelection('opencode', { agentId: 'opencode', model: 'new/model' }), { agentId: 'opencode', model: 'new/model' });
+  assert.equal(promptModelSelection('other', { agentId: 'opencode', model: 'new/model' }), undefined);
+  assert.equal(promptModelSelection('opencode', { agentId: 'other', model: 'new/model' }), undefined);
+  assert.equal(promptModelSelection('opencode', undefined), undefined);
+  assert.equal(switchBlocksPrompt('opencode', true, undefined), false);
+  assert.equal(switchBlocksPrompt('opencode', true, { state: 'unknown' }), false);
+  assert.equal(switchBlocksPrompt('opencode', true, { state: 'unknown', target: 'x' }), true);
+  assert.equal(switchBlocksPrompt('opencode', true, { state: 'restarting' }), true);
+  const selected = { agentId: 'opencode', model: 'provider/B' };
+  assert.equal(switchBlocksPrompt('opencode', true, { state: 'switching', target: 'provider/A' }, selected), true);
+  assert.equal(switchBlocksPrompt('opencode', true, { state: 'switching', target: 'provider/A', deliveryOwned: true }, selected), false);
+  assert.equal(switchBlocksPrompt('opencode', true, { state: 'restarting', deliveryOwned: true }, selected), false);
+  assert.equal(switchBlocksPrompt('opencode', true, { state: 'restarting', deliveryOwned: true, writing: true }, selected), true);
+  assert.equal(switchBlocksPrompt('opencode', true, { state: 'unknown', target: 'provider/A', deliveryOwned: true }, selected), true);
+  assert.equal(switchBlocksPrompt('opencode', true, { state: 'switching', deliveryOwned: true }), true);
+  assert.equal(switchBlocksPrompt('other', true, undefined), true);
+});

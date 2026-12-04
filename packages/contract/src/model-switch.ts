@@ -18,6 +18,6 @@ export type ModelSwitchUnavailableReason = 'worker_offline' | 'worker_upgrade_re
 export type ModelSwitchStatus =
   | { readonly state: 'unavailable'; readonly reason?: ModelSwitchUnavailableReason; readonly target?: string }
   | { readonly state: 'available'; readonly target?: string; readonly hotModels?: readonly string[]; readonly hotSource?: string }
-  | { readonly state: 'verification_required' | 'restarting' | 'switching' | 'unknown'; readonly target?: string; readonly mode?: 'hot'; readonly restoreAllowed?: boolean };
+  | { readonly state: 'verification_required' | 'restarting' | 'switching' | 'unknown'; readonly target?: string; readonly mode?: 'hot'; readonly restoreAllowed?: boolean; readonly deliveryOwned?: true };
 
 export type ModelSwitchReply = ModelSwitchStatus | { readonly state: 'applied'; readonly target: string };

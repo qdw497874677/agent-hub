@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from 'react';
-import type { AttachmentInputDto, CapabilityDto, SessionDto } from '../shell/api.ts';
+import type { AttachmentInputDto, CapabilityDto, ModelSelection, SessionDto } from '../shell/api.ts';
 import { api } from '../shell/api.ts';
 import { checkAdd, filterCommands, formatBytes, mentionDraft, toInput, triggerAt, type SlashCommand } from './attachments.ts';
 import { readDraft } from './commands.ts';
@@ -15,7 +15,7 @@ import { useDisplaySettings } from './display-preferences.tsx';
 import { useWorkbenchDraft } from './workbench-drafts.tsx';
 import { useModelSwitch } from './model-switch.ts';
 import { useQueryClient } from '@tanstack/react-query';
-import { ComposerInlineContext, deferredModel, setDeferredModel, useDeferredModel, type DeferredModel } from './model-choice.ts';
+import { ComposerInlineContext, promptModelSelection, switchBlocksPrompt, deferredModel, setDeferredModel, useDeferredModel, type DeferredModel } from './model-choice.ts';
 
 
 interface Props {
@@ -24,7 +24,7 @@ interface Props {
   readonly draft: string;
   readonly onDraftChange: (text: string) => void;
   /** 返回 false 表示没发出去：输入框和附件都原样留着，别让人重写一遍。 */
-  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>;
+  readonly onSend: (text: string, attachments: readonly AttachmentInputDto[], modelSelection?: ModelSelection) => Promise<boolean | 'unknown'>;
   /**
    * 「发送并新建会话」（⌘/Ctrl+Shift+Enter）：草稿先照常走 onSend 发出去，发成功了才调它。
    * 宿主不传就退回普通发送，并在输入框下面说一句——手势只对硬件键盘有意义，不额外出按钮。
@@ -43,6 +43,7 @@ interface Props {
   /** agent 自己报上来的可调项（模型、思考强度、模式…），原样渲染。 */
   readonly onChangeOption: (optionId: string, value: string | boolean) => void | Promise<unknown>;
   readonly handoffConflict?: string;
+  readonly disableModelSelection?: boolean;
   /** 这个 agent 收不收附件：denied 时按钮灰掉并说原因，limited 时提示怎么降级。 */
   readonly capability: CapabilityDto;
   /** `/` 命令面板里能选的动作。 */
@@ -88,6 +89,7 @@ export function Composer({
   allowOfflineSend = false,
   onChangeOption,
   handoffConflict,
+  disableModelSelection = false,
   capability,
   commands,
   projectId,
@@ -234,13 +236,13 @@ export function Composer({
   const offline = useOfflineNotice(session.workerId);
   const modelSwitch = useModelSwitch(session.id, session.agentId, projectId);
   const queryClient = useQueryClient();
-  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
   const deferred = useDeferredModel(session.id);
+  const [slot, setSlot] = useState<HTMLDivElement | null>(null);
   const inline = useMemo(() => ({ slot, running: awaiting }), [slot, awaiting]);
 
   // 本轮还在跑时选的同来源模型：这一轮结束就切，下一条消息用新模型。
   useEffect(() => {
-    if (awaiting || deferred?.kind !== 'option') return;
+    if (session.agentId === 'opencode' || awaiting || deferred?.kind !== 'option') return;
     setDeferredModel(session.id, null);
     void Promise.resolve(onChangeOption(deferred.optionId, deferred.model)).catch(() => undefined);
   }, [awaiting, deferred, session.id]);
@@ -265,7 +267,8 @@ export function Composer({
     if (!ok) setNotice('模型没有切换成功，消息未发送');
     return ok;
   }
-  const canSend = (filled || items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked && (allowOfflineSend || offline === null);
+  const switchBlocksSend = switchBlocksPrompt(session.agentId, modelSwitch.blocked, modelSwitch.state, disableModelSelection ? undefined : entry.modelSelection);
+  const canSend = (filled || items.length > 0) && !busy && !entry.pending && !switchBlocksSend && (allowOfflineSend || offline === null);
 
   /**
    * `@` / `/` 只看光标所在这一段里光标前的字（和原来 textarea 的「光标前」同一条规则）；
@@ -366,9 +369,9 @@ export function Composer({
   }
 
   /** 发出去的那一下：清空输入框与附件；没发出去就原样还回去。 */
-  async function dispatch(action: (text: string, attachments: readonly AttachmentInputDto[]) => Promise<boolean | 'unknown'>): Promise<boolean> {
-    if (busy || modelSwitch.blocked || (!allowOfflineSend && offline !== null)) return false;
-    const pendingModel = deferredModel(session.id);
+  async function dispatch(action: (text: string, attachments: readonly AttachmentInputDto[], modelSelection?: ModelSelection) => Promise<boolean | 'unknown'>): Promise<boolean> {
+    if (busy || switchBlocksSend || (!allowOfflineSend && offline !== null)) return false;
+    const pendingModel = session.agentId === 'opencode' ? undefined : deferredModel(session.id);
     if (pendingModel?.kind === 'restart') {
       if (pendingModel.applying || !(filled || items.length > 0)) return false;
       if (!(await applyRestart(pendingModel))) return false;
@@ -381,7 +384,7 @@ export function Composer({
     let sent = false;
     let consumed = false;
     try {
-      const result = await action(claim.text.trim(), claim.items.map(toInput));
+      const result = await action(claim.text.trim(), claim.items.map(toInput), disableModelSelection ? undefined : promptModelSelection(session.agentId, claim.modelSelection));
       if (result === 'unknown') {
         consumed = true;
         return false;
@@ -459,8 +462,8 @@ export function Composer({
       {error ? <p className="mb-1 text-meta text-rust">{error}</p> : null}
       {entry.recovery.length > 0 ? <p className="mb-1 text-meta text-rust">发送失败的草稿已保留。请先清空当前草稿，<button type="button" className="underline" onClick={() => store.recover(session.id)}>恢复旧草稿</button>（{entry.recovery.length}）</p> : null}
       <OfflineNotice text={offline} />
-      <OptionFeedbackNotice sessionId={session.id} options={session.optionSpec} savedModel={session.model} agentId={session.agentId} projectId={projectId} />
-      {deferred ? <DeferredModelBar choice={deferred}
+      <OptionFeedbackNotice sessionId={session.id} options={session.optionSpec} savedModel={session.model} agentId={session.agentId} projectId={projectId} disableModelSelection={disableModelSelection} />
+      {session.agentId !== 'opencode' && deferred ? <DeferredModelBar choice={deferred}
         onUndo={() => { setDeferredModel(session.id, null); area.current?.focus(); }}
         onNow={deferred.kind === 'restart' && !deferred.applying ? () => { void applyRestart(deferred); } : undefined} /> : null}
       <div ref={setSlot} data-testid="composer-inline" />
@@ -602,6 +605,7 @@ export function Composer({
               }}
             />
             <OptionControls
+              disableModelSelection={disableModelSelection}
               session={session}
               projectId={projectId}
               sessionId={session.id}
@@ -653,4 +657,3 @@ function DeferredModelBar({ choice, onUndo, onNow }: { readonly choice: Deferred
     {applying ? null : <button type="button" className={link} onClick={onUndo}>撤销</button>}
   </div>;
 }
-

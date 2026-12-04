@@ -87,6 +87,158 @@ async function world(overrides: Parameters<typeof inMemoryDeps>[0] = {}) {
 
 type World = Awaited<ReturnType<typeof world>>;
 
+test('human admission honors atomic send decision and does not attempt a follower', async () => {
+  const w = await world({ queue: serialQueue() });
+  const session = (await w.deps.sessions.byId(w.sid))!;
+  let queueRuns = 0;
+  const queue = serialQueue();
+  const deps = { ...w.deps, queue: { run: async <T>(id: string, fn: () => Promise<T>) => { queueRuns++; return queue.run(id, fn); } },
+    humanPrompts: {
+      hasReceipt: async () => false,
+      lookup: async () => ({ kind: 'missing' as const }),
+      admit: async (input: Parameters<import('../turn-model.ts').HumanPromptStore['admit']>[0]) => ({
+        kind: 'accepted' as const, ack: { seq: 1, turn: 1, deliveryId: input.deliveryId, state: 'queued' as const },
+        session: applyEvent(session, input.event, input.now), event: input.event,
+        delivery: { id: input.deliveryId, sessionId: input.sessionId, seq: 1, kind: 'prompt' as const, payload: input.payload, state: 'queued' as const, attempt: 0, nextAt: null, lastError: null, createdAt: input.now, updatedAt: input.now }, send: false
+      })
+    }
+  };
+  const result = await promptSessionUseCase(deps, { sessionId: w.sid, text: 'B', humanIdentity: { actorId: 'u', loginId: 'l' } });
+  assert.equal(result.ok, true);
+  await settle();
+  assert.equal(queueRuns, 1, 'follower admission must not enqueue attemptDelivery');
+});
+
+test('selected FIFO head waits, blocks without revival, and binds exact model generation', async () => {
+  const w = await world({ queue: serialQueue() });
+  w.online();
+  const session = (await w.deps.sessions.byId(w.sid))!;
+  await w.deps.sessions.save({ ...session, workerId: 'local', agentSessionRef: 'ref' });
+  let mode: 'waiting' | 'blocked' | 'ready' = 'waiting';
+  const prepared: string[] = [];
+  const commands: Extract<WorkerCommand, { kind: 'prompt' }>[] = [];
+  const deps = { ...w.deps, turnModels: {
+    allowIngress: () => false,
+    prepare: async (head: import('../turn-model.ts').TurnModelHead) => {
+      prepared.push(head.headId);
+      if (mode === 'waiting') return { status: 'waiting' as const };
+      if (mode === 'blocked') return { status: 'blocked' as const, reason: 'revoked' };
+      return { status: 'ready' as const, generation: 'start', agentSessionRef: 'ref' };
+    },
+    verify: async () => true
+  }, gateway: { ...w.deps.gateway,
+    sessionStartReadiness: (): SessionStartReadiness => ({ state: 'ready', startAttemptId: 'start' }),
+    supportsTurnReceipt: () => true,
+    supportsTurnModel: () => true,
+    dispatch: async (c: WorkerCommand) => { if (c.kind === 'prompt') commands.push(c); return ok(undefined); }
+  } };
+  deps.hosting.add(w.sid, 'local');
+  const row = (id: string, seq: number, model: string) => ({ id, sessionId: w.sid, seq, kind: 'prompt' as const, payload: { text: id, parts: [], modelSelection: { agentId: 'fake', model }, modelActorId: 'account', modelLoginId: 'login' }, state: 'queued' as const, attempt: 0, nextAt: 1000, lastError: null, createdAt: 1000, updatedAt: 1000 });
+  const a = row('a', 1, 'm1'), b = row('b', 2, 'm2');
+  await w.deliveries.save(a); await w.deliveries.save(b);
+  await attemptDelivery(deps, b);
+  assert.deepEqual(prepared, []);
+  await attemptDelivery(deps, a);
+  assert.deepEqual(prepared, ['a']);
+  mode = 'blocked'; await attemptDelivery(deps, a);
+  assert.equal((await w.deliveries.byId('a'))?.state, 'undelivered');
+  await w.deliveries.claimPrompt(row('c', 3, 'm2'));
+  assert.equal((await w.deliveries.byId('a'))?.state, 'undelivered');
+  await attemptDelivery(deps, b);
+  assert.equal(commands.length, 0);
+  mode = 'ready';
+  await retryDeliveryNow(deps, 'a');
+  assert.equal(commands.length, 1);
+  assert.deepEqual(commands[0]?.turnModel, { head: { sessionId: w.sid, headId: 'a', actorId: 'account', loginId: 'login', selection: { agentId: 'fake', model: 'm1' } }, generation: 'start', agentSessionRef: 'ref' });
+});
+
+test('later selected B never prepares ahead of earlier unselected A', async () => {
+  const w = await world({ queue: serialQueue() }); w.online();
+  const session = (await w.deps.sessions.byId(w.sid))!;
+  await w.deps.sessions.save({ ...session, workerId: 'local', agentSessionRef: 'ref' });
+  w.deps.hosting.add(w.sid, 'local');
+  const prepared: string[] = [];
+  const sent: WorkerCommand[] = [];
+  const deps = { ...w.deps, turnModels: {
+    allowIngress: () => false,
+    prepare: async (head: import('../turn-model.ts').TurnModelHead) => { prepared.push(head.headId); return { status: 'ready' as const, generation: 'start', agentSessionRef: 'ref' }; },
+    verify: async () => true
+  }, gateway: { ...w.deps.gateway, sessionStartReadiness: (): SessionStartReadiness => ({ state: 'ready', startAttemptId: 'start' }), dispatch: async (c: WorkerCommand) => { sent.push(c); return ok(undefined); } } };
+  const a = { id: 'unselected', sessionId: w.sid, seq: 1, kind: 'prompt' as const, payload: { text: 'A', parts: [] }, state: 'queued' as const, attempt: 0, nextAt: 1000, lastError: null, createdAt: 1000, updatedAt: 1000 };
+  const b = { ...a, id: 'selected', seq: 2, payload: { text: 'B', parts: [], modelSelection: { agentId: 'fake', model: 'm2' }, modelActorId: 'user', modelLoginId: 'login' } };
+  await w.deliveries.save(a); await w.deliveries.save(b);
+  await attemptDelivery(deps, b);
+  assert.deepEqual(prepared, []);
+  await attemptDelivery(deps, a);
+  assert.deepEqual(prepared, []);
+  const prompt = sent.find((c) => c.kind === 'prompt');
+  assert.ok(prompt && prompt.kind === 'prompt');
+  assert.equal(prompt.deliveryId, 'unselected');
+  assert.equal(prompt.turnModel, undefined);
+  await attemptDelivery(deps, b);
+  assert.deepEqual(prepared, []);
+});
+
+test('selected prompt requires trusted identity and rejects reserved review ids even with admission', async () => {
+  const w = await world();
+  const selected = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'x', modelSelection: { agentId: 'fake', model: 'm' } });
+  assert.equal(selected.ok, false);
+  let invoked = false;
+  const reserved = await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'x', clientMessageId: 'diff-review:fake', humanIdentity: { actorId: 'u', loginId: 'l' } }, async () => { invoked = true; throw new Error('must not be called'); });
+  assert.equal(reserved.ok, false);
+  assert.equal(invoked, false);
+});
+
+test('selected orphan resume and missing B1 binding block before claim without ending the turn', async () => {
+  const w = await world({ queue: serialQueue() }); w.online();
+  const session = (await w.deps.sessions.byId(w.sid))!;
+  await w.deps.sessions.save({ ...session, workerId: 'local', agentSessionRef: 'ref' });
+  w.deps.hosting.add(w.sid, 'local');
+  const row = { id: 'orphan', sessionId: w.sid, seq: 1, kind: 'prompt' as const, payload: { text: 'x', parts: [], modelSelection: { agentId: 'fake', model: 'm' }, modelActorId: 'u', modelLoginId: 'l' }, state: 'queued' as const, attempt: 0, nextAt: 1000, lastError: null, createdAt: 1000, updatedAt: 1000 };
+  await w.deliveries.save(row);
+  let prepareCalls = 0;
+  const deps = { ...w.deps, modelResumes: { byId: async () => ({}) } as NonNullable<typeof w.deps.modelResumes>, turnModels: { allowIngress: () => false, prepare: async () => { prepareCalls++; return { status: 'ready' as const, generation: 'start', agentSessionRef: 'ref' }; }, verify: async () => true }, gateway: { ...w.deps.gateway, sessionStartReadiness: (): SessionStartReadiness => ({ state: 'ready', startAttemptId: 'start' }) } };
+  await attemptDelivery(deps, row);
+  assert.equal((await w.deliveries.byId(row.id))?.state, 'undelivered');
+  assert.equal((await w.deliveries.byId(row.id))?.nextAt, null);
+  assert.equal(prepareCalls, 0);
+  await w.deliveries.save(row);
+  await attemptDelivery({ ...deps, modelResumes: undefined }, row);
+  assert.equal((await w.deliveries.byId(row.id))?.state, 'undelivered');
+  assert.match((await w.deliveries.byId(row.id))?.lastError ?? '', /精确模型绑定/);
+  assert.equal((await w.deps.sessions.tail(w.sid, 20)).filter(e => e.event.kind === 'ended').length, 0);
+});
+
+test('selected admission checks agent and role; replay bypasses attachment materialization', async () => {
+  const w = await world({ queue: serialQueue() });
+  const original = (await w.deps.sessions.byId(w.sid))!;
+  let admitCalls = 0, lookupCalls = 0;
+  const ack = { seq: 42, deliveryId: 'prior', state: 'queued' as const, turn: 1 };
+  const deps = { ...w.deps, humanPrompts: {
+    hasReceipt: async () => true,
+    lookup: async () => { lookupCalls++; return { kind: 'replay' as const, ack }; },
+    admit: async () => { throw new Error('replay must not admit'); }
+  }, turnModels: {
+    admit: async () => { admitCalls++; return true; }, allowIngress: () => false,
+    prepare: async () => ({ status: 'waiting' as const }), verify: async () => false
+  }, fs: { ...w.deps.fs, writeFile: async () => { throw new Error('replay must not materialize attachment'); } } };
+  const input = { sessionId: w.sid, text: 'x', clientMessageId: 'key', attachments: [{ kind: 'mention' as const, path: 'file' }], modelSelection: { agentId: 'opencode', model: 'm' }, humanIdentity: { actorId: 'u', loginId: 'l' } };
+  assert.equal((await promptSessionUseCase(deps, input)).ok, false); // fake agent mismatch
+  assert.equal(lookupCalls, 0);
+  await w.deps.sessions.save({ ...original, agentId: asAgentId('opencode'), taskId: null });
+  const replay = await promptSessionUseCase(deps, input);
+  assert.deepEqual(replay, ok(ack));
+  assert.equal(admitCalls, 1);
+  assert.equal(lookupCalls, 1);
+  await w.deps.sessions.save({ ...original, agentId: asAgentId('opencode'), botId: 'bot' as NonNullable<typeof original.botId> });
+  assert.equal((await promptSessionUseCase(deps, input)).ok, false);
+  assert.equal(lookupCalls, 1);
+  const denied = { ...deps, turnModels: { ...deps.turnModels, admit: async () => false } };
+  await w.deps.sessions.save({ ...original, agentId: asAgentId('opencode') });
+  assert.equal((await promptSessionUseCase(denied, input)).ok, false);
+  assert.equal(lookupCalls, 1);
+});
+
 test('receipt fence: wrong, unknown, duplicate, stale refusal and redispatch', async () => {
   const w = await world({ queue: serialQueue() });
   const session = (await w.deps.sessions.byId(w.sid))!;

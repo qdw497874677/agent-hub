@@ -111,7 +111,8 @@ test('OpenCode 明确失败后不重放原消息，队列继续在桌面和手�
     const deliveries = async () => (await get<Delivery[]>('deliveries')).sort((a, b) => a.seq - b.seq);
     const states = async () => (await deliveries()).map(({ state, attempt }) => `${state}:${attempt}`);
     await page.goto(`/#/p/${project.id}/focus/${session.id}`);
-    await expect(page.getByTestId('session-startup-status')).toHaveAttribute('data-state', 'ready');
+    await expect.poll(async () => (await (await page.request.get(`${api}/startup`)).json()).state).toBe('ready');
+    await expect(page.getByTestId('session-startup-status')).toHaveCount(0);
     await page.getByRole('combobox', { name: 'Effort' }).selectOption('high');
     await expect(page.getByTestId('option-feedback')).toHaveAttribute('data-state', 'confirmed');
     await post(`${api}/prompt`, { text: 'fixture-first-prompt' });

@@ -173,7 +173,11 @@ export function inMemoryDeliveries(): import('../../ports/delivery-queue.ts').De
     async claimPrompt(incoming) {
       const open = pendingFor(incoming.sessionId);
       const head = open[0];
-      if (head?.state === 'undelivered') rows.set(head.id, { ...head, state: 'queued', attempt: 0, nextAt: incoming.updatedAt, updatedAt: incoming.updatedAt });
+      const payload = head?.payload;
+      if (head?.state === 'undelivered' && payload && typeof payload === 'object' && !Array.isArray(payload)) {
+        const p = payload as Record<string, unknown>;
+        if (typeof p.text === 'string' && Array.isArray(p.parts) && !('modelSelection' in p) && !('modelActorId' in p) && !('modelLoginId' in p)) rows.set(head.id, { ...head, state: 'queued', attempt: 0, nextAt: incoming.updatedAt, updatedAt: incoming.updatedAt });
+      }
       const ahead = pendingFor(incoming.sessionId).length > 0;
       const stored = { ...incoming, state: 'queued' as const, nextAt: ahead ? null : incoming.nextAt };
       rows.set(stored.id, stored);

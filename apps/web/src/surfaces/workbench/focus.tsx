@@ -9,6 +9,7 @@ import { DelegateDialog } from './delegate-dialog.tsx';
 import { AttentionAutoAck } from '../../atoms/attention.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ArtifactDto, AttachmentInputDto, CanvasDto, SessionDto } from '../../shell/api.ts';
+import type { ModelSelection } from '../../shell/api/sessions.ts';
 import { api, sessionGroupId, sessionStartupApi } from '../../shell/api.ts';
 import { ChatBlock, Dropdown, MenuItem, WorkGroup, questionOf } from '../../atoms/chat-blocks.tsx';
 import { useDisplaySettings } from '../../atoms/display-preferences.tsx';
@@ -509,7 +510,7 @@ export function FocusView({
   const delivery = usePromptDelivery({
     sessionId: session.id,
     blocks,
-    send: (text, attachments, clientMessageId) => api.prompt(session.id, text, attachments, clientMessageId)
+    send: (text, attachments, clientMessageId, modelSelection) => api.prompt(session.id, text, attachments, clientMessageId, modelSelection)
   });
   const status = live?.status ?? session.status;
   const reason = live?.reason ?? null;
@@ -968,11 +969,11 @@ export function FocusView({
    * 先把用户的气泡放上去，再等服务端把 prompt 写进 journal。慢的是 ensureHosted，不该让输入框空着等。
    * 回执只说明「已接收」；真正让气泡消失的是 journal 里出现同一个 clientMessageId。
    */
-  async function sendMessage(text: string, attachments: readonly AttachmentInputDto[]): Promise<boolean | 'unknown'> {
+  async function sendMessage(text: string, attachments: readonly AttachmentInputDto[], modelSelection?: ModelSelection): Promise<boolean | 'unknown'> {
     setBusy(true);
     setError(null);
     try {
-      const pending = delivery.deliver(text, attachments);
+      const pending = delivery.deliver(text, attachments, modelSelection);
       // 立即恢复跟随，乐观气泡提交后由观察器贴底；之后的读者手势仍可打断。
       scrollToEnd(false);
       const ack = await pending;
@@ -1421,8 +1422,7 @@ export function FocusView({
                 <span className="h-px flex-1 border-t border-dashed border-sage" />
               </div>
             ) : null}
-            {/* 保留状态行的位置，断线与补齐不会挪动阅读内容。 */}
-            <div className="min-h-11">
+            {historyState !== 'loaded' || (syncState && (streamState === undefined || streamState === 'open')) ? <div className="min-h-11">
               {historyState !== 'loaded' ? (
                 <div data-testid="session-history-state" role={historyState === 'error' ? 'alert' : 'status'} className="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-tertiary">
                   <span>{historyState === 'error' ? '会话记录读取失败' : '正在读取会话记录…'}</span>
@@ -1434,8 +1434,8 @@ export function FocusView({
                   {syncState === 'stale' && onRetrySync ? <button type="button" onClick={onRetrySync} className="min-h-11 text-sage underline underline-offset-2">重试</button> : null}
                 </div>
               ) : null}
-            </div>
-            <div
+            </div> : null}
+            {startupState === 'failed' || startupState === 'upgrade_required' || startupState === 'offline' || (startupState === 'starting' && hasMessages) ? <div
               data-testid="session-startup-status"
               data-state={startupState}
               data-reason={startupReason}
@@ -1446,7 +1446,7 @@ export function FocusView({
               {startupState === 'offline' ? <span>· 消息可先排队，机器恢复后等待投递</span> : null}
               {startupState === 'failed' ? <span>· 有排队消息时，可在队首重试或撤回</span> : null}
               {startupState === 'upgrade_required' ? <a className="min-h-11 content-center underline underline-offset-2" href={session.workerId ? `#/machines/${encodeURIComponent(session.workerId)}` : '#/machines'}>查看机器并更新</a> : null}
-            </div>
+            </div> : null}
             {uncertainTurn ? <UncertainTurnNotice /> : null}
             {showHistoryPlaceholder ? <SessionHistoryPlaceholder key={session.id} /> : null}
             {!hasMessages ? historyState === 'loaded' && !syncState ? (
@@ -1603,6 +1603,7 @@ export function FocusView({
           <ApprovalBar host={viewRef} blocks={approvalBlocks} sessionId={session.id} accountId={account?.id ?? null} />
           {directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
             large
+            disableModelSelection={!!originRecord}
             allowOfflineSend
             session={{ ...session, status }}
             agentLabel={agentLabel}

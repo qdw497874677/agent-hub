@@ -12,6 +12,7 @@ import {
   type ReactFlowInstance
 } from '@xyflow/react';
 import type { AttachmentInputDto, CanvasDto, PromptAckDto, SaveLayoutRequest, SessionDto, TaskDto } from '../../shell/api.ts';
+import type { ModelSelection } from '../../shell/api/sessions.ts';
 import { resolveLive, type LiveMap } from '../../atoms/live.ts';
 import { SessionCard, TaskCard, WorkerFrame, type FrameNode, type SessionNode, type TaskNode } from './nodes.tsx';
 type AnyNode = TaskNode | SessionNode | FrameNode;
@@ -57,7 +58,8 @@ interface Props {
     sessionId: string,
     text: string,
     clientMessageId: string,
-    attachments?: readonly AttachmentInputDto[]
+    attachments?: readonly AttachmentInputDto[],
+    modelSelection?: ModelSelection
   ) => Promise<PromptAckDto>;
   readonly onInterrupt: (sessionId: string) => Promise<void>;
   /** 改 agent 的可调项（模型、思考强度…）：清单由 agent 报，我们只转发。 */
@@ -447,8 +449,8 @@ export function CanvasView({
         expanded: expanded(session.id),
         draft: drafts[session.id] ?? '',
         onDraftChange: (text: string) => onDraftChange(session.id, text),
-        onSend: (text: string, clientMessageId: string, attachments?: readonly AttachmentInputDto[]) =>
-          onSend(session.id, text, clientMessageId, attachments),
+        onSend: (text: string, clientMessageId: string, attachments?: readonly AttachmentInputDto[], modelSelection?: ModelSelection) =>
+          onSend(session.id, text, clientMessageId, attachments, modelSelection),
         // 派生要落在任务上：没有归属任务的会话不给「发完再开一条」，免得拿空 taskId 去请求。
         onSendAndNew:
           session.taskId === null

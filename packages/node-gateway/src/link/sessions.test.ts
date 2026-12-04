@@ -2,6 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { AsyncQueue } from '@agent-hub/contract';
 import type { ServerToWorker, WorkerToServer } from '@agent-hub/contract';
 import {
@@ -106,6 +108,77 @@ function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}) {
   } as unknown as Transport;
   return { ctx, sessions: installSessions(ctx, transport), frames, handlers };
 }
+
+test('model proof is rechecked after asynchronous attachment work', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'turn-model-attachment-'));
+  let release!: () => void, entered!: () => void, calls = 0, current = 'expected';
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const writing = new Promise<void>(resolve => { entered = resolve; });
+  const files = { check: async () => null, writeFile: async () => { entered(); await gate; } } as unknown as WorkerLinkOptions['files'];
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    return { ok: true, value: { ...fakeSession('s', 'x', []), nativeSessionRef: () => 'native', reportedModelCurrent: () => current,
+      async prompt() { calls++; return { ok: true, value: undefined }; } } };
+  } };
+  const { ctx, sessions, frames } = setup(runtime, { files });
+  ctx.turnOutbox = new TurnOutbox(root, 'ws://hub/worker', 'w'); ctx.turnReceiptAccepted = true; ctx.turnModelAccepted = true;
+  ctx.socket = Object.assign(new EventEmitter(), { readyState: 1 }) as typeof ctx.socket;
+  try {
+    await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'start' }));
+    const pending = sessions.run({ kind: 'prompt', sessionId: 's', text: '', startAttemptId: 'start', dispatchAttemptId: 'dispatch', deliveryId: 'd',
+      expectedTurnModel: { agentId: 'opencode', model: 'expected', agentSessionRef: 'native' },
+      parts: [{ kind: 'file', path: '/tmp/.agent-hub/attachments/x', data: 'eA==', mimeType: 'text/plain', name: 'x' }] });
+    await writing; current = 'changed'; release(); await pending;
+    assert.equal(calls, 0);
+    assert.ok(frames.some(f => f.type === 'prompt_start_refused' && f.deliveryId === 'd'));
+  } finally { release(); await sessions.closeAll(); ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('model bound prompts require exact fresh proof and fence model changes until terminal receipt', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'turn-model-'));
+  const queue = new AsyncQueue<SessionEvent>();
+  let model = 'provider/model', ref = 'native', calls = 0, changes = 0;
+  let release!: () => void;
+  let entered!: () => void;
+  const enteredChange = new Promise<void>(resolve => { entered = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const runtime: AgentRuntime = { descriptor: { ...descriptor(), id: asAgentId('opencode') }, async start() {
+    return { ok: true, value: { ...fakeSession('s', 'x', []), events: () => queue,
+      nativeSessionRef: () => ref, reportedModelCurrent: () => model,
+      async prompt() { calls++; return { ok: true, value: undefined }; },
+      async changeOption() { changes++; entered(); await gate; return { ok: true, value: [] }; },
+      async dispose() { queue.close(); } } };
+  } };
+  const { ctx, sessions, frames } = setup(runtime);
+  ctx.turnOutbox = new TurnOutbox(root, 'ws://hub/worker', 'w');
+  ctx.turnReceiptAccepted = true; ctx.turnModelAccepted = true;
+  ctx.socket = Object.assign(new EventEmitter(), { readyState: 1 }) as typeof ctx.socket;
+  const expectedTurnModel = { agentId: 'opencode', model: 'provider/model', agentSessionRef: 'native' };
+  const prompt = (deliveryId: string, extra: Partial<Extract<ServerToWorker, { kind: 'prompt' }>> = {}) => sessions.run({ kind: 'prompt', sessionId: 's', text: '', parts: [], startAttemptId: 'start', dispatchAttemptId: `dispatch-${deliveryId}`, deliveryId, expectedTurnModel, ...extra });
+  try {
+    await sessions.run(startCommand('s', '/tmp', { agentId: 'opencode', startAttemptId: 'start' }));
+    await prompt('generation', { startAttemptId: 'wrong' });
+    await prompt('ref', { expectedTurnModel: { ...expectedTurnModel, agentSessionRef: 'wrong' } });
+    await prompt('agent', { expectedTurnModel: { ...expectedTurnModel, agentId: 'echo' } });
+    model = 'wrong'; await prompt('model'); model = 'provider/model';
+    ref = 'wrong'; await prompt('current-ref'); ref = 'native';
+    ctx.turnModelAccepted = false; await prompt('old'); ctx.turnModelAccepted = true;
+    ctx.granted = []; await prompt('denied'); ctx.granted = null;
+    const change = sessions.run({ kind: 'set_option', sessionId: 's', optionId: 'model', value: 'other', requestId: 'pending' });
+    await enteredChange; await prompt('pending'); release(); await change;
+    assert.equal(calls, 0);
+    assert.equal(frames.filter(f => f.type === 'prompt_start_refused').length, 8);
+    await prompt('accepted'); assert.equal(calls, 1);
+    await sessions.run({ kind: 'set_option', sessionId: 's', optionId: 'model', value: 'other', requestId: 'blocked' });
+    assert.equal(changes, 1);
+    assert.ok(frames.some(f => f.type === 'option_receipt' && f.requestId === 'blocked' && f.outcome === 'rejected'));
+    queue.push({ kind: 'ended', outcome: 'done', deliveryId: 'accepted' });
+    for (let i = 0; i < 100 && !frames.some(f => f.type === 'turn_receipt_v1'); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    await sessions.run({ kind: 'set_option', sessionId: 's', optionId: 'model', value: 'other', requestId: 'after' });
+    assert.equal(changes, 2);
+    await sessions.run({ kind: 'prompt', sessionId: 's', text: '', parts: [], startAttemptId: 'start', deliveryId: 'legacy' });
+    assert.equal(calls, 2);
+  } finally { release(); await sessions.closeAll(); ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true }); }
+});
 
 test('tagged dispatch reserves before adapter and only matching definitive runtime ended becomes receipt', async () => {
   const root = mkdtempSync('/tmp/opencode/receipt-session-');

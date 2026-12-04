@@ -16,6 +16,7 @@ import {
   WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
   WORKER_CAPABILITY_OPTION_RECEIPT,
   WORKER_CAPABILITY_TURN_RECEIPT_V1,
+  WORKER_CAPABILITY_TURN_MODEL_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_V1,
   WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1,
   WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
@@ -301,7 +302,7 @@ export function installTransport(ctx: LinkCtx): Transport {
             WORKER_CAPABILITY_MODEL_REVERIFY_V2,
             WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
             WORKER_CAPABILITY_OPTION_RECEIPT,
-            ...(ctx.turnOutbox ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []),
+            ...(ctx.turnOutbox ? [WORKER_CAPABILITY_TURN_RECEIPT_V1, WORKER_CAPABILITY_TURN_MODEL_V1] : []),
             WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
             ...(options.workdirTerminal ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_V1] : []),
             ...(options.workdirTerminal && options.workdirTerminalManaged ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1] : []),
@@ -333,6 +334,7 @@ export function installTransport(ctx: LinkCtx): Transport {
         ctx.socket = null;
         ctx.accepted = false;
         ctx.turnReceiptAccepted = false;
+        ctx.turnModelAccepted = false;
         stopMetrics();
         if (ctx.welcomeTimer) clearTimeout(ctx.welcomeTimer);
       }
@@ -428,6 +430,7 @@ export function installTransport(ctx: LinkCtx): Transport {
         }
         ctx.granted = command.capabilities ?? null;
         ctx.turnReceiptAccepted = !!ctx.turnOutbox && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) && !denial(ctx, 'sessions');
+        ctx.turnModelAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_MODEL_V1);
         if (ctx.turnReceiptAccepted) {
           try {
             const queued = new Set(outbox.filter((frame) => frame.type === 'turn_receipt_v1').map((frame) => JSON.stringify(frame)));

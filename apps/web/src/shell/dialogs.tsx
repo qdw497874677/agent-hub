@@ -406,7 +406,7 @@ export function DeriveDialog({
         setPreparedWorkspace({ id: made.id, machine });
         // 建好了就记成「已有的」：重试时不再新建第二个
         setChoice({ type: 'existing', workspaceId });
-        await queryClient.invalidateQueries({ queryKey: ['workspaces', projectId] });
+        void queryClient.invalidateQueries({ queryKey: ['workspaces', projectId] });
       }
       // 组合工作目录（docs/design/multi-repo.md §11.5）：先把每个仓库的 worktree 备好，再派生会话；
       // 只把 groupId 交给 derive，整组跟随。失败留在这页：原因 + 重试准备，不静默吞掉。
@@ -438,7 +438,7 @@ export function DeriveDialog({
           }
           groupId = made.id;
         }
-        await queryClient.invalidateQueries({ queryKey: ['workspace-group', groupId] });
+        void queryClient.invalidateQueries({ queryKey: ['workspace-group', groupId] });
         setPhase('starting');
       } else {
         setPhase(isolateNew ? 'preparing' : 'starting');
@@ -459,20 +459,23 @@ export function DeriveDialog({
         ...(assetIds === undefined ? {} : { assetIds }),
         ...(assetSetIds === undefined ? {} : { assetSetIds }),
         ...(profileId ? { profileId } : {}),
-        ...(first ? { firstPrompt: first } : {})
+        ...(first ? { firstPrompt: {
+          ...first,
+          ...(agentId === 'opencode' && model !== '' &&
+            (manualInScope || (modelSelection.source === 'profile' && selectedProfile?.agentId === agentId && selectedProfile.model === model))
+            ? { modelSelection: { agentId, model } } : {})
+        } } : {})
       });
     },
     onSettled: () => {
       setBusy(null);
       setPhase('idle');
     },
-    onSuccess: async (session) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: projectKeys.canvas(projectId) }),
-        queryClient.invalidateQueries({ queryKey: ['workspaces', projectId] })
-      ]);
+    onSuccess: (session) => {
       if (onDerived) onDerived(session);
       else onDone();
+      void queryClient.invalidateQueries({ queryKey: ['workspaces', projectId] });
+      if (!onDerived) void queryClient.invalidateQueries({ queryKey: projectKeys.canvas(projectId) });
     }
   });
   const retryGroup = useMutation({

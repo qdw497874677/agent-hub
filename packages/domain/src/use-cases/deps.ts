@@ -44,6 +44,7 @@ import type { AgentDefaultsStore } from '../ports/agent-defaults.ts';
 import type { BranchAttemptStore } from '../ports/branch-attempt.ts';
 import type { AgentHandoffStore } from '../ports/agent-handoff-store.ts';
 import type { WorkdirSafety } from '../workdir-safety.ts';
+import type { HumanPromptStore, TurnModels } from '../turn-model.ts';
 
 /**
  * 已装配的 agent。UI 只从这里拿能力矩阵，不认 agent 名字。
@@ -67,6 +68,8 @@ export interface AgentCatalog {
  * 所以不进 Deps——等调度/下发真的落地时再接进来，不提前养空实现。
  */
 export interface Deps {
+  readonly humanPrompts?: HumanPromptStore;
+  readonly turnModels?: TurnModels;
   /** Only durable human→Bot bindings use a dedicated account ingress and live grant check. */
   readonly botDirect?: {
     isBound(sessionId:string): boolean;

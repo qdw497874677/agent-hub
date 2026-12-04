@@ -1,4 +1,5 @@
 import { checkAdd, type Draft } from './attachments.ts';
+import type { ModelSelection } from '../shell/api/model-selection.ts';
 import type { PendingPrompt } from './pending-prompt.ts';
 
 export interface DraftEntry {
@@ -7,9 +8,10 @@ export interface DraftEntry {
   readonly revision: number;
   readonly pending: boolean;
   readonly recovery: readonly DraftSnapshot[];
+  readonly modelSelection?: ModelSelection;
 }
 export interface DraftSnapshot { readonly text: string; readonly items: readonly Draft[] }
-export interface DraftClaim extends DraftSnapshot { readonly sessionId: string; readonly revision: number; readonly token: object }
+export interface DraftClaim extends DraftSnapshot { readonly sessionId: string; readonly revision: number; readonly token: object; readonly modelSelection?: ModelSelection }
 const empty: DraftEntry = { text: '', items: [], revision: 0, pending: false, recovery: [] };
 
 /** Account-scoped, synchronous transactions; callers must not retain this across accounts. */
@@ -50,6 +52,11 @@ export class WorkbenchDraftStore {
     this.texts = { ...this.texts, [id]: entry.text };
     this.listeners.forEach((listener) => listener());
   }
+  setModelSelection(id: string, selection?: ModelSelection): void {
+    const current = this.getEntry(id);
+    if (current.modelSelection?.agentId === selection?.agentId && current.modelSelection?.model === selection?.model) return;
+    this.update(id, { ...current, modelSelection: selection ? { ...selection } : undefined });
+  }
   setText(id: string, text: string): void {
     const current = this.getEntry(id);
     if (current.text === text) return;
@@ -80,7 +87,7 @@ export class WorkbenchDraftStore {
     this.locks.set(id, token);
     const revision = current.revision + 1;
     this.update(id, { ...current, text: '', items: [], revision, pending: true });
-    return { sessionId: id, text: current.text, items: current.items, revision, token };
+    return { sessionId: id, text: current.text, items: current.items, revision, token, ...(current.modelSelection ? { modelSelection: { ...current.modelSelection } } : {}) };
   }
   finish(claim: DraftClaim, success: boolean): void {
     if (this.locks.get(claim.sessionId) !== claim.token) return;

@@ -48,7 +48,7 @@ async function fixture(model = 'hub-old/model', startupBusy: (id: string) => boo
   const sent: { requestId: string; value: string }[] = [];
   let denied = false;
   let denials = 0;
-  const service = createModelResume(deps, store as never, { modelSwitchable: async (_actor: unknown, model: string) => { checkedModels.push(model); return providerAllowed && actorAllowed ? ok(undefined) : err(forbidden('provider denied')); }, hotRelayModels: async () => providerAllowed ? ['hub-new/model'] : [], prepareHotRelay: async () => 'token', revalidateHotRelay: async () => providerAllowed, commitHotRelay: () => providerAllowed, abortHotRelay: () => { denied = true; denials++; return true; }, revoke: () => { denied = true; denials++; } } as never, startupBusy, relay ? async (command) => { sent.push(command); return ok(undefined); } : undefined, async (actor) => actorAllowed ? actor ?? {} as never : null);
+  const service = createModelResume(deps, store as never, { modelSwitchable: async (_actor: unknown, model: string) => { checkedModels.push(model); return providerAllowed && actorAllowed ? ok(undefined) : err(forbidden('provider denied')); }, hotRelayModels: async () => providerAllowed ? ['hub-new/model', 'hub-old/other'] : [], prepareHotRelay: async () => 'token', revalidateHotRelay: async () => providerAllowed, commitHotRelay: () => providerAllowed, abortHotRelay: () => { denied = true; denials++; return true; }, revoke: () => { denied = true; denials++; } } as never, startupBusy, relay ? async (command) => { sent.push(command); return ok(undefined); } : undefined, async (actor) => actorAllowed ? actor ?? {} as never : null, async () => actorAllowed ? {} as never : null);
   const metadata = { attemptId: 'initial', connectionId: 'socket', isCurrent: () => current, ready: { agentSessionRef: 'native-ref', ...(relay ? { modelCurrent: model } : {}), options: [modelOption] } };
   return { ...w, deps, store, service, session, metadata, reservations, inspections, checkedModels, sent, isDenied: () => denied, denialCount: () => denials, retire: () => { current = false; }, setSocket: (value: string | null) => { socket = value; }, setProviderAllowed: (value: boolean) => { providerAllowed = value; }, setActorAllowed: (value: boolean) => { actorAllowed = value; }, setReverifySupported: (value: boolean) => { reverifySupported = value; }, setReservationAllowed: (value: boolean) => { reservationAllowed = value; }, setObservation: (value: Observation) => { observation = value; }, setInspectionSupported: (value: boolean) => { inspectionSupported = value; }, onInspection: (fn: () => void | Promise<void>) => { afterInspection = fn; }, onReserve: (fn: () => void | Promise<void>) => { afterReserve = fn; }, setReadiness: (value: SessionStartReadiness) => { readiness = value; } };
 }
@@ -70,11 +70,104 @@ test('guarded relay hot hides and rejects unauthorized actor, and fences revocat
   assert.equal(f.store.byId()?.state, 'unknown'); assert.equal(f.isDenied(), true);
 });
 
+test('queued switch owns exact head, waits for receipt and fences actor and generation', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  f.deps.gateway.supportsTurnModel = () => true;
+  const head = { sessionId: f.session.id, headId: 'delivery-1', actorId: 'human', loginId: 'login', selection: { agentId: 'opencode', model: 'hub-new/model' } };
+  await f.deps.deliveries.save({ id: head.headId, sessionId: head.sessionId, seq: 1, kind: 'prompt', payload: { modelSelection: head.selection, modelActorId: head.actorId, modelLoginId: head.loginId }, state: 'queued', attempt: 0, nextAt: 0, lastError: null, createdAt: 0, updatedAt: 0 });
+  await f.service.changed('local', f.session.id, f.metadata);
+  assert.deepEqual(await f.service.prepare(head), { status: 'waiting' });
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.service.allowIngress(head.sessionId), true);
+  assert.deepEqual(await f.service.get(null, head.sessionId), ok({ state: 'switching', target: head.selection.model, mode: 'hot', deliveryOwned: true }));
+  assert.deepEqual(await f.service.prepare(head), { status: 'waiting' });
+  assert.equal(f.sent.length, 1);
+  await f.service.relayHotReceipt('local', head.sessionId, f.sent[0]!.requestId, 'model', 'applied', undefined, () => true, { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: head.selection.model });
+  const prepared = await f.service.prepare(head);
+  assert.deepEqual(prepared, { status: 'ready', generation: 'initial', agentSessionRef: 'native-ref' });
+  assert.equal(await f.service.verify(head, 'initial'), true);
+  f.setActorAllowed(false);
+  assert.equal(await f.service.verify(head, 'initial'), false);
+  f.setActorAllowed(true); f.retire();
+  assert.equal(await f.service.verify(head, 'initial'), false);
+});
+
+test('queued cold resume requires absent original and exact fresh proof without replay', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  f.setReadiness({ state: 'untracked' });
+  f.deps.gateway.supportsTurnModel = () => true;
+  const head = { sessionId: f.session.id, headId: 'cold', actorId: 'human', loginId: 'login', selection: { agentId: 'opencode', model: 'hub-new/model' } };
+  await f.deps.deliveries.save({ id: head.headId, sessionId: head.sessionId, seq: 1, kind: 'prompt', payload: { modelSelection: head.selection, modelActorId: head.actorId, modelLoginId: head.loginId }, state: 'queued', attempt: 0, nextAt: 0, lastError: null, createdAt: 0, updatedAt: 0 });
+  f.setObservation({ state: 'matched', generation: 'live' });
+  assert.equal((await f.service.prepare(head)).status, 'blocked');
+  assert.equal(f.reservations.length, 0);
+  f.setObservation({ state: 'absent' });
+  assert.deepEqual(await f.service.prepare(head), { status: 'waiting' });
+  const claim = f.store.byId()!;
+  assert.equal(claim.ref, 'native-ref');
+  assert.equal(f.reservations.length, 1);
+  assert.deepEqual(await f.service.prepare(head), { status: 'waiting' });
+  assert.equal(f.reservations.length, 1);
+  f.setReadiness({ state: 'ready', startAttemptId: claim.attemptId });
+  await f.service.changed('local', head.sessionId, { attemptId: claim.attemptId, connectionId: 'socket', isCurrent: () => true, ready: { agentSessionRef: 'native-ref', modelResume: head.selection.model, modelCurrent: head.selection.model } });
+  assert.equal((await f.service.prepare(head)).status, 'ready');
+  assert.equal(await f.service.verify(head, claim.attemptId), true);
+});
+
+test('queued receipt with revoked identity stays durably unknown and cannot replay', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  f.deps.gateway.supportsTurnModel = () => true;
+  const head = { sessionId: f.session.id, headId: 'revoked', actorId: 'human', loginId: 'login', selection: { agentId: 'opencode', model: 'hub-new/model' } };
+  await f.deps.deliveries.save({ id: head.headId, sessionId: head.sessionId, seq: 1, kind: 'prompt', payload: { modelSelection: head.selection, modelActorId: head.actorId, modelLoginId: head.loginId }, state: 'queued', attempt: 0, nextAt: 0, lastError: null, createdAt: 0, updatedAt: 0 });
+  await f.service.changed('local', f.session.id, f.metadata);
+  assert.equal((await f.service.prepare(head)).status, 'waiting');
+  f.setActorAllowed(false);
+  await f.service.relayHotReceipt('local', head.sessionId, f.sent[0]!.requestId, 'model', 'applied', undefined, () => true, { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: head.selection.model });
+  assert.equal(f.store.byId()?.state, 'unknown');
+  f.setActorAllowed(true);
+  assert.deepEqual(await f.service.get(null, head.sessionId), ok({ state: 'unknown', target: head.selection.model, mode: 'hot', restoreAllowed: true }));
+  assert.equal((await f.service.prepare(head)).status, 'blocked');
+  const reopened = createModelResume(f.deps, f.store as never, {} as never, () => false, undefined, undefined, async () => ({} as never));
+  assert.equal((await reopened.prepare(head)).status, 'blocked');
+  assert.equal(f.sent.length, 1);
+});
+
+test('offline and starting queued runtime waits without inspection or retrying unknown', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  f.deps.gateway.supportsTurnModel = () => true;
+  const head = { sessionId: f.session.id, headId: 'offline', actorId: 'human', loginId: 'login', selection: { agentId: 'opencode', model: 'hub-new/model' } };
+  await f.deps.deliveries.save({ id: head.headId, sessionId: head.sessionId, seq: 1, kind: 'prompt', payload: { modelSelection: head.selection, modelActorId: head.actorId, modelLoginId: head.loginId }, state: 'queued', attempt: 0, nextAt: 0, lastError: null, createdAt: 0, updatedAt: 0 });
+  for (const state of ['offline', 'starting'] as const) {
+    f.setReadiness({ state });
+    assert.deepEqual(await f.service.prepare(head), { status: 'waiting' });
+  }
+  assert.equal(f.inspections.length, 0); assert.equal(f.reservations.length, 0); assert.equal(f.sent.length, 0);
+  f.setReadiness({ state: 'ready', startAttemptId: 'initial' });
+  await f.service.changed('local', f.session.id, f.metadata);
+  assert.deepEqual(await f.service.prepare(head), { status: 'waiting' });
+  f.setReadiness({ state: 'offline' });
+  f.setSocket(null);
+  assert.equal((await f.service.prepare(head)).status, 'blocked');
+  assert.equal(f.sent.length, 1);
+});
+
+test('queued same-provider Hub change uses guarded relay and checks original grant', async () => {
+  const f = await fixture('hub-old/model', () => false, true);
+  f.deps.gateway.supportsTurnModel = () => true;
+  const head = { sessionId: f.session.id, headId: 'same-source', actorId: 'human', loginId: 'login', selection: { agentId: 'opencode', model: 'hub-old/other' } };
+  await f.deps.deliveries.save({ id: head.headId, sessionId: head.sessionId, seq: 1, kind: 'prompt', payload: { modelSelection: head.selection, modelActorId: head.actorId, modelLoginId: head.loginId }, state: 'queued', attempt: 0, nextAt: 0, lastError: null, createdAt: 0, updatedAt: 0 });
+  await f.service.changed('local', head.sessionId, f.metadata);
+  assert.deepEqual(await f.service.prepare(head), { status: 'waiting' });
+  assert.ok(f.checkedModels.includes('hub-old/model'));
+  await f.service.relayHotReceipt('local', head.sessionId, f.sent[0]!.requestId, 'model', 'applied', undefined, () => true, { startAttemptId: 'initial', agentSessionRef: 'native-ref', modelCurrent: head.selection.model });
+  assert.equal((await f.service.prepare(head)).status, 'ready');
+});
+
 test('guarded relay hot switch settles only keyed exact live attestation', async () => {
   for (const failure of ['none', 'attestation', 'model', 'ref', 'start', 'socket', 'revoked', 'busy'] as const) {
     const f = await fixture('hub-old/model', () => false, true);
     await f.service.changed('local', f.session.id, f.metadata);
-    assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'available', hotModels: ['hub-new/model'], hotSource: 'hub-old/model' }));
+    assert.deepEqual(await f.service.get(null, f.session.id), ok({ state: 'available', hotModels: ['hub-new/model', 'hub-old/other'], hotSource: 'hub-old/model' }));
     const result = f.service.start(null, f.session.id, { model: 'hub-new/model', expectedModel: 'hub-old/model', mode: 'hot' });
     while (!f.sent.length) await new Promise((resolve) => setImmediate(resolve));
     const id = f.sent[0]!.requestId;

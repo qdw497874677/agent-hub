@@ -14,6 +14,7 @@ for (const restart of ['hub', 'worker', 'worker-cold-picker'] as const) test(`${
   const data = join(root, 'data');
   const gate = join(root, 'resume');
   const protocol = join(root, 'protocol.jsonl');
+  const prompts = join(root, 'prompts.jsonl');
   const lifecycle = join(root, 'runtime.jsonl');
   const proxy = join(root, 'fake-proxy.mjs');
   const log = join(root, 'hub.log');
@@ -22,6 +23,7 @@ for (const restart of ['hub', 'worker', 'worker-cold-picker'] as const) test(`${
   const origin = `http://127.0.0.1:${port}`;
   const lines = (name: string) => existsSync(`${gate}.${name}`) ? readFileSync(`${gate}.${name}`, 'utf8').trim().split('\n') : [];
   const calls = () => existsSync(protocol) ? readFileSync(protocol, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { method: string; sessionId?: string; value?: string }) : [];
+  const promptCalls = () => existsSync(prompts) ? readFileSync(prompts, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { sessionId: string; matches: boolean }) : [];
   const runtimeEvents = () => existsSync(lifecycle) ? readFileSync(lifecycle, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line) as { event: string; pid: number }) : [];
   // Observe the actual ACP input, not merely events committed to the Hub.
   // Record method/sessionId and model writes only, never prompts or grants.
@@ -35,6 +37,7 @@ child.stdout.pipe(process.stdout);
 createInterface({ input: process.stdin }).on('line', line => {
   const msg = JSON.parse(line);
   if (msg.method) appendFileSync(${JSON.stringify(protocol)}, JSON.stringify({ method: msg.method, sessionId: msg.params?.sessionId, ...((msg.method === 'session/set_config_option' && msg.params?.configId === 'model') ? { value: msg.params.value } : msg.method === 'session/set_model' ? { value: msg.params?.modelId } : {}) }) + '\\n');
+  if (msg.method === 'session/prompt') appendFileSync(${JSON.stringify(prompts)}, JSON.stringify({ sessionId: msg.params.sessionId, matches: msg.params.prompt.some(block => block.text?.includes('please-report-effective-model')) }) + '\\n');
   child.stdin.write(line + '\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
@@ -169,11 +172,11 @@ child.on('exit', code => process.exit(code ?? 1));
     const request = (path: string, data: unknown) => page.request.post(`${origin}${path}`, { data, headers });
     if (restart === 'worker-cold-picker') {
       // Use the real UI and backend: browsing a cold session must not resume the
-      // original model before the user confirms the selected destination.
+      // original model until the user sends with the selected destination.
       const writes: { path: string; body: unknown }[] = [];
       page.on('request', (req) => {
         const path = new URL(req.url()).pathname;
-        if (req.method() === 'POST' && path.startsWith(`${session}/`)) writes.push({ path, body: req.postDataJSON() });
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method()) && path.startsWith('/api/')) writes.push({ path, body: req.postDataJSON() });
       });
       await page.setViewportSize({ width: 390, height: 844 });
       await page.goto(`${origin}/#/p/${project.id}/focus/${id}`);
@@ -185,15 +188,16 @@ child.on('exit', code => process.exit(code ?? 1));
       const target = picker.locator('[data-model-id="fake/m2"]');
       await expect(target).toBeVisible();
       const original = picker.locator(`[data-model-id="${model}"]`);
-      await expect(original).toContainText('最近报告');
+      await expect(original).toBeVisible();
       await expect(original).not.toHaveAttribute('data-current');
+      await expect(original).not.toContainText('当前');
       await expect(picker.getByText('验证原会话', { exact: true })).toHaveCount(0);
       await page.screenshot({ path: test.info().outputPath('cold-picker-390.png') });
       await target.click();
-      const dialog = page.getByTestId('model-switch-resume');
-      await expect(dialog).toBeVisible();
-      await expect(dialog).toContainText('fake/m2');
-      await page.screenshot({ path: test.info().outputPath('cold-confirm-390.png') });
+      await expect(trigger).toContainText('m2');
+      await expect(page.getByTestId('model-switch-resume')).toHaveCount(0);
+      await expect(page.getByTestId('model-switch-confirm')).toHaveCount(0);
+      await page.screenshot({ path: test.info().outputPath('cold-draft-390.png') });
       await page.waitForTimeout(1000);
       expect(writes).toEqual([]);
       expect(calls()).toEqual(callsBeforeReads);
@@ -202,33 +206,35 @@ child.on('exit', code => process.exit(code ?? 1));
       expect(lines('requested')).toEqual([]);
       expect(await get<Row>(session)).toMatchObject({ id, agentSessionRef: ref, workerId, workspaceId: before.workspaceId, model });
 
-      const response = page.waitForResponse((res) => new URL(res.url()).pathname === `${session}/model-switch` && res.request().method() === 'POST');
-      await page.getByTestId('model-switch-resume-footer').getByRole('button', { name: '恢复原对话并切换', exact: true }).click();
-      expect((await response).ok()).toBe(true);
-      expect(writes).toEqual([{ path: `${session}/model-switch`, body: { model: 'fake/m2', expectedModel: model } }]);
+      const response = page.waitForResponse((res) => new URL(res.url()).pathname === `${session}/prompt` && res.request().method() === 'POST', { timeout: 10_000 });
+      await page.getByRole('textbox', { name: '发送消息' }).fill('please-report-effective-model');
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      const accepted = await response;
+      expect(accepted.ok(), await accepted.text()).toBe(true);
+      const { deliveryId } = await accepted.json() as { deliveryId: string };
+      expect(deliveryId).toBeTruthy();
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).toMatchObject({ path: `${session}/prompt`, body: { text: 'please-report-effective-model', modelSelection: { agentId: 'opencode', model: 'fake/m2' } } });
       await expect.poll(() => lines('requested'), { timeout: 40_000 }).toEqual(['fake/m2']);
       expect(lines('loads').map((line) => JSON.parse(line))).toEqual([{ ref, injected: [], grant: false }]);
       expect(runtimeEvents().filter(({ event }) => event === 'start')).toHaveLength(runtimeBeforeReads.filter(({ event }) => event === 'start').length + 1);
-      expect(await modelSwitch()).toMatchObject({ state: 'restarting' });
       expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual(callsBeforeReads.filter(({ method }) => method === 'session/prompt'));
-      expect(conversation(await get<Event[]>(`${session}/events`))).toEqual(conversation(events));
       writeFileSync(`${gate}.allow-1`, 'go\n');
-      await expect.poll(modelSwitch, { timeout: 40_000 }).toMatchObject({ state: 'available' });
-      expect(await get<Row>(session)).toMatchObject({ id, agentSessionRef: ref, workerId, workspaceId: before.workspaceId, model: 'fake/m2' });
-      expect(conversation(await get<Event[]>(`${session}/events`))).toEqual(conversation(events));
+      await expect.poll(async () => (await get<Event[]>(`${session}/events`)).some(({ event }) => event.kind === 'ended' && event.deliveryId === deliveryId && event.outcome === 'done'), { timeout: 40_000 }).toBe(true);
+      expect(await get<Row>(session)).toMatchObject({ id, agentSessionRef: ref, workerId, workspaceId: before.workspaceId });
       expect(lines('new')).toEqual([ref]);
       expect(lines('requested')).toEqual(['fake/m2']);
-      expect(writes).toEqual([{ path: `${session}/model-switch`, body: { model: 'fake/m2', expectedModel: model } }]);
-      expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual(callsBeforeReads.filter(({ method }) => method === 'session/prompt'));
+      expect(writes).toHaveLength(1);
       expect(calls().filter(({ method }) => method === 'session/set_config_option' || method === 'session/set_model')).toEqual([
         ...callsBeforeReads.filter(({ method }) => method === 'session/set_config_option' || method === 'session/set_model'),
         { method: 'session/set_config_option', sessionId: ref, value: 'fake/m2' }
       ]);
       expect((await get<{ sessions: Row[] }>(`/api/projects/${project.id}/canvas`)).sessions.map((row) => row.id)).toEqual([id]);
-      const { deliveryId } = await post<{ deliveryId: string }>(`${session}/prompt`, { text: 'please-report-effective-model' });
-      await expect.poll(async () => (await get<Event[]>(`${session}/events`)).some(({ event }) => event.kind === 'ended' && event.deliveryId === deliveryId && event.outcome === 'done'), { timeout: 40_000 }).toBe(true);
-      expect((await get<Event[]>(`${session}/events`)).filter(({ event }) => event.kind === 'text').map(({ event }) => event.delta)).toEqual([`effective-model:${model}`, 'effective-model:fake/m2']);
+      const finalEvents = await get<Event[]>(`${session}/events`);
+      expect(finalEvents.slice(0, events.length)).toEqual(events);
+      expect(finalEvents.filter(({ event }) => event.kind === 'text').map(({ event }) => event.delta)).toEqual([`effective-model:${model}`, 'effective-model:fake/m2']);
       expect(calls().filter(({ method }) => method === 'session/prompt')).toEqual([{ method: 'session/prompt', sessionId: ref }, { method: 'session/prompt', sessionId: ref }]);
+      expect(promptCalls()).toEqual([{ sessionId: ref, matches: true }, { sessionId: ref, matches: true }]);
       return;
     }
     if (restart === 'worker') {

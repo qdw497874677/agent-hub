@@ -10,6 +10,10 @@ type Ineligible = { state: 'unavailable'; reason: UnavailableReason };
 type CheckedLocation = { state: 'eligible'; workerId: string; ref: string; connectionId: string; root: string };
 type OriginalObservation = { state: 'matched'; generation: string; connectionId: string }
   | { state: 'absent'; connectionId: string } | Ineligible;
+export interface QueuedModelHead {
+  readonly sessionId: Session['id']; readonly headId: string; readonly actorId: string; readonly loginId: string;
+  readonly selection: { readonly agentId: string; readonly model: string };
+}
 export interface ResumeMetadata {
   readonly attemptId: string;
   readonly connectionId: string;
@@ -30,11 +34,12 @@ function readyModel(ready: NonNullable<ResumeMetadata['ready']>): string | null 
   return validModel(ready.modelCurrent) && (!modelOptions.length || snapshot === ready.modelCurrent) ? ready.modelCurrent : null;
 }
 
-export function createModelResume(deps: Deps, store: Store, providers: ProviderWiringApi, startupBusy: (sessionId: string) => boolean = () => false, sendHot?: (command: { kind: 'set_option'; sessionId: Session['id']; optionId: string; value: string; requestId: string }) => Promise<Result<void, DomainError>>, refreshHotActor?: (actor: Subject | null, session: Session) => Promise<Subject | null>) {
-  const active = new Map<string, { input: ModelResumeClaim; timer: ReturnType<typeof setTimeout> }>();
+export function createModelResume(deps: Deps, store: Store, providers: ProviderWiringApi, startupBusy: (sessionId: string) => boolean = () => false, sendHot?: (command: { kind: 'set_option'; sessionId: Session['id']; optionId: string; value: string; requestId: string }) => Promise<Result<void, DomainError>>, refreshHotActor?: (actor: Subject | null, session: Session) => Promise<Subject | null>, queuedActor?: (head: QueuedModelHead) => Promise<Subject | null>, wake?: (sessionId: string) => void) {
+  const active = new Map<string, { input: ModelResumeClaim; head?: QueuedModelHead; timer: ReturnType<typeof setTimeout> }>();
   const proven = new Map<string, { workerId: string; ref: string; model: string; attemptId: string; connectionId: string; isCurrent: () => boolean; modern?: boolean }>();
   const hot = new Map<string, { requestId: string; target: string; proof: NonNullable<ReturnType<typeof proven.get>> }>();
-  const relayHot = new Map<string, { input: ModelResumeClaim; token: string; proof: NonNullable<ReturnType<typeof proven.get>>; actor: Subject; timer: ReturnType<typeof setTimeout>; finish: (state: State) => void }>();
+  const relayHot = new Map<string, { input: ModelResumeClaim; token: string | null; proof: NonNullable<ReturnType<typeof proven.get>>; actor: Subject; head?: QueuedModelHead; timer: ReturnType<typeof setTimeout>; finish: (state: State) => void }>();
+  const queued = new Map<string, { head: QueuedModelHead; generation: string }>();
   const invalidated = new Map<string, string>();
   const connection = (worker: string, requireReverify = false) => deps.gateway.sessionModelResumeConnection?.(worker, requireReverify) ?? null;
   const sameClaim = (a: ModelResumeClaim | undefined, b: ModelResumeClaim) => !!a && a.sessionId === b.sessionId && a.attemptId === b.attemptId && a.workerId === b.workerId && a.connectionId === b.connectionId && a.ref === b.ref && a.originalModel === b.originalModel && a.target === b.target;
@@ -62,6 +67,7 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
     const entry = active.get(input.sessionId);
     if (sameClaim(entry?.input, input) && entry) { clearTimeout(entry.timer); active.delete(input.sessionId); }
     store.unknown(input);
+    wake?.(input.sessionId);
   };
   const discardRelayHot = (entry: NonNullable<ReturnType<typeof relayHot.get>>) => {
     if (relayHot.get(entry.input.sessionId) !== entry) return;
@@ -96,9 +102,23 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
     const options = session.optionSpec.filter((option) => option.id === 'model');
     return validModel(session.model) && options.length === 1 && options[0]!.kind === 'select' && options[0]!.current === session.model;
   };
+  const sameHead = (a: QueuedModelHead, b: QueuedModelHead) => a.sessionId === b.sessionId && a.headId === b.headId && a.actorId === b.actorId && a.loginId === b.loginId && a.selection.agentId === b.selection.agentId && a.selection.model === b.selection.model;
+  async function validQueuedHead(head: QueuedModelHead, sending = false): Promise<Subject | null> {
+    if (!deps.deliveries || !queuedActor || !validModel(head.selection.model)) return null;
+    const first = (await deps.deliveries.pendingFor(head.sessionId))[0];
+    if (!first || first.id !== head.headId || (sending ? first.state !== 'sending' && first.state !== 'queued' && first.state !== 'undelivered' : first.state !== 'queued' && first.state !== 'undelivered')) return null;
+    const payload = first.payload as { modelSelection?: { agentId?: unknown; model?: unknown }; modelActorId?: unknown; modelLoginId?: unknown };
+    if (payload.modelActorId !== head.actorId || payload.modelLoginId !== head.loginId || payload.modelSelection?.agentId !== head.selection.agentId || payload.modelSelection?.model !== head.selection.model) return null;
+    const actor = await queuedActor(head);
+    if (!actor || !(await authorized(actor, head.sessionId)).ok) return null;
+    const session = await deps.sessions.byId(head.sessionId);
+    if (deps.turnModels?.admit && (!session || !await deps.turnModels.admit(session))) return null;
+    return actor;
+  }
   const denied = (reason: UnavailableReason): Ineligible => ({ state: 'unavailable', reason });
-  const hasPendingWork = async (id: Session['id']) => !deps.deliveries
-    || (await deps.deliveries.pendingFor(id)).length !== 0 || await turnInProgress({ ...deps, deliveries: deps.deliveries }, id);
+  const hasPendingWork = async (id: Session['id'], head?: QueuedModelHead) => !deps.deliveries
+    || (head ? (await deps.deliveries.pendingFor(id))[0]?.id !== head.headId : (await deps.deliveries.pendingFor(id)).length !== 0)
+    || await turnInProgress({ ...deps, deliveries: deps.deliveries }, id);
   const stillOriginal = (a: Session, b: Session | undefined | null) => !!b && a.agentId === b.agentId && a.workerId === b.workerId
     && a.agentSessionRef === b.agentSessionRef && a.model === b.model && a.workspaceId === b.workspaceId && a.groupId === b.groupId && a.taskId === b.taskId;
   async function hotActor(actor: Subject | null, session: Session): Promise<Subject | null> {
@@ -134,10 +154,10 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
   // Observation does not adopt a process, hold a reservation, or write storage.
   // At actual consent we inspect again, then reserve and cut over exactly what
   // was observed; a previously returned GET response never authorizes a write.
-  async function inspectOriginal(session: Session): Promise<OriginalObservation> {
+  async function inspectOriginal(session: Session, head?: QueuedModelHead): Promise<OriginalObservation> {
     const place = await untrackedLocation(session);
     if (place.state !== 'eligible') return place;
-    if (await hasPendingWork(session.id)) return denied('runtime_busy');
+    if (await hasPendingWork(session.id, head)) return denied('runtime_busy');
     try {
       const observation = await deps.gateway.inspectModelResume?.({
         sessionId: session.id, workerId: place.workerId, connectionId: place.connectionId, workspaceRoot: place.root,
@@ -167,7 +187,9 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
     if (record) {
       const action = record.state === 'claimed' ? liveAction(record) : null;
       const value = action === 'hot' ? 'switching' : action === 'restart' ? 'restarting' : 'unknown';
-      return { state: value, target: record.target, ...(record.attemptId.startsWith('hot-') ? { mode: 'hot' as const, ...(value === 'unknown' ? { restoreAllowed: true } : {}) } : {}) };
+      const head = action === 'hot' ? relayHot.get(id)?.head : action === 'restart' ? active.get(id)?.head : undefined;
+      const deliveryOwned = head && await validQueuedHead(head) && sameClaim(store.byId(id) ?? undefined, record) && liveAction(record) === action;
+      return { state: value, target: record.target, ...(deliveryOwned ? { deliveryOwned: true as const } : {}), ...(record.attemptId.startsWith('hot-') ? { mode: 'hot' as const, ...(value === 'unknown' ? { restoreAllowed: true } : {}) } : {}) };
     }
     const session = await deps.sessions.byId(asSessionId(id));
     const original = await ready(id) ? { state: 'available' } as const
@@ -179,6 +201,67 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
     return original;
   }
   return {
+    allowIngress(id: Session['id']): boolean {
+      const claim = store.byId(id);
+      return !!claim && (sameClaim(relayHot.get(id)?.input, claim) && !!relayHot.get(id)?.head || sameClaim(active.get(id)?.input, claim) && !!active.get(id)?.head);
+    },
+    async holdsTurn(id: Session['id']): Promise<boolean> {
+      const owner = queued.get(id);
+      if (!owner) return false;
+      if ((await deps.deliveries?.pendingFor(id))?.[0]?.id === owner.head.headId) return true;
+      if (queued.get(id) === owner) queued.delete(id);
+      return false;
+    },
+    finishTurn(head: QueuedModelHead, generation: string): void {
+      const owner = queued.get(head.sessionId);
+      if (owner && owner.generation === generation && sameHead(owner.head, head)) queued.delete(head.sessionId);
+    },
+    async prepare(head: QueuedModelHead): Promise<{ status: 'ready'; generation: string; agentSessionRef: string } | { status: 'waiting' } | { status: 'host' } | { status: 'blocked'; reason: string }> {
+      const actor = await validQueuedHead(head);
+      if (!actor) return { status: 'blocked', reason: '提交者授权或队首已改变' };
+      const allowed = await authorized(actor, head.sessionId);
+      if (!allowed.ok) return { status: 'blocked', reason: allowed.error.message };
+      const { session, project } = allowed.value;
+      if (session.agentId !== head.selection.agentId || session.agentId !== 'opencode') return { status: 'blocked', reason: '当前运行时不支持安全逐条模型切换，请手动切换或创建会话' };
+      if (parseHubModel(head.selection.model) && !await actorCanUse(actor, head.selection.model, project?.teamId ?? null)) return { status: 'blocked', reason: '目标模型授权不可用' };
+      const existing = queued.get(head.sessionId);
+      if (existing && !sameHead(existing.head, head)) queued.delete(head.sessionId);
+      const record = store.byId(head.sessionId);
+      if (record) {
+        const owner = relayHot.get(head.sessionId)?.head ?? active.get(head.sessionId)?.head;
+        return owner && sameHead(owner, head) && liveAction(record) ? { status: 'waiting' } : { status: 'blocked', reason: '模型切换状态未确认，请先恢复原模型' };
+      }
+      const readiness = session.workerId ? deps.gateway.sessionStartReadiness?.(session.id, session.workerId) : undefined;
+      if (!session.agentSessionRef && !deps.hosting.has(session.id)) return { status: 'host' };
+      if (readiness?.state === 'starting' || readiness?.state === 'offline' || startupBusy(session.id)) return { status: 'waiting' };
+      if (session.model === head.selection.model && session.workerId && validRef(session.agentSessionRef) && await ready(session.id) && readiness?.state === 'ready' && deps.gateway.supportsTurnModel?.(session.id, session.workerId, readiness.startAttemptId)) {
+        queued.set(session.id, { head, generation: readiness.startAttemptId });
+        return { status: 'ready', generation: readiness.startAttemptId, agentSessionRef: session.agentSessionRef };
+      }
+      if (!session.workerId || !validRef(session.agentSessionRef)) return { status: 'blocked', reason: '无法确认原运行时，请先恢复会话' };
+      if (readiness?.state === 'ready' && !deps.gateway.supportsTurnModel?.(session.id, session.workerId, readiness.startAttemptId)) return { status: 'blocked', reason: 'Worker 不支持安全逐条模型派发，请升级 Worker' };
+      if (readiness?.state === 'ready') {
+        const started = await this.beginLocked(actor, session.id, { mode: 'hot', model: head.selection.model, expectedModel: session.model }, head);
+        return started.ok && started.value.state === 'switching' ? { status: 'waiting' } : { status: 'blocked', reason: started.ok ? '模型切换未确认，请恢复原模型' : started.error.message };
+      }
+      if (readiness?.state === 'untracked') {
+        const started = await this.beginLocked(actor, session.id, head.selection.model === session.model ? { verify: true, expectedModel: session.model } : { model: head.selection.model, expectedModel: session.model }, head);
+        return started.ok && started.value.state === 'restarting' ? { status: 'waiting' } : { status: 'blocked', reason: started.ok ? '模型恢复未确认' : started.error.message };
+      }
+      return { status: 'blocked', reason: '原运行时不可验证，请恢复会话或升级 Worker' };
+    },
+    async verify(head: QueuedModelHead, generation: string): Promise<boolean> {
+      const owner = queued.get(head.sessionId);
+      if (!owner || owner.generation !== generation || !sameHead(owner.head, head) || store.byId(head.sessionId)) return false;
+      const actor = await validQueuedHead(head, true);
+      if (!actor) return false;
+      const allowed = await authorized(actor, head.sessionId);
+      if (!allowed.ok) return false;
+      const { session, project } = allowed.value;
+      if (session.agentId !== head.selection.agentId || session.model !== head.selection.model || !session.workerId || !validRef(session.agentSessionRef) || !await ready(session.id) || (parseHubModel(session.model) && !await actorCanUse(actor, session.model, project?.teamId ?? null))) return false;
+      const readiness = deps.gateway.sessionStartReadiness?.(session.id, session.workerId);
+      return readiness?.state === 'ready' && readiness.startAttemptId === generation && !!deps.gateway.supportsTurnModel?.(session.id, session.workerId, generation);
+    },
     async get(actor: Subject | null, id: string): Promise<Result<ModelSwitchStatus, DomainError>> {
       const allowed = await authorized(actor, id);
       if (!allowed.ok) return allowed;
@@ -216,41 +299,49 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
       const before = await authorized(actor, id);
       if (!before.ok) return before;
       let hotResult: Promise<State> | undefined;
-      const result = await withActiveTask(deps, before.value.session.taskId, () => deps.queue.run(asSessionId(id), async () => {
+      const result = await withActiveTask(deps, before.value.session.taskId, () => deps.queue.run(asSessionId(id), () => this.beginLocked(actor, id, request, undefined, (promise) => { hotResult = promise; })));
+      return result.ok && hotResult ? ok(await hotResult) : result;
+    },
+    // Caller owns the session queue. Never wait here for a Worker receipt.
+    async beginLocked(actor: Subject | null, id: string, request: ModelSwitchRequest, head?: QueuedModelHead, onHot?: (promise: Promise<State>) => void): Promise<Result<State, DomainError>> {
         const checked = await authorized(actor, id);
         if (!checked.ok) return checked;
         const { session, project } = checked.value;
         if (startupBusy(id)) return err(conflict('会话启动准备尚未完成'));
         if ('mode' in request && request.mode === 'hot') {
+          const sameSource = !!head && sameModelScope(session.model, request.model);
+          const relayRequired = !sameSource || !!parseHubModel(session.model) || !!parseHubModel(request.model);
           if (!request.expectedModel || request.expectedModel !== session.model || !validModel(request.model) || request.model === session.model) return err(conflict('原模型或目标模型无效'));
-          if (!sendHot || !session.workerId || !validRef(session.agentSessionRef) || !project || !proven.get(id)?.modern || !deps.gateway.supportsOpenCodeRelayCatalog?.(session.workerId) || store.byId(id) || !await ready(id) || await hasPendingWork(session.id)) return err(unavailable('当前会话不支持安全热切换'));
+          if (!sendHot || !session.workerId || !validRef(session.agentSessionRef) || !project || !proven.get(id)?.modern || (relayRequired && !deps.gateway.supportsOpenCodeRelayCatalog?.(session.workerId)) || store.byId(id) || !await ready(id) || await hasPendingWork(session.id, head)) return err(unavailable('当前会话不支持安全热切换；请先撤销排队消息，再显式确认手动切换或创建新会话'));
           const branch = await admitBranchSession(deps, id); if (!branch.ok) return branch;
           const handoff = await handoffRecord(deps, id); if (!handoff.ok) return handoff;
           if (handoff.value && !(await handoffFirstEnded(deps, handoff.value))) return err(conflict('交接首轮尚未完成'));
-          const principal = await hotActor(actor, session);
-          if (!principal || !await actorCanUse(principal, request.model, project.teamId ?? null)) return err(unavailable('目标模型不可用于安全热切换'));
-          const candidates: string[] = await providers.hotRelayModels(id, session.workerId, session.model).catch((): string[] => []);
-          if (!candidates.includes(request.model)) return err(unavailable('目标模型不可用于安全热切换'));
+          const principal = head ? await validQueuedHead(head) : await hotActor(actor, session);
+          if (!principal || (parseHubModel(session.model) && !await actorCanUse(principal, session.model, project.teamId ?? null)) || (parseHubModel(request.model) && !await actorCanUse(principal, request.model, project.teamId ?? null))) return err(unavailable('原模型或目标模型授权不可用于安全热切换'));
+          const candidates: string[] = !relayRequired ? session.optionSpec.filter((o) => o.id === 'model' && o.kind === 'select').flatMap((o) => optionValues(o).filter((c) => c.metadata?.selectable !== false).map((c) => c.value)) : await providers.hotRelayModels(id, session.workerId, session.model).catch((): string[] => []);
+          if (!candidates.includes(request.model)) return err(unavailable('目标模型不可用于安全热切换；请先撤销排队消息，再显式确认手动切换或创建新会话'));
           const proof = proven.get(id)!;
           const freshAllowed = await authorized(actor, id);
           if (!freshAllowed.ok) return freshAllowed;
-          const freshPrincipal = await hotActor(actor, session);
-          if (!freshPrincipal || !await actorCanUse(freshPrincipal, request.model, freshAllowed.value.project?.teamId ?? null) || !proof || !identityValid(id, proof) || !stillOriginal(session, freshAllowed.value.session) || await hasPendingWork(session.id) || store.byId(id)) return err(conflict('会话状态已改变'));
+          const freshPrincipal = head ? await validQueuedHead(head) : await hotActor(actor, session);
+          if (!freshPrincipal || (parseHubModel(session.model) && !await actorCanUse(freshPrincipal, session.model, freshAllowed.value.project?.teamId ?? null)) || (parseHubModel(request.model) && !await actorCanUse(freshPrincipal, request.model, freshAllowed.value.project?.teamId ?? null)) || !proof || !identityValid(id, proof) || !stillOriginal(session, freshAllowed.value.session) || await hasPendingWork(session.id, head) || store.byId(id)) return err(conflict('会话状态已改变'));
           const input: ModelResumeClaim = { sessionId: id, workerId: session.workerId, ref: session.agentSessionRef, originalModel: session.model, target: request.model, attemptId: `hot-${crypto.randomUUID()}`, connectionId: proof.connectionId };
           if (!store.claim(input)) return err(conflict('模型切换状态已改变'));
           let token: string | null = null;
-          try { token = await providers.prepareHotRelay(id, session.workerId, session.model, request.model); } catch { /* fail closed */ }
-          if (!token) { providers.revoke(id); store.unknown(input); this.invalidate(id); return ok({ state: 'unknown', target: input.target, mode: 'hot', restoreAllowed: true } as State); }
+          if (relayRequired) try { token = await providers.prepareHotRelay(id, session.workerId, session.model, request.model); } catch { /* fail closed */ }
+          if (relayRequired && !token) { providers.revoke(id); store.unknown(input); this.invalidate(id); return ok({ state: 'unknown', target: input.target, mode: 'hot', restoreAllowed: true } as State); }
           const current = await deps.sessions.byId(session.id);
           const finalAllowed = await authorized(actor, id);
-          if (!finalAllowed.ok || !stillOriginal(session, finalAllowed.value.session) || !stillOriginal(session, current) || store.byId(id)?.attemptId !== input.attemptId || startupBusy(id) || !await ready(id) || await hasPendingWork(session.id) || proven.get(id) !== proof || !identityValid(id, proof)) {
-            try { if (!providers.abortHotRelay(id, session.workerId, token)) providers.revoke(id); } catch { providers.revoke(id); }
+          const finalPrincipal = head ? await validQueuedHead(head) : await hotActor(actor, session);
+          if (!finalAllowed.ok || !finalPrincipal || (parseHubModel(session.model) && !await actorCanUse(finalPrincipal, session.model, finalAllowed.ok ? finalAllowed.value.project?.teamId ?? null : null)) || (parseHubModel(request.model) && !await actorCanUse(finalPrincipal, request.model, finalAllowed.ok ? finalAllowed.value.project?.teamId ?? null : null)) || !stillOriginal(session, finalAllowed.value.session) || !stillOriginal(session, current) || store.byId(id)?.attemptId !== input.attemptId || startupBusy(id) || !await ready(id) || await hasPendingWork(session.id, head) || proven.get(id) !== proof || !identityValid(id, proof)) {
+            try { if (token && !providers.abortHotRelay(id, session.workerId, token)) providers.revoke(id); } catch { providers.revoke(id); }
             store.unknown(input); this.invalidate(id); return ok({ state: 'unknown', target: input.target, mode: 'hot', restoreAllowed: true } as State);
           }
           let finish!: (state: State) => void;
-          hotResult = new Promise<State>((resolve) => { finish = resolve; });
+          const hotResult = new Promise<State>((resolve) => { finish = resolve; });
+          onHot?.(hotResult);
           const timer = setTimeout(() => { void deps.queue.run(session.id, async () => this.failRelayHot(id, input.attemptId)); }, 30_000); timer.unref();
-          relayHot.set(id, { input, token, proof, actor: freshPrincipal, timer, finish });
+          relayHot.set(id, { input, token, proof, actor: freshPrincipal, head, timer, finish });
           proven.delete(id);
           try {
             const sent = await sendHot({ kind: 'set_option', sessionId: session.id, optionId: 'model', value: input.target, requestId: input.attemptId });
@@ -283,9 +374,11 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
         }
         const model = restoring ? prior!.originalModel : verifying ? session.model : request.model;
         if (!validModel(model)) return err(invalid('模型无效'));
-        if (await hasPendingWork(session.id)) return err(conflict('会话繁忙或送达状态未确认'));
+        if (await hasPendingWork(session.id, head)) return err(conflict('会话繁忙或送达状态未确认'));
+        if (head && !await validQueuedHead(head)) return err(conflict('提交者授权或队首已改变'));
         const tracked = !confirmingAbsent && await ready(id, !restoring);
-        const original = !restoring && !tracked ? await inspectOriginal(session) : undefined;
+        const original = !restoring && !tracked ? await inspectOriginal(session, head) : undefined;
+        if (head && original?.state !== 'absent') return err(unavailable('原运行时可能仍存在；请先撤销排队消息，再显式确认手动切换，或创建新会话'));
         if (!tracked && (confirmingAbsent ? original?.state !== 'absent' : original?.state !== 'matched')) {
           return err(unavailable('原会话和模型无法确认，请重新查看状态'));
         }
@@ -328,7 +421,7 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
           const place = await untrackedLocation(session);
           if (place.state !== 'eligible' || place.connectionId !== connectionId || place.root !== where.root) return err(unavailable('原会话状态无法验证'));
         } else if (!await ready(id, !restoring)) return err(unavailable('原模型运行状态无法确认'));
-        if (await hasPendingWork(session.id)) return err(conflict('会话繁忙或送达状态未确认'));
+        if (await hasPendingWork(session.id, head)) return err(conflict('会话繁忙或送达状态未确认'));
         const latestWhere = await locationOf(deps, project, session);
         const current = await deps.sessions.byId(session.id);
         const currentPrior = store.byId(id);
@@ -341,26 +434,29 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
           || (expectation ? deps.gateway.sessionStartReadiness?.(session.id, session.workerId).state !== 'untracked' || deps.gateway.sessionModelResumeInspectionConnection?.(session.workerId) !== connectionId || proofValid(id, session.workerId, session.agentSessionRef, session.model)
             : !restoring && !proofValid(id, session.workerId, session.agentSessionRef, session.model))
           || (confirmingAbsent && !savedModelMatches(current))) return err(conflict('会话状态已改变'));
+        if (head) {
+          const principal = await validQueuedHead(head);
+          if (!principal || (parseHubModel(session.model) && !await actorCanUse(principal, session.model, project.teamId ?? null)) || (parseHubModel(model) && !await actorCanUse(principal, model, project.teamId ?? null))) return err(conflict('提交者授权、模型授权或队首已改变'));
+        }
         if (!(restoring ? store.restore(input) : store.claim(input))) return err(conflict('模型重启状态已改变'));
         proven.delete(id);
         const previous = active.get(id); if (previous) clearTimeout(previous.timer);
         const timer = setTimeout(() => { void deps.queue.run(session.id, async () => markUnknown(input)); }, 30_000); timer.unref();
-        active.set(id, { input, timer });
+        active.set(id, { input, head, timer });
         try { const sent = await deps.gateway.dispatch(command); if (!sent.ok) markUnknown(input); }
         catch { markUnknown(input); }
         return ok(await state(id));
-      }));
-      return result.ok && hotResult ? ok(await hotResult) : result;
     },
     failRelayHot(id: string, requestId: string) {
       const entry = relayHot.get(id);
       if (!entry || entry.input.attemptId !== requestId) return;
       if (!sameClaim(store.byId(id) ?? undefined, entry.input)) { discardRelayHot(entry); return; }
       clearTimeout(entry.timer); relayHot.delete(id); store.unknown(entry.input);
-      try { if (!providers.abortHotRelay(id, entry.input.workerId, entry.token)) providers.revoke(id); }
+      try { if (entry.token && !providers.abortHotRelay(id, entry.input.workerId, entry.token)) providers.revoke(id); }
       catch { providers.revoke(id); }
       this.invalidate(id);
       entry.finish({ state: 'unknown', target: entry.input.target, mode: 'hot', restoreAllowed: true });
+      if (entry.head) wake?.(id);
     },
     async relayHotReceipt(workerId: string, id: string, requestId: string, optionId: string, outcome: 'applied' | 'rejected' | 'unknown', options: unknown, isCurrent: () => boolean, attestation?: { startAttemptId: string; agentSessionRef: string; modelCurrent: string }): Promise<boolean> {
       const initial = relayHot.get(id);
@@ -370,20 +466,24 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
         const { input, proof, token } = entry;
         if (!sameClaim(store.byId(id) ?? undefined, input) || store.byId(id)?.state !== 'claimed') { this.failRelayHot(id, requestId); return; }
         const session = await deps.sessions.byId(asSessionId(id));
-        if (optionId !== 'model' || outcome !== 'applied' || workerId !== input.workerId || !attestation || attestation.startAttemptId !== proof.attemptId || attestation.agentSessionRef !== input.ref || attestation.modelCurrent !== input.target || !isCurrent() || !identityValid(id, proof) || !session || session.workerId !== input.workerId || session.agentSessionRef !== input.ref || session.model !== input.originalModel || startupBusy(id) || await hasPendingWork(session.id) || relayHot.get(id) !== entry || !isCurrent() || !identityValid(id, proof)) { this.failRelayHot(id, requestId); return; }
+          if (optionId !== 'model' || outcome !== 'applied' || workerId !== input.workerId || !attestation || attestation.startAttemptId !== proof.attemptId || attestation.agentSessionRef !== input.ref || attestation.modelCurrent !== input.target || !isCurrent() || !identityValid(id, proof) || !session || session.workerId !== input.workerId || session.agentSessionRef !== input.ref || session.model !== input.originalModel || startupBusy(id) || await hasPendingWork(session.id, entry.head) || relayHot.get(id) !== entry || !isCurrent() || !identityValid(id, proof)) { this.failRelayHot(id, requestId); return; }
         try {
-          if (await hasPendingWork(session.id) || !stillOriginal(session, await deps.sessions.byId(session.id)) || relayHot.get(id) !== entry || !isCurrent() || !identityValid(id, proof) || startupBusy(id)) { this.failRelayHot(id, requestId); return; }
-          const principal = await hotActor(entry.actor, session);
+          if (await hasPendingWork(session.id, entry.head) || !stillOriginal(session, await deps.sessions.byId(session.id)) || relayHot.get(id) !== entry || !isCurrent() || !identityValid(id, proof) || startupBusy(id)) { this.failRelayHot(id, requestId); return; }
+          const principal = entry.head ? await validQueuedHead(entry.head) : await hotActor(entry.actor, session);
           const allowed = principal && await authorized(principal, id);
-          if (!principal || !allowed || !allowed.ok || !stillOriginal(session, allowed.value.session) || !await actorCanUse(principal, input.target, allowed.value.project?.teamId ?? null)) { this.failRelayHot(id, requestId); return; }
-          if (!await providers.revalidateHotRelay(id, workerId, token) || relayHot.get(id) !== entry || !sameClaim(store.byId(id) ?? undefined, input) || store.byId(id)?.state !== 'claimed' || !isCurrent() || !identityValid(id, proof) || startupBusy(id)) { this.failRelayHot(id, requestId); return; }
-          if (!providers.commitHotRelay(id, workerId, token)) { this.failRelayHot(id, requestId); return; }
-          if (!store.settle(input, input.ref, input.target, options)) { providers.revoke(id); this.failRelayHot(id, requestId); return; }
+          if (!principal || !allowed || !allowed.ok || !stillOriginal(session, allowed.value.session) || (parseHubModel(input.originalModel) && !await actorCanUse(principal, input.originalModel, allowed.value.project?.teamId ?? null)) || (parseHubModel(input.target) && !await actorCanUse(principal, input.target, allowed.value.project?.teamId ?? null))) { this.failRelayHot(id, requestId); return; }
+          if ((token && !await providers.revalidateHotRelay(id, workerId, token)) || relayHot.get(id) !== entry || !sameClaim(store.byId(id) ?? undefined, input) || store.byId(id)?.state !== 'claimed' || !isCurrent() || !identityValid(id, proof) || startupBusy(id)) { this.failRelayHot(id, requestId); return; }
+          const finalPrincipal = entry.head ? await validQueuedHead(entry.head) : await hotActor(entry.actor, session);
+          if (!finalPrincipal || (parseHubModel(input.originalModel) && !await actorCanUse(finalPrincipal, input.originalModel, allowed.value.project?.teamId ?? null)) || (parseHubModel(input.target) && !await actorCanUse(finalPrincipal, input.target, allowed.value.project?.teamId ?? null))) { this.failRelayHot(id, requestId); return; }
+          if (token && !providers.commitHotRelay(id, workerId, token)) { this.failRelayHot(id, requestId); return; }
+          if (!store.settle(input, input.ref, input.target, options, !!entry.head)) { providers.revoke(id); this.failRelayHot(id, requestId); return; }
           clearTimeout(entry.timer); relayHot.delete(id);
           proven.set(id, { ...proof, model: input.target });
+          if (entry.head) queued.set(id, { head: entry.head, generation: proof.attemptId });
           entry.finish({ state: 'applied', target: input.target });
         } catch { this.failRelayHot(id, requestId); }
       });
+      if (initial.head) wake?.(id);
       return true;
     },
     async changed(workerId: string, id: string, metadata?: ResumeMetadata): Promise<boolean> {
@@ -408,12 +508,21 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
           return true;
         }
         if (metadata.ready.agentSessionRef !== record.ref || metadata.ready.modelResume !== record.target || !metadata.isCurrent()) return true;
-        if (!store.settle(record, metadata.ready.agentSessionRef, metadata.ready.modelResume, metadata.ready.options)) return true;
-        const entry = active.get(id); if (entry) clearTimeout(entry.timer); active.delete(id);
+        const entry = active.get(id);
+        if (entry?.head) {
+          if (readyModel(metadata.ready) !== record.target) { markUnknown(record); return true; }
+          const actor = await validQueuedHead(entry.head);
+          const allowed = actor && await authorized(actor, id);
+          if (!actor || !allowed || !allowed.ok || await hasPendingWork(asSessionId(id), entry.head) || (parseHubModel(record.originalModel) && !await actorCanUse(actor, record.originalModel, allowed.value.project?.teamId ?? null)) || (parseHubModel(record.target) && !await actorCanUse(actor, record.target, allowed.value.project?.teamId ?? null))) { markUnknown(record); return true; }
+        }
+        if (!store.settle(record, metadata.ready.agentSessionRef, metadata.ready.modelResume, metadata.ready.options, !!entry?.head)) return true;
+        if (entry) clearTimeout(entry.timer); active.delete(id);
         if (deps.gateway.acceptModelResume?.(asSessionId(id), workerId, record.attemptId, record.connectionId)) {
           deps.hosting.add(asSessionId(id), workerId);
           proven.set(id, { workerId, ref: record.ref, model: record.target, attemptId: record.attemptId, connectionId: record.connectionId, isCurrent: metadata.isCurrent, modern: metadata.ready.modelCurrent === record.target });
+          if (entry?.head) queued.set(id, { head: entry.head, generation: record.attemptId });
         }
+        if (entry?.head) wake?.(id);
       } catch { /* uncertainty retains the guard, except after a successful durable commit */ }
       return true;
     },

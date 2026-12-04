@@ -337,6 +337,7 @@ const deps: Deps = {
     probe: async (workerId) => serverGateway?.gateway.probe?.(workerId) ?? false,
     sessionStartReadiness: startReadiness,
     supportsTurnReceipt: (sessionId, workerId, startAttemptId) => serverGateway?.gateway.supportsTurnReceipt?.(sessionId, workerId, startAttemptId) ?? false,
+    supportsTurnModel: (sessionId, workerId, startAttemptId) => serverGateway?.gateway.supportsTurnModel?.(sessionId, workerId, startAttemptId) ?? false,
     supportsOpenCodeRelayCatalog: (workerId) => serverGateway?.gateway.supportsOpenCodeRelayCatalog?.(workerId) ?? false,
     sessionStartConnection: (workerId) => serverGateway?.gateway.sessionStartConnection?.(workerId) ?? null,
     sessionModelResumeConnection: (workerId, requireReverify) => serverGateway?.gateway.sessionModelResumeConnection?.(workerId, requireReverify) ?? null,
@@ -353,6 +354,7 @@ const deps: Deps = {
       const gateway = serverGateway?.gateway;
       if (!gateway) return err(unavailable('worker 通道尚未就绪'));
       const guard = modelResumes.byId(command.sessionId);
+      if (command.kind === 'set_option' && command.optionId === 'model' && await modelResume.holdsTurn(command.sessionId)) return err(unavailable('消息模型派发正在准备'));
       if (guard && !(command.kind === 'start_session' && command.requireModelResume === true && guard.state === 'claimed' && command.startAttemptId === guard.attemptId && command.expectedStartConnectionId === guard.connectionId && command.workerId === guard.workerId && command.resume?.agentSessionRef === guard.ref && command.options.model === guard.target)) return err(unavailable('模型重启尚未确认'));
       if (command.kind === 'set_option' && command.optionId === 'model') await modelResume.beginHotChange(command.sessionId, command.requestId, typeof command.value === 'string' ? command.value : undefined);
       const start = command.kind === 'start_session' ? command : null;
@@ -449,8 +451,21 @@ const deps: Deps = {
         if (ready.state !== 'ready' || ready.startAttemptId !== command.startAttemptId)
           return err({ ...unavailable('运行时已发生变化，消息尚未发送'), deliveryDeferred: true as const });
       }
+      if (command.kind === 'prompt' && command.turnModel) {
+        const { head, generation, agentSessionRef } = command.turnModel;
+        const current = await deps.sessions.byId(command.sessionId);
+        if (head.sessionId !== command.sessionId || head.headId !== command.deliveryId || generation !== command.startAttemptId || !command.dispatchAttemptId || current?.agentSessionRef !== agentSessionRef || !await modelResume.verify(head, generation)) return err({ ...unavailable('消息模型或授权已改变，尚未发送'), deliveryDeferred: true as const });
+        // verify is the last asynchronous check: gateway must apply its own
+        // generation/model/ref fence synchronously at the actual Worker send.
+      }
+      if (command.kind === 'set_option' && command.optionId === 'model' && await modelResume.holdsTurn(command.sessionId)) return err(unavailable('消息模型派发正在准备'));
+      // Recheck after asynchronous authorization, including the final model
+      // verification, so another durable claim cannot slip into the interval.
+      const dispatchGuard = modelResumes.byId(command.sessionId);
+      if (dispatchGuard && !(command.kind === 'start_session' && command.requireModelResume === true && dispatchGuard.state === 'claimed' && command.startAttemptId === dispatchGuard.attemptId && command.expectedStartConnectionId === dispatchGuard.connectionId)) return err(unavailable('模型重启尚未确认'));
       gatewayInvoked = true;
       const sent = await gateway.dispatch(effective);
+      if (command.kind === 'prompt' && command.turnModel) modelResume.finishTurn(command.turnModel.head, command.turnModel.generation);
       if (!sent.ok) return sent;
       // 记下会话开始时的 HEAD（ADR 0025 决定 7）：diff 默认对它比；失败不影响会话
       if (command.kind === 'start_session') {
@@ -512,6 +527,19 @@ const deps: Deps = {
   queue: createSessionQueue(),
   now: () => Date.now(),
   deliveries: store.deliveries,
+  humanPrompts: store.humanPrompts,
+  turnModels: {
+    admit: async (session) => {
+      const current = await store.sessions.byId(session.id);
+      if (!current || current.agentId !== 'opencode' || current.agentId !== session.agentId || current.workerId !== session.workerId || current.botId != null) return false;
+      if (await store.workspaceDelegations.byExecutionSession(session.id) || await botOfSession(session.id) || await store.messages.spawnOf(session.id) || await store.groups.memberOfSession(session.id)) return false;
+      const provenance = await store.provenance.get(session.id);
+      return provenance?.via !== 'bot' && provenance?.via !== 'group';
+    },
+    prepare: (head) => modelResume.prepare(head),
+    verify: (head, generation) => modelResume.verify(head, generation),
+    allowIngress: (id) => modelResume.allowIngress(id)
+  },
   branchAttempts: store.branchAttempts,
   agentHandoffs: store.agentHandoffs,
   modelResumes,
@@ -1086,7 +1114,7 @@ const syncAssets = (workerId: string) =>
 const modelResume = createModelResume(deps, modelResumes, providerWiring, (id) => preparingStarts.has(asSessionId(id)) || finishingStatuses.has(asSessionId(id)), async (command) => {
   const claim = modelResumes.byId(command.sessionId);
   const gateway = serverGateway?.gateway;
-  if (!gateway || !claim || claim.state !== 'claimed' || claim.attemptId !== command.requestId || claim.target !== command.value || gateway.sessionModelResumeConnection?.(claim.workerId) !== claim.connectionId || !gateway.supportsOpenCodeRelayCatalog?.(claim.workerId)) return err(unavailable('模型切换连接已改变'));
+  if (!gateway || !claim || claim.state !== 'claimed' || claim.attemptId !== command.requestId || claim.target !== command.value || gateway.sessionModelResumeConnection?.(claim.workerId) !== claim.connectionId) return err(unavailable('模型切换连接已改变'));
   const dispatched = await gateway.dispatch(command);
   return dispatched.ok ? ok(undefined) : dispatched;
 }, async (actor, session) => {
@@ -1095,6 +1123,12 @@ const modelResume = createModelResume(deps, modelResumes, providerWiring, (id) =
   const login = (await store.logins.forUser(principal.user.id)).find((item) => item.id === principal.loginId && item.expiresAt > Date.now());
   if (!login) return null;
   return loadActor(store.users, store.access, principal.user.id, principal.loginId);
+}, async (head) => {
+  const login = (await store.logins.forUser(asUserId(head.actorId))).find((item) => item.id === head.loginId && item.expiresAt > Date.now());
+  return login ? loadActor(store.users, store.access, head.actorId, head.loginId) : null;
+}, (id) => {
+  // Schedule after the queue-owning receipt callback has returned.
+  queueMicrotask(() => { void releaseAfterTurn({ ...deps, deliveries: store.deliveries }, id).catch(() => log('模型准备后检查送达队列失败')); });
 });
 const handoffStartup = createAgentHandoffStartup({
   store: store.agentHandoffs,

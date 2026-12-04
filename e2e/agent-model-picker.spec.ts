@@ -62,8 +62,6 @@ for (const width of [1280, 390]) {
     const headers = { origin: baseURL!, 'x-hub-csrf': csrf };
     const workerId = await ensureFakeWorker(page, baseURL!);
     const dir = mkdtempSync(join(tmpdir(), 'agent-model-'));
-    let releaseRead: (() => void) | undefined;
-    let release: (() => void) | undefined;
     let chunk: Awaited<ReturnType<typeof holdPickerChunk>> | undefined;
     try {
       const project = await (await page.request.post('/api/projects', { data: { name: `Agent 模型 ${width} ${Date.now()}`, rootPath: dir, workerId }, headers })).json() as { id: string };
@@ -74,7 +72,7 @@ for (const width of [1280, 390]) {
       const writes: string[] = [];
       page.on('request', (request) => {
         const path = new URL(request.url()).pathname;
-        if (request.method() === 'POST' && /\/api\/sessions\/(derive|[^/]+\/(options|prompt|agent-handoff))$/.test(path)) writes.push(path);
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method()) && path.startsWith('/api/')) writes.push(path);
       });
       await page.route('**/api/workers', async (route) => {
         const result = await route.fetch();
@@ -83,8 +81,8 @@ for (const width of [1280, 390]) {
         worker.agentModels = [...(worker.agentModels ?? []), { agentId: 'another-acp', models: ['other/model'], defaultModel: 'other/model', readiness: { state: 'ready' }, nativeHandoff: true }];
         await route.fulfill({ response: result, json: workers });
       });
-      let current = 'local/a';
-      let saved = 'local/a';
+      const current = 'local/a';
+      const saved = 'local/a';
       let effort = 'low';
       let revision = Date.now();
       let includeModel = true;
@@ -101,50 +99,18 @@ for (const width of [1280, 390]) {
         body.sessions = body.sessions.map((s: any) => s.id === session.id ? inject(s) : s);
         await route.fulfill({ response: result, json: body });
       });
-      let reads = 0;
-      let holdRead = false;
       await page.route(new RegExp(`/api/sessions/${session.id}$`), async (route) => {
-        reads++;
         const result = await route.fetch();
         const body = inject(await result.json());
-        if (holdRead) {
-          holdRead = false;
-          await new Promise<void>((resolve) => { releaseRead = resolve; });
-        }
         await route.fulfill({ response: result, json: body }).catch(() => {});
       });
-      let mode: 'delayed' | 'saved' | 'unconfirmed' | 'rejected' | 'mismatch' | 'stale' = 'delayed';
-      let posts = 0;
       await page.route(`**/api/sessions/${session.id}/options`, async (route) => {
         const request = route.request().postDataJSON();
-        if (request.optionId === 'effort') {
-          effort = request.value;
-          revision += 1000;
-          const body = await (await page.request.get(`/api/sessions/${session.id}`)).json();
-          await route.fulfill({ json: { state: 'confirmed', session: inject(body) } });
-          return;
-        }
-        posts++;
-        expect(request).toEqual({ optionId: 'model', value: mode === 'delayed' ? 'local/b' : 'local/a', confirm: true });
+        expect(request.optionId).toBe('effort');
+        effort = request.value;
+        revision += 1000;
         const body = await (await page.request.get(`/api/sessions/${session.id}`)).json();
-        if (mode === 'stale') {
-          current = 'local/a';
-          saved = 'local/a';
-          const staleReceipt = inject(body);
-          current = 'local/b';
-          saved = 'local/b';
-          revision += 1000;
-          await new Promise<void>((resolve) => { release = resolve; });
-          await route.fulfill({ json: { state: 'confirmed', session: staleReceipt } }).catch(() => {});
-          return;
-        }
-        if (mode === 'delayed') {
-          await new Promise<void>((resolve) => { release = resolve; });
-          current = 'local/b';
-          saved = 'local/b';
-        }
-        if (mode === 'saved') saved = 'local/a';
-        await route.fulfill({ json: { state: mode === 'delayed' || mode === 'mismatch' ? 'confirmed' : mode, session: inject(body) } }).catch(() => {});
+        await route.fulfill({ json: { state: 'confirmed', session: inject(body) } });
       });
       const focusUrl = `/#/p/${project.id}/focus/${session.id}`;
       chunk = await holdPickerChunk(page);
@@ -156,7 +122,7 @@ for (const width of [1280, 390]) {
       const compact = width < 640;
       const showOptions = async () => { if (compact) await showSessionOptions(page); };
       const hideOptions = async () => { if (compact) await hideSessionOptions(page); };
-      await expect(picker).toContainText('a');
+      await expect(picker).toContainText('沿用会话模型');
       await showOptions();
       await expect(page.getByRole('combobox', { name: '思考强度' })).toBeVisible();
       await expect(page.getByRole('combobox', { name: '模式 Agent' })).toBeVisible();
@@ -197,7 +163,7 @@ for (const width of [1280, 390]) {
       await expect(dialog.getByTestId('session-model-current')).toContainText('当前会话：');
       await expect(dialog).toContainText('本机 · local');
       await expect(dialog).toContainText('Hub · hub-demo');
-      await expect(row('hub-demo/c')).toContainText('新建会话');
+      await expect(row('hub-demo/c')).not.toContainText('新建会话');
       await expect(dialog).toHaveAttribute('data-side', 'top');
       await expect.poll(countWholeRows).toBeGreaterThanOrEqual(4);
       await settled(dialog);
@@ -209,10 +175,10 @@ for (const width of [1280, 390]) {
       } else {
         await search.press('ArrowDown');
         await search.press('ArrowDown');
+        await search.press('ArrowDown');
         await expect(row('local/b')).toHaveAttribute('data-highlighted', '');
         await expect(row('local/b')).not.toHaveAttribute('data-current');
         await expect(row('local/a')).not.toHaveAttribute('data-current');
-        await expect(row('local/a')).toContainText('最近报告');
         await search.evaluate((input) => {
           input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
           for (const key of ['Enter', 'Escape']) input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, isComposing: true }));
@@ -229,7 +195,7 @@ for (const width of [1280, 390]) {
           chunk = await holdPickerChunk(page);
           await page.reload();
           await draft.fill('保留草稿');
-          await expect(picker).toContainText('a');
+          await expect(picker).toContainText('沿用会话模型');
           expect(chunk.requests()).toBe(0);
           return chunk;
         };
@@ -346,99 +312,39 @@ for (const width of [1280, 390]) {
       await search.fill('local/b');
       await search.press('ArrowDown');
       await search.press('Enter');
-      const notice = page.getByTestId('option-feedback').filter({ hasText: '模型：' });
-      await expect(notice).toHaveAttribute('data-state', 'pending');
-      await expect(picker).toContainText('a');
+      await expect(picker).toContainText('b');
       await expectDraft(draft, '保留草稿');
+      await expect(page.getByTestId('model-switch-confirm')).toHaveCount(0);
+      await expect(page.getByTestId('model-switch-resume')).toHaveCount(0);
+      await expect(page.getByTestId('model-switch-deferred')).toHaveCount(0);
+      expect(writes).toEqual([]);
       await picker.click();
       await expect(dialog.getByTestId('session-model-current')).toContainText('local/a');
-      await expect(dialog.getByTestId('session-model-next')).toContainText('等待切换回执：local/b');
+      await expect(dialog.getByTestId('session-model-next')).toHaveCount(0);
       await expect(row('local/a')).not.toHaveAttribute('data-current');
-      await expect(row('local/b')).toBeDisabled();
+      await expect(row('local/b')).not.toHaveAttribute('data-current');
+      await expect(row('local/b')).toContainText('已选');
       await expect.poll(countWholeRows).toBeGreaterThanOrEqual(2);
       await settled(dialog);
-      await page.screenshot({ path: testInfo.outputPath(`focus-pending-${width}.png`) });
-      await page.keyboard.press('Escape');
-      holdRead = true;
-      release?.();
-      await expect(notice).toHaveCount(0);
-      await expect(picker).toContainText('b');
-      await expect.poll(() => releaseRead !== undefined).toBe(true);
-      await showOptions();
-      await page.getByRole('combobox', { name: '思考强度' }).selectOption('high');
-      await expect(page.getByRole('combobox', { name: '思考强度' })).toHaveValue('high');
-      releaseRead?.();
-      await expect(page.getByRole('combobox', { name: '思考强度' }).locator('option[value="max"]')).toHaveCount(1);
-      await expect(page.getByRole('combobox', { name: '思考强度' })).toHaveValue('high');
-      await hideOptions();
-      mode = 'saved';
-      await picker.click();
-      await row('local/a').click();
-      await expect(notice).toHaveAttribute('data-state', 'saved');
-      await expect(notice).toContainText('供下次启动使用');
-      await expect(picker).toContainText('b');
-      await expect(page.getByTestId('model-observation')).toContainText('最近报告的模型：local/b；保存的启动模型：local/a');
-      current = 'local/a';
-      revision += 1000;
-      await showOptions();
-      await page.getByRole('combobox', { name: '思考强度' }).selectOption('high');
-      await expect(page.getByRole('combobox', { name: '思考强度' })).toHaveValue('high');
-      await hideOptions();
-      // A newer runtime observation can supersede a historic saved action.
-      await page.goto(`/#/p/${project.id}/canvas`);
-      await page.goto(`/#/p/${project.id}/focus/${session.id}`);
-      await expect(picker).toContainText('a');
-      await expectDraft(draft, '保留草稿');
-      current = 'local/b';
-      revision += 1000;
-      await page.goto(`/#/p/${project.id}/canvas`);
-      await page.goto(`/#/p/${project.id}/focus/${session.id}`);
-      await expect(picker).toContainText('b');
-      mode = 'rejected';
-      await picker.click();
-      await row('local/a').click();
-      await expect(notice).toHaveAttribute('data-state', 'rejected');
-      await expect(picker).toContainText('b');
-      mode = 'stale';
-      release = undefined;
-      await picker.click();
-      await row('local/a').click();
-      await expect.poll(() => release !== undefined).toBe(true);
-      await page.goto(`/#/p/${project.id}/canvas`);
-      await page.goto(`/#/p/${project.id}/focus/${session.id}`);
-      await expect(picker).toContainText('b');
-      release?.();
-      await expect(notice).toHaveCount(0);
-      await expect(picker).toContainText('b');
-      await showOptions();
-      await expect(page.getByRole('combobox', { name: '思考强度' })).toHaveValue('high');
-      await hideOptions();
-      mode = 'mismatch';
-      await picker.click();
-      await row('local/a').click();
-      await expect(notice).toHaveAttribute('data-state', 'unconfirmed');
-      await picker.click();
-      await expect(dialog.getByTestId('session-model-current')).toContainText('local/b');
-      await expect(dialog.getByTestId('session-model-next')).toContainText('切换未确认：local/a');
-      await expect(row('local/b')).not.toHaveAttribute('data-current');
-      await expect(row('local/a')).toBeDisabled();
+      await page.screenshot({ path: testInfo.outputPath(`focus-selected-${width}.png`) });
       await showSessionAgent(page, 'another-acp');
       await expect(picker.locator(openCodeMark)).toBeVisible();
-      await expect(dialog.getByRole('button', { name: 'another-acp · 不可用', pressed: true }).locator('[data-agent-mark="generic"]')).toBeVisible();
-      const other = row('other/model');
-      await expect(other).toBeDisabled();
-      await expect(dialog.getByTestId('session-model-status')).toContainText('当前模型切换结果未确认');
-      expect(writes.some((path) => path.endsWith('/agent-handoff'))).toBe(false);
+      await expect(dialog.getByRole('button', { name: 'another-acp', exact: true, pressed: true }).locator('[data-agent-mark="generic"]')).toBeVisible();
+      // Browsing the ready alternate Agent offers an explicit handoff; merely choosing
+      // the current Agent's draft model did not start a switch or block that handoff.
+      await expect(row('other/model')).toBeEnabled();
+      await expect(row('other/model')).toContainText('新建会话');
+      expect(writes).toEqual([]);
       await page.keyboard.press('Escape');
-      const beforeReads = reads;
-      const beforePosts = posts;
-      await page.getByRole('button', { name: '重新查看设置' }).click();
-      await expect.poll(() => reads).toBeGreaterThan(beforeReads);
-      expect(posts).toBe(beforePosts);
-      await expect(notice).toContainText('最近读取到');
+      await showOptions();
+      await page.getByRole('combobox', { name: '思考强度' }).selectOption('high');
+      await expect(page.getByRole('combobox', { name: '思考强度' })).toHaveValue('high');
+      await hideOptions();
+      expect(writes).toEqual([`/api/sessions/${session.id}/options`]);
+      // A different, explicitly changed option does not change the draft model.
+      await expect(picker).toContainText('b');
       await expectDraft(draft, '保留草稿');
       await page.goto(`/#/p/${project.id}/canvas`);
-      await expect(page.getByTestId('option-feedback').first()).toHaveAttribute('data-state', 'unconfirmed');
       const cardPicker = page.getByTestId('session-model-trigger').first();
       await expect(cardPicker).toContainText('b');
       await (compact ? cardPicker.tap() : cardPicker.click());
@@ -511,7 +417,7 @@ for (const width of [1280, 390]) {
       }
       includeModel = false;
       await page.reload();
-      await expect(page.getByTestId('session-model-trigger').first()).toContainText('当前模型未确认');
+      await expect(page.getByTestId('session-model-trigger').first()).toContainText('沿用会话模型');
       // An unknown current model cannot be switched in place, but other advertised Agents may still be offered.
       if (compact) {
         await page.setViewportSize({ width, height: 844 });
@@ -521,16 +427,15 @@ for (const width of [1280, 390]) {
         await draft.fill('目录失败时保留草稿');
         await picker.tap();
         await expect(dialog.getByTestId('session-model-status')).toContainText('无法读取机器的 Agent 和模型');
-        await expect(dialog.getByRole('option')).toHaveCount(0);
-        await expect(dialog.getByText('没有可选模型')).toBeVisible();
+        await expect(dialog.getByRole('option')).toHaveCount(1);
+        await expect(dialog.locator('[role="option"][data-model-id=""]')).toContainText('沿用会话模型');
+        await expect(dialog.locator('[role="option"][data-model-id]:not([data-model-id=""])')).toHaveCount(0);
         await settled(dialog);
         await page.screenshot({ path: testInfo.outputPath('390-dark-focus-catalog-failure.png') });
         await expectDraft(draft, '目录失败时保留草稿');
       }
     } finally {
       chunk?.release(false);
-      releaseRead?.();
-      release?.();
       await page.unrouteAll({ behavior: 'wait' });
       rmSync(dir, { recursive: true, force: true });
     }

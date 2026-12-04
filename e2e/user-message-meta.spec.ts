@@ -30,7 +30,8 @@ for (const width of [1280, 390]) {
         const task = await post<{ id: string }>('/api/tasks', { projectId: project.id, title: '消息元信息行' });
         const session = await post<{ id: string }>('/api/sessions/derive', { taskId: task.id, agentId: FAKE_AGENT_ID, model: '' });
         await page.goto(`/#/p/${project.id}/focus/${session.id}`);
-        await expect(page.getByTestId('session-startup-status')).toHaveAttribute('data-state', 'starting');
+        await expect.poll(async () => (await (await page.request.get(`/api/sessions/${session.id}/startup`)).json()).state).toBe('starting');
+        await expect(page.getByTestId('session-startup-status')).toHaveCount(0);
         const composer = page.getByLabel('发送消息');
         await composer.fill('你好');
         await page.getByRole('button', { name: /^(发送|排队发送)$/ }).click();

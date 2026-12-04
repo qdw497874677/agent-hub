@@ -24,6 +24,7 @@ import {
   WORKER_CAPABILITY_MODEL_REVERIFY_V2,
   WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
   WORKER_CAPABILITY_TURN_RECEIPT_V1,
+  WORKER_CAPABILITY_TURN_MODEL_V1,
   modelResumeInspect,
   modelResumePrepare,
   branchAgentSessionRefSchema,
@@ -346,6 +347,7 @@ interface Registered {
   modelReverify: boolean;
   modelLiveInspect: boolean;
   turnReceipts: boolean;
+  turnModel: boolean;
   helloSessions: Set<string>;
   optionReceipt: boolean;
   branchAttempt: boolean;
@@ -683,6 +685,9 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     const readiness = sessionStartReadiness(sessionId, workerId);
     return readiness.state === 'ready' && readiness.startAttemptId === startAttemptId;
   }
+  function supportsTurnModel(sessionId: SessionId, workerId: string, startAttemptId: string): boolean {
+    return !!online(workerId)?.turnModel && supportsTurnReceipt(sessionId, workerId, startAttemptId);
+  }
   function invalidateSocket(socket: WebSocket): void {
     for (const [id, start] of starts) if (start.socket === socket) starts.delete(id);
     for (const [id, end] of endedStarts) if (end.socket === socket) endedStarts.delete(id);
@@ -760,6 +765,11 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     if (command.kind === 'prompt' && command.dispatchAttemptId !== undefined &&
         (!command.deliveryId || !command.startAttemptId || !supportsTurnReceipt(command.sessionId as SessionId, workerId, command.startAttemptId))) {
       return { ok: false, error: { ...conflict('Turn receipt negotiation changed; prompt not sent'), deliveryDeferred: true } };
+    }
+    if (command.kind === 'prompt' && command.expectedTurnModel &&
+        (!command.deliveryId || !command.startAttemptId || !command.dispatchAttemptId ||
+         !supportsTurnModel(command.sessionId as SessionId, workerId, command.startAttemptId) || !serverToWorkerSchema.safeParse(command).success)) {
+      return { ok: false, error: { ...conflict('Turn model negotiation changed; prompt not sent'), deliveryDeferred: true } };
     }
     // Reserve before send: even an exception may have handed off bytes. If the
     // ID is ever retried, neither receipt can prove which dispatch was refused.
@@ -1065,6 +1075,10 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   }
 
   function dispatchTo(command: WorkerCommand): Result<void, DomainError> {
+    if (command.kind === 'prompt' && command.turnModel &&
+      (command.turnModel.generation !== command.startAttemptId || command.turnModel.head.sessionId !== command.sessionId)) {
+      return { ok: false, error: { ...conflict('Turn model generation changed; prompt not sent'), deliveryDeferred: true } };
+    }
     const previous = starts.get(command.sessionId);
     if (previous?.modelResume && previous.state !== 'ready' && command.kind !== 'dispose'
       && !(command.kind === 'start_session' && command.requireModelResume)) {
@@ -1366,6 +1380,11 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
             canInvoke(verdict.capabilities ?? null, 'sessions') &&
             frame.capabilities?.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) === true &&
             frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
+          turnModel: !!hooks.onTurnReceipt && !!hooks.onTurnReceiptRefused &&
+            ((provenLocal && frame.origin === 'local') || ('via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId)) &&
+            canInvoke(verdict.capabilities ?? null, 'sessions') &&
+            frame.capabilities?.includes(WORKER_CAPABILITY_TURN_MODEL_V1) === true &&
+            frame.capabilities.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) && frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
           helloSessions: new Set(frame.sessions),
           optionReceipt: frame.capabilities?.includes(WORKER_CAPABILITY_OPTION_RECEIPT) === true,
           branchAttempt: frame.capabilities?.includes(WORKER_CAPABILITY_BRANCH_ATTEMPT) === true,
@@ -1412,7 +1431,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           JSON.stringify({
             kind: 'welcome',
             accepts: [WORKER_CAPABILITY_METRICS, WORKER_CAPABILITY_NATIVE_BRANCH, WORKER_CAPABILITY_SESSION_START_READY,
-              ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : [])],
+              ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []), ...(entry.turnModel ? [WORKER_CAPABILITY_TURN_MODEL_V1] : [])],
             heartbeat: { intervalMs: policy.intervalMs, missLimit: policy.missLimit, echoMs: policy.echoMs },
             ...(entry.capabilities ? { capabilities: [...entry.capabilities] } : {})
           } satisfies ServerToWorker)
@@ -1934,6 +1953,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     acceptModelResume,
     sessionStartReadiness,
     supportsTurnReceipt,
+    supportsTurnModel,
     retrySessionStart(sessionId: SessionId, workerId?: string | null): void {
       const end = endedStarts.get(sessionId);
       if (end && (!workerId || end.workerId === workerId)) endedStarts.delete(sessionId);
@@ -2296,6 +2316,7 @@ function toWire(command: WorkerCommand): ServerToWorker {
         ...(command.deliveryId ? { deliveryId: command.deliveryId } : {}),
         ...(command.startAttemptId === undefined ? {} : { startAttemptId: command.startAttemptId }),
         ...(command.dispatchAttemptId === undefined ? {} : { dispatchAttemptId: command.dispatchAttemptId }),
+        ...(command.turnModel === undefined ? {} : { expectedTurnModel: { agentId: command.turnModel.head.selection.agentId, model: command.turnModel.head.selection.model, agentSessionRef: command.turnModel.agentSessionRef } }),
         ...(command.messageOrigin === undefined ? {} : { messageOrigin: command.messageOrigin })
       };
     case 'interrupt':

@@ -49,7 +49,7 @@ import {
   searchResponseSchema,
   metadataSearchResponseSchema,
   createTaskRequest,
-  deriveSessionRequest,
+  selectedHumanDeriveSessionRequest,
   createSessionTabRequest,
   createWorkspaceRequest,
   removeWorkspaceRequest,
@@ -71,7 +71,7 @@ import {
   sessionMcpView,
   sessionSchema,
   projectFilesSchema,
-  promptRequest,
+  selectedHumanPromptRequest,
   saveLayoutRequest,
   createSessionLinkRequest,
   agentProfileInputSchema,
@@ -1119,7 +1119,7 @@ export function createApp(options: AppOptions): Hono {
   });
 
   app.post('/api/sessions/derive', async (c) => {
-    const input = await body(c, deriveSessionRequest);
+    const input = await body(c, selectedHumanDeriveSessionRequest);
     if (!input.ok) return input.response;
     const actor = subjectOf(c);
     // workspaceMode 是「现建一个临时工作空间」的档位；指定了 workspaceId 就用指定那个。
@@ -1181,6 +1181,8 @@ export function createApp(options: AppOptions): Hono {
           text: firstPrompt.text,
           ...authorOf(sender),
           ...(sender === null ? {} : { promptActor: sender.via ? 'token' : 'account' }),
+          ...(sender && !sender.via ? { humanIdentity: { actorId: sender.user.id, loginId: sender.loginId } } : {}),
+          ...(firstPrompt.modelSelection ? { modelSelection: firstPrompt.modelSelection } : {}),
           ...(firstPrompt.clientMessageId !== undefined ? { clientMessageId: firstPrompt.clientMessageId } : {})
         });
         const first = sent.ok
@@ -1235,7 +1237,7 @@ export function createApp(options: AppOptions): Hono {
       onError: (c) => fail(c, invalid('附件合计太大')) as never
     }),
     async (c) => {
-    const input = await body(c, promptRequest);
+    const input = await body(c, selectedHumanPromptRequest);
     if (!input.ok) return input.response;
     const sender = senders.get(c) ?? null;
     const result = await promptSessionUseCase(deps, {
@@ -1244,6 +1246,8 @@ export function createApp(options: AppOptions): Hono {
       attachments: input.value.attachments,
       ...authorOf(sender),
       ...(sender === null ? {} : { promptActor: sender.via ? 'token' : 'account' }),
+      ...(sender && !sender.via ? { humanIdentity: { actorId: sender.user.id, loginId: sender.loginId } } : {}),
+      ...(input.value.modelSelection ? { modelSelection: input.value.modelSelection } : {}),
       ...(input.value.clientMessageId !== undefined ? { clientMessageId: input.value.clientMessageId } : {})
     });
     // 202 = 已接收（journal + delivery 已落库），不代表 agent 已经跑完；送达状态看 /deliveries。

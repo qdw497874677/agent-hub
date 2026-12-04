@@ -86,3 +86,15 @@ test('id 生成：默认不重复，也能注入', () => {
   assert.equal(newClientMessageId(() => 'fixed-id'), 'fixed-id');
   for (const id of ids) assert.ok(id.length > 0 && id.length <= 80, `id 超长: ${id}`);
 });
+
+test('explicit retry preserves each uncertain prompt target and original identity after a new pick', async () => {
+  const { pendingRequest, pendingRequestArgs, expirePending } = await import('./pending-prompt.ts');
+  const choice = { agentId: 'opencode', model: 'provider/A' };
+  const a = pendingRequest('key-A', 'first', [], choice, 1);
+  choice.model = 'provider/B';
+  const b = pendingRequest('key-B', 'second', [], choice, 2);
+  const [uncertainA, uncertainB] = expirePending([a, b], 10_000);
+  assert.equal(uncertainA?.state, 'unknown');
+  assert.deepEqual(pendingRequestArgs(uncertainA!), ['first', [], 'key-A', { agentId: 'opencode', model: 'provider/A' }]);
+  assert.deepEqual(pendingRequestArgs(uncertainB!), ['second', [], 'key-B', { agentId: 'opencode', model: 'provider/B' }]);
+});

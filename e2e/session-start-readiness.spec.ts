@@ -32,7 +32,8 @@ for (const width of [1280, 390]) {
       const states = async () => (await deliveries()).sort((a, b) => a.seq - b.seq).map(({ state, attempt }) => `${state}:${attempt}`);
       await expect.poll(() => readCount(`${gate}.started`)).toBe(1);
       await page.goto(`/#/p/${project.id}/focus/${session.id}`);
-      await expect(startup).toHaveAttribute('data-state', 'starting');
+      await expect.poll(async () => (await (await page.request.get(`${api}/startup`)).json()).state).toBe('starting');
+      await expect(startup).toHaveCount(0);
       const composer = page.getByLabel('发送消息');
       for (const key of ['a', 'b', 'withdraw']) {
         await composer.fill(`please-mark:${key}`);
@@ -65,7 +66,8 @@ for (const width of [1280, 390]) {
 
       await expect.poll(() => readCount(`${gate}.started`)).toBe(2);
       await expect.poll(async () => (await states()).map((s) => s.split(':')[0])).toEqual(['delivered', 'delivered', 'cancelled']);
-      await expect(startup).toHaveAttribute('data-state', 'ready');
+      await expect.poll(async () => (await (await page.request.get(`${api}/startup`)).json()).state).toBe('ready');
+      await expect(startup).toHaveCount(0);
       expect([count('a'), count('b'), count('withdraw')]).toEqual([1, 1, 0]);
       const ordered = (await deliveries()).sort((a, b) => a.seq - b.seq);
       const journal = (await (await page.request.get(`${api}/events`)).json()) as Array<{ event: { kind: string; deliveryId?: string } }>;
@@ -104,7 +106,8 @@ test('连续两次在适配器前拒收后，显式重试按原队列各执行�
     };
     const states = async () => (await deliveries()).map(({ state, attempt }) => `${state}:${attempt}`);
     await page.goto(`/#/p/${project.id}/focus/${session.id}`);
-    await expect(startup).toHaveAttribute('data-state', 'ready');
+    await expect.poll(async () => (await (await page.request.get(`${api}/startup`)).json()).state).toBe('ready');
+    await expect(startup).toHaveCount(0);
     // A regular file at the expected directory makes the real Worker file write
     // fail before it invokes ACP. No external services or secrets are involved.
     mkdirSync(join(root, '.agent-hub'), { recursive: true });

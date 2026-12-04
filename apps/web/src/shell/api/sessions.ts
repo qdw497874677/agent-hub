@@ -2,6 +2,8 @@ import type { DeliveryDto, ModelSwitchReply, ModelSwitchRequest, ModelSwitchStat
 import { call, post, RequestFailed, sq } from './http.ts';
 import type { PreviewDiagnostic, PreviewWorkflow, PreviewWorkflowTarget } from './preview-types.ts';
 
+export type { ModelSelection } from './model-selection.ts';
+
 export type { PreviewDiagnostic, PreviewWorkflow, PreviewWorkflowTarget } from './preview-types.ts';
 
 export type { DeliveryDto, JournalEntryDto, PreviewLinkDto, SessionDto, SessionEventDto } from '@agent-hub/contract';

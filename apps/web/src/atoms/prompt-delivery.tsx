@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { useWorkbenchDraft } from './workbench-drafts.tsx';
-import type { AttachmentInputDto, DeliveryDto, PromptAckDto } from '../shell/api.ts';
+import type { AttachmentInputDto, DeliveryDto, ModelSelection, PromptAckDto } from '../shell/api.ts';
 import { api, RequestFailed } from '../shell/api.ts';
 import { queuedDeliveryText, uncertainSending, type QueueReason } from './turn-hint.ts';
 import {
@@ -8,6 +8,8 @@ import {
   ACK_TIMEOUT_MS,
   newClientMessageId,
   pendingLabel,
+  pendingRequest,
+  pendingRequestArgs,
   reconcilePending,
   type PendingPrompt
 } from './pending-prompt.ts';
@@ -27,7 +29,8 @@ export interface PromptSend {
   (
     text: string,
     attachments: readonly AttachmentInputDto[],
-    clientMessageId: string
+    clientMessageId: string,
+    modelSelection?: ModelSelection
   ): Promise<PromptAckDto>;
 }
 
@@ -43,7 +46,7 @@ export interface PromptDelivery {
   /** 还没写进对话的消息，按发送顺序。它们画在消息列表末尾（不是独立区块）。 */
   readonly pending: readonly PendingPrompt[];
   /** Definite rejection throws; an ambiguous outcome returns null and retains its identity. */
-  readonly deliver: (text: string, attachments?: readonly AttachmentInputDto[]) => Promise<PromptAckDto | null>;
+  readonly deliver: (text: string, attachments?: readonly AttachmentInputDto[], modelSelection?: ModelSelection) => Promise<PromptAckDto | null>;
   /** 未送达重发：沿用同一个 clientMessageId，服务端幂等，不会变成两条。 */
   readonly retry: (prompt: PendingPrompt) => Promise<PromptAckDto | null>;
   /** Only reads the journal; a missing record does not establish failure. */
@@ -76,15 +79,12 @@ export function usePromptDelivery({ sessionId, blocks, send }: UsePromptDelivery
   }, [pending, setPending]);
 
   const deliver = useCallback(
-    async (text: string, attachments: readonly AttachmentInputDto[] = []): Promise<PromptAckDto | null> => {
+    async (text: string, attachments: readonly AttachmentInputDto[] = [], modelSelection?: ModelSelection): Promise<PromptAckDto | null> => {
       const id = newClientMessageId();
-      const sentAt = Date.now();
-      setPending((previous) => [
-        ...previous,
-        { id, text, attachments: [...attachments], state: 'sending', sentAt }
-      ]);
+      const prompt = pendingRequest(id, text, attachments, modelSelection, Date.now());
+      setPending((previous) => [...previous, prompt]);
       try {
-        const ack = checkedAck(await withAckTimeout(sendRef.current(text, attachments, id)));
+        const ack = checkedAck(await withAckTimeout(sendRef.current(...pendingRequestArgs(prompt))));
         setPending((previous) =>
           previous.map((item) => (item.id === id ? { ...item, state: ack.state, seq: ack.seq } : item))
         );
@@ -118,7 +118,7 @@ export function usePromptDelivery({ sessionId, blocks, send }: UsePromptDelivery
       // 查询失败不能推断不存在；只有确认 journal 中没有才允许显式重试。
       if (await check(prompt)) return null;
       if (prompt.recovered) throw new Error('记录中暂未找到这条消息；刷新后未保存原文，无法重试。请确认后另发。');
-      const ack = checkedAck(await withAckTimeout(sendRef.current(prompt.text, prompt.attachments, prompt.id)));
+      const ack = checkedAck(await withAckTimeout(sendRef.current(...pendingRequestArgs(prompt))));
       setPending((previous) =>
         previous.map((item) => (item.id === prompt.id ? { ...item, state: ack.state, seq: ack.seq } : item))
       );

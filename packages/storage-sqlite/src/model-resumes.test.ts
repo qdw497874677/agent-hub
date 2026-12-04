@@ -32,6 +32,17 @@ test('model resume commits only the keyed exact receipt atomically', () => {
   db.close();
 });
 
+test('turn-only settlement updates observed model without changing pinned defaults', () => {
+  const { db, store, claim, options } = fixture();
+  assert.equal(store.claim(claim), true);
+  assert.equal(store.settle(claim, claim.ref, claim.target, options, true), true);
+  const row = db.prepare('SELECT model, model_pinned, options FROM sessions').get()!;
+  assert.equal(row['model'], claim.target);
+  assert.equal(row['model_pinned'], 0);
+  assert.deepEqual(JSON.parse(row['options'] as string), { model: claim.originalModel });
+  db.close();
+});
+
 test('ambiguous options use the previous valid snapshot without inventing candidates', () => {
   const { db, store, claim, options } = fixture();
   assert.equal(store.claim(claim), true);

@@ -1,11 +1,12 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { CanvasDto, SessionDto } from '../../shell/api.ts';
+import type { ModelSelection } from '../../shell/api/sessions.ts';
 import { api, coordinatorsApi, providersApi } from '../../shell/api.ts';
 import { DialogShell, INPUT, PRIMARY_BUTTON, SECONDARY_BUTTON } from '../../shell/dialog-shell.tsx';
 import { useWorkers } from '../../shell/workers.tsx';
 import { ModelPicker } from '../../atoms/model-picker.tsx';
-import { coordinatorKeys, projectKeys } from '../../shell/query-keys.ts';
+import { coordinatorKeys } from '../../shell/query-keys.ts';
 import { modelsFor, withHubModels } from '../../shell/dialogs.tsx';
 import { startBlockReason } from '../../shell/harness-gate.ts';
 import { WorkspaceChooser, choiceReady, longLivedRequest, type WorkspaceChoice } from './workspace-chooser.tsx';
@@ -27,7 +28,7 @@ export function CoordinatorDialog({
   canvas: CanvasDto;
   onClose: () => void;
   /** 开好之后把会话交给调用方打开；`created === false` 表示这条目录本来就有主会话。 */
-  onStarted: (session: SessionDto, created: boolean) => void;
+  onStarted: (session: SessionDto, created: boolean, selection?: ModelSelection) => void;
 }) {
   const projectId = canvas.project.id;
   const queryClient = useQueryClient();
@@ -36,6 +37,7 @@ export function CoordinatorDialog({
   const agent = canvas.agents.find((candidate) => candidate.id === agentId);
   const [model, setModel] = useState(agent?.defaultModel ?? '');
   const [machine, setMachine] = useState<string | null>(null);
+  const [pickedModel, setPickedModel] = useState<{ agentId: string; machine: string | null; model: string } | null>(null);
   const [choice, setChoice] = useState<WorkspaceChoice | null>(null);
   // 和派生对话框同一套模型清单：这台机器上这个 agent 认得的模型，加上 hub 提供商能给的。
   const hubModels = useQuery({ queryKey: ['hub-models', projectId], queryFn: () => providersApi.modelsExplained(projectId), retry: false });
@@ -60,15 +62,15 @@ export function CoordinatorDialog({
       } else {
         throw new Error('主会话只能放在长期工作目录里');
       }
-      return coordinatorsApi.start({ projectId, workspaceId, agentId, ...(model === '' ? {} : { model }) });
+      const selection = agentId === 'opencode' && pickedModel?.agentId === agentId && pickedModel.machine === machine && pickedModel.model === model && model !== ''
+        ? { agentId, model } : undefined;
+      const result = await coordinatorsApi.start({ projectId, workspaceId, agentId, ...(model === '' ? {} : { model }) });
+      return { ...result, selection };
     },
-    onSuccess: async (result) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: coordinatorKeys.forProject(projectId) }),
-        queryClient.invalidateQueries({ queryKey: projectKeys.canvas(projectId) }),
-        queryClient.invalidateQueries({ queryKey: ['workspaces', projectId] })
-      ]);
-      onStarted(result.session, result.created);
+    onSuccess: (result) => {
+      onStarted(result.session, result.created, result.selection);
+      void queryClient.invalidateQueries({ queryKey: coordinatorKeys.forProject(projectId) });
+      void queryClient.invalidateQueries({ queryKey: ['workspaces', projectId] });
     }
   });
 
@@ -121,6 +123,7 @@ export function CoordinatorDialog({
               const picked = canvas.agents.find((candidate) => candidate.id === event.target.value);
               setAgentId(event.target.value);
               setModel(picked?.defaultModel ?? '');
+              setPickedModel(null);
             }}
           >
             {canvas.agents.map((candidate) => (
@@ -136,8 +139,9 @@ export function CoordinatorDialog({
             scope={agentId}
             favoriteAgentId={agent?.id}
             value={model}
+            notifyReselect
             disabled={offered.models.length === 0}
-            onChange={setModel}
+            onChange={(value) => { setModel(value); setPickedModel({ agentId, machine, model: value }); }}
             items={offered.models.map((candidate) => ({ value: candidate, label: candidate }))}
             {...(offered.models.includes(model) || model === '' ? {} : { placeholder: model })}
           />

@@ -124,8 +124,8 @@ test.describe('桌面 1280', () => {
     await expect(pendingRow).toContainText('待开始');
     await expect(pendingRow.getByRole('button', { name: '开始会话：还没开始的任务-桌面' })).toBeVisible();
     await expect(page.getByRole('region', { name: `任务：有会话的任务-桌面` })).toContainText('2 条会话');
-    // 已派生但还没发第一句话：列表和侧栏都该说「就绪」，不能一边「工作中」一边「就绪」。
-    await expect(page.getByRole('region', { name: `任务：有会话的任务-桌面` }).getByText('就绪').first()).toBeVisible();
+    // 未收到事件不证明运行时就绪。
+    await expect(page.getByRole('region', { name: `任务：有会话的任务-桌面` }).getByText('待开始').first()).toBeVisible();
     // 不在底部重复任务入口；组头的独立「任务详情」按钮打开日志和「开会话」。
     await expect(page.getByText('任务 · 点一下从它再开一条会话')).toHaveCount(0);
     const group = page.getByRole('region', { name: `任务：有会话的任务-桌面` });

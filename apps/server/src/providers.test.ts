@@ -348,7 +348,12 @@ test('catalog relay fences switches, checks exact provider/model and rechecks au
     model = 'hub-second/same';
     assert.equal(await call('first'), 403);
     assert.equal(await call('second'), 200);
-    model = 'hub-second/other'; // ordinary same-provider hot option
+    const sameProvider = await wiring.prepareHotRelay('s1', 'w1', model, 'hub-second/other');
+    assert.ok(sameProvider);
+    assert.equal(await call('second'), 403);
+    assert.equal(await wiring.revalidateHotRelay('s1', 'w1', sameProvider), true);
+    assert.equal(wiring.commitHotRelay('s1', 'w1', sameProvider), true);
+    model = 'hub-second/other';
     assert.equal(await call('second', { model: 'other' }), 200);
     model = 'hub-first/same'; // unconfirmed cross-provider receipt cannot activate
     assert.equal(await call('first'), 403);

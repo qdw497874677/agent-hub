@@ -6,7 +6,7 @@ import type { RuntimeSession, SessionEvent, StartSpec } from '@agent-hub/domain'
 import { authHeaders } from '../provider-proxy.ts';
 import { createMcpEndpoint, type McpEndpoint } from '../mcp-endpoint.ts';
 import { closeTerminals } from './channels.ts';
-import { message, upstreamUrl, type LinkCtx, type SessionCommand } from './ctx.ts';
+import { denial, message, upstreamUrl, type LinkCtx, type SessionCommand } from './ctx.ts';
 import type { Transport } from './transport.ts';
 
 /**
@@ -59,6 +59,9 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
   // Active attempts cannot age out of the bounded recent-delivery cache.
   const activeDeliveries = new Set<string>();
   const receiptPrompts = new WeakMap<RuntimeSession, Map<string, { sessionId: string; startAttemptId: string; dispatchAttemptId: string; deliveryId: string }>>();
+  // Hold the model fence until a definitive terminal receipt, not merely until
+  // prompt() returns (some runtimes return before the turn completes).
+  const turnModelFences = new Map<string, { session: RuntimeSession; deliveryId: string }>();
   const completedReceipts = new Set<string>();
   const taggedSessions = new WeakSet<RuntimeSession>();
   const optionTails = new Map<string, Promise<void>>();
@@ -419,6 +422,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
 
   /** 清掉这条会话的活动记录与计时器（进程已经交出去 / 已经收掉）。 */
   function forget(sessionId: string): void {
+    turnModelFences.delete(sessionId);
     helloWitness.delete(sessionId);
     deferredIdle.delete(sessionId);
     const timer = idleTimers.get(sessionId);
@@ -654,6 +658,8 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
             if (receipt && receipt.sessionId === eventSessionId && !isUnknownOutcomeEnded(event)) {
               try {
                 const frame = ctx.turnOutbox!.complete(receipt, event as Extract<SessionEventDto, { kind: 'ended' }> & { deliveryId: string });
+                const fence = turnModelFences.get(eventSessionId);
+                if (fence?.session === session && fence.deliveryId === deliveryId) turnModelFences.delete(eventSessionId);
                 prompts!.delete(deliveryId!);
                 completedReceipts.add(deliveryId!);
                 if (completedReceipts.size > 1000) completedReceipts.delete(completedReceipts.values().next().value as string);
@@ -1014,6 +1020,14 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
    * B 一定看到 A 的会话，走「先 dispose 旧进程再拉起新进程」的替换路径。不同会话互不等待。
    */
   async function run(command: SessionCommand): Promise<void> {
+    if (command.kind === 'start_session' && turnModelFences.has(command.sessionId)) {
+      if (keyed(command)) result(newGeneration(command), 'failed', 'configuration');
+      return;
+    }
+    if (command.kind === 'set_option' && command.optionId === 'model' && turnModelFences.has(command.sessionId)) {
+      if (command.requestId) transport.sendOnOrigin(command, { type: 'option_receipt', sessionId: command.sessionId, requestId: command.requestId, optionId: command.optionId, outcome: 'rejected' });
+      return;
+    }
     const existing = generations.get(command.sessionId);
     if (existing) existing.operationEpoch = (existing.operationEpoch ?? 0) + 1;
     if (command.kind === 'start_session') return runInner(command);
@@ -1140,6 +1154,19 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       const refuse = (): void => {
         refusePrompt(command);
       };
+      const modelMatches = (): boolean => {
+        const expected = command.expectedTurnModel;
+        if (!expected) return true;
+        if (!command.deliveryId || !command.startAttemptId || !command.dispatchAttemptId || !ctx.turnModelAccepted || denial(ctx, 'sessions') || !ctx.socket ||
+            !transport.isOrigin(command, ctx.socket) || ctx.socket.readyState !== 1 || !matches() ||
+            generation?.agentId !== 'opencode' || expected.agentId !== generation.agentId || sessionAgents.get(sessionId) !== generation.agentId ||
+            optionTails.has(sessionId) || otherOperations.has(sessionId) || turnModelFences.has(sessionId)) return false;
+        try {
+          const ref = branchAgentSessionRefSchema.safeParse(session!.nativeSessionRef?.());
+          const model = sessionStartModelCurrentSchema.safeParse((session as RuntimeSession & { reportedModelCurrent?(): unknown }).reportedModelCurrent?.());
+          return ref.success && model.success && ref.data === expected.agentSessionRef && model.data === expected.model && matches() && !optionTails.has(sessionId);
+        } catch { return false; }
+      };
       // Exact active/recent dedup controls execution; Bloom positives are only
       // evidence to withhold refusal, never grounds to drop a fresh prompt.
       // Beyond the recent horizon, Hub must not replay ambiguous attempts.
@@ -1158,7 +1185,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
         return;
       }
       if (command.deliveryId && (seenDeliveries.has(command.deliveryId) || activeDeliveries.has(command.deliveryId))) return;
-      if (!matches()) { refuse(); return; }
+      if (!matches() || !modelMatches()) { refuse(); return; }
       if (command.dispatchAttemptId !== undefined) {
         if (ctx.closed) return;
         if (!command.deliveryId || !command.startAttemptId || !ctx.turnOutbox || !ctx.turnReceiptAccepted || !transport.isOrigin(command, ctx.socket!)) { refuse(); return; }
@@ -1171,6 +1198,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
         if (!prompts) { prompts = new Map(); receiptPrompts.set(session!, prompts); }
         prompts.set(command.deliveryId, key);
         taggedSessions.add(session!);
+        if (command.expectedTurnModel) turnModelFences.set(sessionId, { session: session!, deliveryId: command.deliveryId });
       }
       else taggedSessions.delete(session!);
       if (command.deliveryId) {
@@ -1241,6 +1269,10 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       return;
     }
     if (command.kind === 'set_option') {
+      if (command.optionId === 'model' && turnModelFences.has(sessionId)) {
+        if (command.requestId) transport.sendOnOrigin(command, { type: 'option_receipt', sessionId, requestId: command.requestId, optionId: command.optionId, outcome: 'rejected' });
+        return;
+      }
       const epoch = generation?.operationEpoch;
       const socket = ctx.socket;
       const idle = () => {
@@ -1353,6 +1385,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       sessionProviders.clear();
       startupWiring.clear();
       generations.clear();
+      turnModelFences.clear();
       activePrompts.clear();
       lastActivity.clear();
       prompting.clear();

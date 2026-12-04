@@ -28,7 +28,7 @@ import {
   type WorkerStatus,
   type WorkspaceBrowser
 } from '@agent-hub/domain';
-import { projectSchema, sessionSchema, taskSchema } from '@agent-hub/contract';
+import { deriveSessionRequest, promptRequest, selectedHumanDeriveSessionRequest, selectedHumanPromptRequest, projectSchema, sessionSchema, taskSchema } from '@agent-hub/contract';
 import { createApp } from './http.ts';
 import { createStreamHub } from './stream-hub.ts';
 import { buildSpecApp, openApiInfo } from './openapi/app.ts';
@@ -466,6 +466,41 @@ test('内置浏览器面：列 / 启用内置资产；机器浏览器状态；�
   assert.ok(davidUser);
   const entries = await accounts.audit!.query({ actor: 'david@b.co', limit: 50 });
   assert.ok(entries.some((e) => e.action === 'runtime.component.install' && /经令牌 bot/.test(e.detail)));
+});
+
+test('public session inputs reject modelSelection before writes without changing legacy inputs', async () => {
+  const { mint, david, api, world } = await setup();
+  const { token } = await mint(david, ['projects:read', 'projects:write', 'sessions:read', 'sessions:write', 'workers:read']);
+  const call = api(token);
+  const project = (await call('/projects', post({ name: 'p' }))).body;
+  const task = (await call('/tasks', post({ projectId: project.id, title: 't', goal: '' }))).body;
+  world.workers.push({ workerId: 'w1', label: 'w1', origin: 'remote', state: 'online' } as never);
+  const workspace = newWorkspace({ projectId: project.id, workerId: 'w1', path: '/srv/x', kind: 'long_lived', source: 'linked', now: 1 });
+  assert.ok(workspace.ok);
+  await world.deps.workspaces.save(workspace.value);
+  const base = { taskId: task.id, agentId: 'fake', model: 'm1', workspaceId: workspace.value.id };
+  const selection = { agentId: 'fake', model: 'm2' };
+  const before = (await world.deps.sessions.listAll()).length;
+  for (const placement of [undefined, 'bounded_v1']) {
+    const rejected = await call('/sessions', post({ ...base, placement, firstPrompt: { text: 'first', modelSelection: selection } }));
+    assert.equal(rejected.status, 400, JSON.stringify(rejected.body));
+    assert.match(JSON.stringify(rejected.body), /firstPrompt\.modelSelection/);
+  }
+  assert.equal((await world.deps.sessions.listAll()).length, before);
+  const session = await call('/sessions', post({ ...base, unrelated: true, firstPrompt: { text: 'first', unrelated: true } }));
+  assert.equal(session.status, 201, JSON.stringify(session.body));
+  const journalBefore = structuredClone(world.deps.sessions.journal.get(session.body.id) ?? []);
+  for (const modelSelection of [selection, null]) {
+    const rejected = await call(`/sessions/${session.body.id}/prompt`, post({ text: 'x', modelSelection }));
+    assert.equal(rejected.status, 400, JSON.stringify(rejected.body));
+    assert.match(JSON.stringify(rejected.body), /modelSelection/);
+  }
+  assert.deepEqual(world.deps.sessions.journal.get(session.body.id) ?? [], journalBefore);
+  assert.equal((await call(`/sessions/${session.body.id}/prompt`, post({ text: 'ok', unrelated: true }))).status, 202);
+  assert.equal(promptRequest.safeParse({ text: '', attachments: [] }).success, false);
+  assert.equal(deriveSessionRequest.safeParse({ ...base, firstPrompt: { text: ' ' } }).success, false);
+  assert.equal(selectedHumanPromptRequest.safeParse({ text: 'x', modelSelection: selection }).success, true);
+  assert.equal(selectedHumanDeriveSessionRequest.safeParse({ ...base, firstPrompt: { text: 'x', modelSelection: selection } }).success, true);
 });
 
 test('对话：开会话 → prompt（作者带 via）→ events / stream；审计写 via 令牌', async () => {

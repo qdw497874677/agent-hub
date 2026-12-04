@@ -10,7 +10,7 @@ export { PopoverContent } from '../ui/popover.tsx';
 
 const FOCUS = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring';
 
-export function PickerPanel({ current, currentModel, freshness, next, alternatives, catalogNotice, search, close, select }: Pick<SessionModelPickerProps, 'current' | 'currentModel' | 'freshness' | 'next' | 'alternatives' | 'catalogNotice'> & {
+export function PickerPanel({ current, currentModel, draftModel, freshness, next, alternatives, catalogNotice, search, close, select }: Pick<SessionModelPickerProps, 'current' | 'currentModel' | 'draftModel' | 'freshness' | 'next' | 'alternatives' | 'catalogNotice'> & {
   search: RefObject<HTMLInputElement | null>;
   close: () => void;
   select: (row: SessionModelRow) => void;
@@ -35,6 +35,7 @@ export function PickerPanel({ current, currentModel, freshness, next, alternativ
   const rows = items.filter(({ agent, row }) => !filter || [row.label, row.source, row.id, agent.label, ...(row.keywords ?? [])].some((text) => text.toLowerCase().includes(filter)));
   const browsingCurrent = !browsingFavorites && scope.id === current.id;
   const isCurrent = (agentId: string, row: SessionModelRow) => agentId === current.id && row.id === currentModel;
+  const isDraft = (agentId: string, row: SessionModelRow) => draftModel !== undefined && agentId === current.id && row.id === draftModel;
   const observed = current.rows.find((row) => row.id === currentModel);
   const emptyCatalogWarning = scope.rows.length === 0 && catalogNotice?.warning ? catalogNotice : undefined;
   const notice = emptyCatalogWarning ?? scope.notice ?? catalogNotice;
@@ -71,7 +72,7 @@ export function PickerPanel({ current, currentModel, freshness, next, alternativ
       value={null} inputValue={query}
       onInputValueChange={(value, details) => { if (details.reason === 'input-change' || details.reason === 'input-clear') setQuery(value); }}
       highlightItemOnHover={false} itemToStringLabel={(item) => item.row.label} itemToStringValue={(item) => JSON.stringify([item.agent.id, item.row.id])}
-      onValueChange={(item) => { if (!item) return; if (isCurrent(item.agent.id, item.row) && !next) close(); else if (!item.row.unavailable) select(item.row); }}>
+      onValueChange={(item) => { if (!item) return; if (draftModel === undefined && isCurrent(item.agent.id, item.row) && !next) close(); else if (!item.row.unavailable) select(item.row); }}>
       <div className="flex min-h-0 min-w-0 max-h-[min(298px,calc(var(--available-height)-2px))] flex-col" onKeyDownCapture={guardIme}>
         <div className="relative flex min-h-[44px] shrink-0 items-center border-b border-hair px-1">
           <Icon name="search" size={15} className="pointer-events-none absolute left-3 text-secondary" />
@@ -100,29 +101,29 @@ export function PickerPanel({ current, currentModel, freshness, next, alternativ
         <ComboboxList ref={list} aria-label={browsingFavorites ? '收藏的模型' : `${scope.label} 的模型`} data-testid="session-model-list" className="p-1">
           <ComboboxCollection>{(item: { agent: typeof current; row: SessionModelRow }) => {
             const { agent, row } = item;
-            const selected = isCurrent(agent.id, row);
+            const selected = draftModel === undefined ? isCurrent(agent.id, row) : isDraft(agent.id, row);
             const unavailable = selected ? undefined : row.unavailable;
             const detail = [browsingFavorites ? agent.label : undefined, row.source, row.label === row.id ? undefined : row.id].filter(Boolean).join(' · ');
             const favorite = favorites.has(agent.id, row.id);
             return <div key={JSON.stringify([agent.id, row.id])} className="flex min-w-0 items-center">
               <ComboboxItem value={item} disabled={!!unavailable}
               title={[row.label, detail, unavailable ?? row.detail].filter(Boolean).join('\n')}
-              data-model-id={row.id} data-current={selected && freshness.model || undefined}
+              data-model-id={row.id} data-current={draftModel === undefined && selected && freshness.model || undefined}
               data-testid={row.newSession ? 'new-session-with-model' : 'session-model-row'}
               className="h-[46px] min-w-0 flex-1 cursor-pointer justify-between gap-1.5 px-1.5 [&:not([data-disabled]):hover]:bg-hover">
               <span className="grid min-w-0 gap-px leading-tight">
                 <span className={`truncate text-sub ${unavailable ? 'text-secondary' : selected ? 'font-semibold text-primary' : 'font-medium text-primary'}`}>{row.label}</span>
                 <span className="truncate text-meta text-secondary">{detail}</span>
               </span>
-              {selected ? freshness.model ? <span className="flex shrink-0 items-center gap-1 text-meta text-success"><Icon name="check" size={14} />当前</span> : <span className="shrink-0 text-meta text-secondary">最近报告</span>
+              {selected && draftModel !== undefined ? <span className="shrink-0 text-meta text-secondary">已选</span> : selected ? freshness.model ? <span className="flex shrink-0 items-center gap-1 text-meta text-success"><Icon name="check" size={14} />当前</span> : <span className="shrink-0 text-meta text-secondary">最近报告</span>
                 : row.newSession ? <span className="shrink-0 rounded border border-hair px-1 text-meta text-secondary">新建会话</span>
                 : row.checking ? <span className="shrink-0 text-meta text-secondary">正在核对…</span>
                 : unavailable && !notice?.warning ? <span className="shrink-0 text-meta text-secondary">不可用</span> : null}
               </ComboboxItem>
-              <FavoriteStar label={`${agent.label} · ${row.label}`} favorite={favorite} disabled={!favorites.ready || favorites.pending(agent.id, row.id)} onToggle={() => {
+              {row.id ? <FavoriteStar label={`${agent.label} · ${row.label}`} favorite={favorite} disabled={!favorites.ready || favorites.pending(agent.id, row.id)} onToggle={() => {
                 if (browsingFavorites && favorite) search.current?.focus();
                 favorites.set(agent.id, row.id, !favorite);
-              }} />
+              }} /> : null}
             </div>;
           }}</ComboboxCollection>
         </ComboboxList>

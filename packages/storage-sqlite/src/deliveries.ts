@@ -3,6 +3,28 @@ import type { Delivery, DeliveryQueue } from '@agent-hub/domain';
 import { upsertSql } from './upsert.ts';
 import { inTransaction } from './tx.ts';
 
+/** Called inside the caller's transaction; shares the FIFO admission rules with human receipts. */
+export function insertPromptInQueue(db: DatabaseSync, incoming: Delivery, insertOnly = false): { delivery: Delivery; send: boolean } {
+  const head = db.prepare(`SELECT * FROM message_delivery WHERE session_id=? AND kind='prompt'
+    AND state IN ('queued','sending','undelivered') ORDER BY created_at, seq, id LIMIT 1`).get(incoming.sessionId);
+  if (head?.state === 'undelivered') {
+    let payload: unknown;
+    try { payload = JSON.parse(String(head.payload)); } catch { /* unknown payload is not safe to revive */ }
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const p = payload as Record<string, unknown>;
+      if (typeof p.text === 'string' && Array.isArray(p.parts) && !('modelSelection' in p) && !('modelActorId' in p) && !('modelLoginId' in p)) {
+        db.prepare(`UPDATE message_delivery SET state='queued', attempt=0, next_at=?, updated_at=? WHERE id=? AND state='undelivered'`)
+          .run(incoming.updatedAt, incoming.updatedAt, String(head.id));
+      }
+    }
+  }
+  const stored: Delivery = { ...incoming, state: 'queued', nextAt: head ? null : incoming.nextAt };
+  const columns = ['id', 'session_id', 'seq', 'kind', 'payload', 'state', 'attempt', 'next_at', 'last_error', 'created_at', 'updated_at'];
+  const sql = insertOnly ? `INSERT INTO message_delivery(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})` : upsertSql('message_delivery', columns);
+  db.prepare(sql).run(stored.id, stored.sessionId, stored.seq, stored.kind, JSON.stringify(stored.payload), stored.state, stored.attempt, stored.nextAt, stored.lastError, stored.createdAt, stored.updatedAt);
+  return { delivery: stored, send: !head };
+}
+
 /** 送达队列（ADR 0031 D2）。payload 是 JSON（附件只存引用，不存二进制以外的东西）。 */
 export function createSqliteDeliveries(db: DatabaseSync): DeliveryQueue {
   db.exec(`CREATE TABLE IF NOT EXISTS message_delivery (
@@ -88,13 +110,7 @@ export function createSqliteDeliveries(db: DatabaseSync): DeliveryQueue {
     async claimPrompt(incoming) {
       // 读和写之间不能让出事件循环：否则两条 prompt 都会看见空队列，各派一次。
       return inTransaction(db, () => {
-        const open = (pending.all(incoming.sessionId) as Row[]).map(toDelivery);
-        const head = open[0];
-        if (head?.state === 'undelivered') write({ ...head, state: 'queued', attempt: 0, nextAt: incoming.updatedAt, updatedAt: incoming.updatedAt });
-        const ahead = (pending.all(incoming.sessionId) as Row[]).length > 0;
-        const stored: Delivery = { ...incoming, state: 'queued', nextAt: ahead ? null : incoming.nextAt };
-        write(stored);
-        return { delivery: stored, send: !ahead };
+        return insertPromptInQueue(db, incoming);
       });
     },
     async byId(id) {

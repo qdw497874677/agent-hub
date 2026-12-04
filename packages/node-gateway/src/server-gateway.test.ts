@@ -752,6 +752,10 @@ test('session start wire IDs are optional for old peers and bounded for new fram
   assert.equal(serverToWorkerSchema.safeParse({ ...start, startAttemptId: 'a' }).success, true);
   assert.equal(serverToWorkerSchema.safeParse({ ...start, startAttemptId: '' }).success, false);
   assert.equal(serverToWorkerSchema.safeParse(prompt).success, true);
+  const expectedTurnModel = { agentId: 'opencode', model: 'provider/model', agentSessionRef: 'native' };
+  assert.equal(serverToWorkerSchema.safeParse({ ...prompt, expectedTurnModel }).success, true);
+  for (const invalid of [{ ...expectedTurnModel, model: '' }, { ...expectedTurnModel, agentSessionRef: 'pending' }, { ...expectedTurnModel, actorId: 'secret' }])
+    assert.equal(serverToWorkerSchema.safeParse({ ...prompt, expectedTurnModel: invalid }).success, false);
   assert.equal(serverToWorkerSchema.safeParse({ ...prompt, startAttemptId: 'x'.repeat(128) }).success, true);
   for (const startAttemptId of ['', 'x'.repeat(129)]) {
     assert.equal(serverToWorkerSchema.safeParse({ ...prompt, startAttemptId }).success, false);
@@ -862,6 +866,46 @@ test('turn receipt negotiation requires a bound worker; ACK requires durable acc
     await until(() => acks(next).length === 1);
     assert.deepEqual(acks(next)[0],{kind:'turn_receipt_ack_v1',sessionId:'s',startAttemptId:'gen',dispatchAttemptId:'dispatch',deliveryId:'d'});
   } finally { for (const done of waiters) done(false); await h.stop(...wires); }
+});
+
+test('turn model wire lowering is bound to current eligible socket and hides head proof', async () => {
+  const h = await harness({ gateway: { echoMs: 0 },
+    authenticate: async ({ workerId }) => ({ ok: true, via: 'credential', enrollment: { workerId, enrolledBy: 'tester', createdAt: 1 } }),
+    onTurnReceipt: async () => true, onTurnReceiptRefused: async () => true });
+  const base = ['turn_receipt_v1', WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_SESSION_START_READY];
+  const good = await h.connect('good', { capabilities: [...base, 'turn_model_v1'] });
+  const old = await h.connect('old', { capabilities: base });
+  const sessionId = asSessionId('model-session');
+  const start = { kind: 'start_session' as const, sessionId, workerId: 'good', taskId: null, agentId: 'opencode', workspaceRoot: '/tmp', origin: { kind: 'derive' as const }, resume: null, options: {}, startAttemptId: 'gen' };
+  const head = { sessionId, headId: 'private-head', actorId: 'private-actor', loginId: 'private-login', selection: { agentId: 'opencode', model: 'provider/model' } };
+  const prompt = { kind: 'prompt' as const, sessionId, text: '', parts: [], deliveryId: 'd', startAttemptId: 'gen', dispatchAttemptId: 'dispatch', turnModel: { head, generation: 'gen', agentSessionRef: 'native' } };
+  let replacement: Wire | undefined;
+  try {
+    assert.equal((await h.gateway.gateway.dispatch(start)).ok, true);
+    good.ws.send(JSON.stringify({ type: 'session_start_result', sessionId, startAttemptId: 'gen', state: 'ready' }));
+    await until(() => h.gateway.gateway.supportsTurnModel!(sessionId, 'good', 'gen'));
+    assert.equal(h.gateway.gateway.supportsTurnModel!(sessionId, 'good', 'wrong'), false);
+    assert.equal((await h.gateway.gateway.dispatch({ ...prompt, turnModel: { ...prompt.turnModel, generation: 'wrong' } })).ok, false);
+    assert.equal((await h.gateway.gateway.dispatch(prompt)).ok, true);
+    await until(() => good.frames.some(f => f.kind === 'prompt'));
+    const frame = good.frames.find(f => f.kind === 'prompt');
+    assert.ok(frame?.kind === 'prompt');
+    assert.deepEqual(frame.expectedTurnModel, { agentId: 'opencode', model: 'provider/model', agentSessionRef: 'native' });
+    assert.doesNotMatch(JSON.stringify(frame), /private-head|private-actor|private-login/);
+    replacement = await h.connect('good', { capabilities: base });
+    assert.equal(h.gateway.gateway.supportsTurnModel!(sessionId, 'good', 'gen'), false);
+    assert.equal((await h.gateway.gateway.dispatch(prompt)).ok, false);
+    assert.equal(replacement.frames.some(f => f.kind === 'prompt'), false);
+    const oldSession = asSessionId('old-session');
+    assert.equal((await h.gateway.gateway.dispatch({ ...start, sessionId: oldSession, workerId: 'old', startAttemptId: 'old-gen' })).ok, true);
+    old.ws.send(JSON.stringify({ type: 'session_start_result', sessionId: oldSession, startAttemptId: 'old-gen', state: 'ready' }));
+    await until(() => h.gateway.gateway.supportsTurnReceipt!(oldSession, 'old', 'old-gen'));
+    assert.equal(h.gateway.gateway.supportsTurnModel!(oldSession, 'old', 'old-gen'), false);
+    const legacy = { kind: 'prompt' as const, sessionId: oldSession, text: '', parts: [], deliveryId: 'old-d', startAttemptId: 'old-gen', dispatchAttemptId: 'old-dispatch' };
+    assert.equal((await h.gateway.gateway.dispatch({ ...legacy, turnModel: { head: { ...head, sessionId: oldSession }, generation: 'old-gen', agentSessionRef: 'native' } })).ok, false);
+    assert.equal((await h.gateway.gateway.dispatch(legacy)).ok, true);
+    await until(() => old.frames.some(f => f.kind === 'prompt'));
+  } finally { await h.stop(good, old, ...(replacement ? [replacement] : [])); }
 });
 
 test('start connection identity rejects a replaced socket and is never sent on the wire', async () => {

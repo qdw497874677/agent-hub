@@ -65,6 +65,11 @@ const withHandle = async (rt: V1Runtime, session: Session) => ({
   handle: rt.messaging ? await rt.messaging.bus.handleOf(session) : null
 });
 
+// Validation strips unknown properties; inspect the original body so an unsupported
+// explicit model choice can never silently dispatch under another model.
+const hasOwn = (value: unknown, key: string): boolean =>
+  typeof value === 'object' && value !== null && Object.prototype.hasOwnProperty.call(value, key);
+
 /** installSessionsStart：注册顺序与拆分前一致（Hono 的路由匹配顺序敏感）。 */
 export function installSessionsStart(app: OpenAPIHono<Env>, rt: V1Runtime): void {
   const on = openapiOn(app);
@@ -76,6 +81,8 @@ export function installSessionsStart(app: OpenAPIHono<Env>, rt: V1Runtime): void
   on(routes.startSession, async (c) => {
     const actor = rt.principal(c);
     if (!can(actor, 'session.create')) return fail(c, forbidden('令牌没有 sessions:write'));
+    const raw = await c.req.json();
+    if (hasOwn(raw?.firstPrompt, 'modelSelection')) return fail(c, invalid('公开 API 不支持 firstPrompt.modelSelection'));
     const { placement, handle, linkWith, ...input } = valid<z.output<typeof apiStartRequest>>(c, 'json');
     if (placement === 'bounded_v1') {
       const started = await boundedStart(rt, actor, await c.req.json());
@@ -176,6 +183,7 @@ export function installSessions(app: OpenAPIHono<Env>, rt: V1Runtime): void {
   });
   on(routes.prompt, async (c) => {
     const actor = rt.principal(c);
+    if (hasOwn(await c.req.json(), 'modelSelection')) return fail(c, invalid('公开 API 不支持 modelSelection'));
     const input = valid<{ text: string; attachments?: never; clientMessageId?: string }>(c, 'json');
     const result = await promptSessionUseCase(rt.deps, {
       sessionId: c.req.param('sessionId') ?? '',

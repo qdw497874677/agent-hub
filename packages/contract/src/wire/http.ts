@@ -275,6 +275,13 @@ export const createSessionTabRequest = z.object({
   ])
 }).strict();
 
+const modelSelectionSchema = z.object({ agentId: z.string().min(1).max(200), model: z.string().min(1).max(2048) }).strict();
+export type TurnModelSelection = Readonly<z.infer<typeof modelSelectionSchema>>;
+const firstPromptRequest = z.object({
+  text: z.string().max(100_000).refine((text) => text.trim() !== '', '第一条消息不能为空'),
+  clientMessageId: z.string().min(1).max(200).optional()
+});
+
 export const deriveSessionRequest = z.object({
   taskId: id,
   agentId: id,
@@ -314,10 +321,10 @@ export const deriveSessionRequest = z.object({
    * 草稿会话（设计 04）：会话建好后在同一个请求里把这条作为第一条消息记下并排进送达队列，
    * 免得「会话建了、第一句没发出去」。只收文字；不给 = 旧行为。
    */
-  firstPrompt: z.object({
-    text: z.string().max(100_000).refine((text) => text.trim() !== '', '第一条消息不能为空'),
-    clientMessageId: z.string().min(1).max(200).optional()
-  }).optional()
+  firstPrompt: firstPromptRequest.optional()
+});
+export const selectedHumanDeriveSessionRequest = deriveSessionRequest.extend({
+  firstPrompt: firstPromptRequest.extend({ modelSelection: modelSelectionSchema.optional() }).optional()
 });
 
 /** 新建工作空间：持久的（新建托管目录 / 关联已有目录）或临时的（为某个任务开 worktree / 临时目录）。 */
@@ -438,14 +445,16 @@ export const continueElsewhereRequest = z.object({
   saveWip: z.boolean().default(false)
 });
 
-export const promptRequest = z
-  .object({
+const promptRequestObject = z.object({
     text: z.string(),
     attachments: z.array(attachmentInputSchema).default([]),
     /** 客户端生成的消息 id：同一条消息重试（超时、断网）时带着它，服务端不会重复落库。 */
     clientMessageId: z.string().min(1).max(80).optional()
-  })
-  .refine((value) => value.text.trim() !== '' || value.attachments.length > 0, { message: '消息不能为空' });
+  });
+const nonEmptyPrompt = (value: { text: string; attachments: unknown[] }) => value.text.trim() !== '' || value.attachments.length > 0;
+export const promptRequest = promptRequestObject.refine(nonEmptyPrompt, { message: '消息不能为空' });
+export const selectedHumanPromptRequest = promptRequestObject.extend({ modelSelection: modelSelectionSchema.optional() })
+  .refine(nonEmptyPrompt, { message: '消息不能为空' });
 
 /** `@` 引用选择器：项目内文件的相对路径。 */
 export const projectFilesSchema = z.object({ files: z.array(z.string()), truncated: z.boolean() });

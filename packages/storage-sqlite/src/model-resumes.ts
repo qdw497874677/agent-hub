@@ -50,7 +50,7 @@ export function createSqliteModelResumes(db: DatabaseSync) {
     unknown(input: ModelResumeClaim): boolean {
       return Number(db.prepare("UPDATE model_resume SET state='unknown' WHERE session_id=? AND state='claimed' AND attempt_id=? AND connection_id=? AND worker_id=?").run(input.sessionId, input.attemptId, input.connectionId, input.workerId).changes) === 1;
     },
-    settle(input: ModelResumeClaim, ref: string, observedModel: unknown, options?: unknown): boolean {
+    settle(input: ModelResumeClaim, ref: string, observedModel: unknown, options?: unknown, turnOnly = false): boolean {
       if (ref !== input.ref || observedModel !== input.target || typeof observedModel !== 'string' || Buffer.byteLength(observedModel) > 2048) return false;
       let serialized = serializeOptions(options);
       if (serialized) {
@@ -71,7 +71,9 @@ export function createSqliteModelResumes(db: DatabaseSync) {
             serialized = JSON.stringify(parsed.map((option: { id: string; kind: string }) => option.id === 'model' && option.kind === 'select' ? { ...option, current: input.target } : option));
           } catch { return false; }
         }
-        const result = input.target === input.originalModel
+        const result = turnOnly
+          ? db.prepare("UPDATE sessions SET model=?, option_spec=? WHERE id=? AND agent_id='opencode' AND worker_id=? AND agent_session=? AND model=?").run(input.target, serialized, input.sessionId, input.workerId, input.ref, input.originalModel)
+          : input.target === input.originalModel
           ? db.prepare("UPDATE sessions SET option_spec=? WHERE id=? AND agent_id='opencode' AND worker_id=? AND agent_session=? AND model=?").run(serialized, input.sessionId, input.workerId, input.ref, input.originalModel)
           : db.prepare("UPDATE sessions SET model=?, model_pinned=1, options=json_set(options,'$.model',?), option_spec=? WHERE id=? AND agent_id='opencode' AND worker_id=? AND agent_session=? AND model=?").run(input.target, input.target, serialized, input.sessionId, input.workerId, input.ref, input.originalModel);
         if (Number(result.changes) !== 1) return false;

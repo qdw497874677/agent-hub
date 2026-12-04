@@ -14,6 +14,7 @@ import { withActiveTask } from './task-admission.ts';
 import { observeStallTurn, ORPHAN_WARNING_MARKER, readInFlightTurn, readJournalTail, readRecentTurnDeliveries, STALL_WARNING_MARKER, turnVerdictInTail } from './turn-evidence.ts';
 import { admitBranchSession } from './branch-admission.ts';
 import { handoffFirstEnded, handoffRecord } from './handoff-admission.ts';
+import type { TurnModelHead, TurnModelSelection } from '../turn-model.ts';
 
 /**
  * 送达（ADR 0031 D2）。只有「依赖不在线」（unavailable）才重试：
@@ -22,12 +23,15 @@ import { handoffFirstEnded, handoffRecord } from './handoff-admission.ts';
 export type DeliveryDeps = Pick<Deps,'botDirect'> & Pick<
   Deps,
   'agents' | 'artifacts' | 'fs' | 'gateway' | 'hosting' | 'now' | 'projects' | 'queue' | 'sessions' | 'stream' | 'tasks' | 'taskGate' | 'workspaces' | 'workspaceGroups' | 'bots'
-> & Pick<Deps, 'branchAttempts' | 'agentHandoffs' | 'modelResumes'> & { readonly deliveries: DeliveryQueue; readonly random?: () => number };
+> & Pick<Deps, 'branchAttempts' | 'agentHandoffs' | 'modelResumes' | 'turnModels'> & { readonly deliveries: DeliveryQueue; readonly random?: () => number };
 
 export interface PromptPayload {
   readonly text: string;
   readonly parts: readonly PromptPart[];
   readonly messageOrigin?: PromptMessageOrigin;
+  readonly modelSelection?: TurnModelSelection;
+  readonly modelActorId?: string;
+  readonly modelLoginId?: string;
 }
 
 /** 上一轮还在跑时，排队的消息隔多久再看一眼（回合结束时也会被立刻叫醒）。 */
@@ -138,6 +142,23 @@ export async function attemptDelivery(deps: DeliveryDeps, delivery: Delivery): P
 /** `attemptDelivery` 的队列内部分；调用方必须已经持有该会话的队列。 */
 async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<Result<void, DomainError>> {
   const sessionId = delivery.sessionId as SessionId;
+  const selected = (delivery.payload as PromptPayload | null)?.modelSelection !== undefined;
+  const currentHead = selected ? (await deps.deliveries.pendingFor(sessionId))[0] : delivery;
+  if (!currentHead || currentHead.id !== delivery.id || (currentHead.state !== 'queued' && currentHead.state !== 'undelivered')) return ok(undefined);
+  const payload = currentHead.payload as PromptPayload;
+  const hasSelection = payload?.modelSelection !== undefined;
+  const modelHead: TurnModelHead | null = hasSelection && typeof payload.modelActorId === 'string' && !!payload.modelActorId && typeof payload.modelLoginId === 'string' && !!payload.modelLoginId && typeof payload.modelSelection?.agentId === 'string' && !!payload.modelSelection.agentId && typeof payload.modelSelection.model === 'string' && !!payload.modelSelection.model
+    ? { sessionId, headId: currentHead.id, actorId: payload.modelActorId, loginId: payload.modelLoginId, selection: payload.modelSelection } : null;
+  const block = async (reason: string): Promise<Result<void, DomainError>> => {
+    await deps.deliveries.save({ ...currentHead, state: 'undelivered', nextAt: null, lastError: reason, updatedAt: deps.now() });
+    return err({ code: 'conflict', message: reason });
+  };
+  const defer = async (): Promise<Result<void, DomainError>> => {
+    const now = deps.now();
+    await deps.deliveries.reschedule(currentHead.id, now, now + TURN_WAIT_MS);
+    return ok(undefined);
+  };
+  if (hasSelection && (!modelHead || !deps.turnModels || !deps.gateway.sessionStartReadiness)) return block('无法确认消息模型，消息未送达');
   if (deps.botDirect?.isBound(sessionId)) {
     const head = (await deps.deliveries.pendingFor(sessionId))[0];
     if (head?.id !== delivery.id || (head.state !== 'queued' && head.state !== 'undelivered')) return ok(undefined);
@@ -152,8 +173,14 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
     }
   }
   // Do not claim, fail, reschedule, or dispatch while branch evidence is unresolved.
-  const admitted = await admitBranchSession(deps, sessionId);
+  // Check real branch evidence independently; an orphaned model resume must
+  // become a visible unsent head, rather than repeatedly occupying the due scan.
+  const admitted = await admitBranchSession(modelHead ? { ...deps, modelResumes: undefined } : deps, sessionId);
   if (!admitted.ok) return admitted;
+  if (modelHead && !deps.turnModels?.allowIngress(sessionId)) {
+    try { if (await deps.modelResumes?.byId(sessionId)) return block('模型重启状态未确认，消息未送达'); }
+    catch { return block('无法确认模型重启状态，消息未送达'); }
+  }
   const handoff = await handoffRecord(deps, sessionId);
   if (!handoff.ok) return handoff;
   const pendingHandoff = handoff.value && !(await handoffFirstEnded(deps, handoff.value)) ? handoff.value : null;
@@ -183,6 +210,12 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
   }
   const session = await deps.sessions.byId(sessionId);
   return withActiveTask(deps, session?.taskId ?? null, async () => {
+    let turnModel: { head: TurnModelHead; generation: string; agentSessionRef: string } | undefined;
+    if (modelHead) {
+      const prepared = await deps.turnModels!.prepare(modelHead);
+      if (prepared.status === 'blocked') return block(prepared.reason);
+      if (prepared.status === 'waiting') return defer();
+    }
     // With readiness-aware gateways, starting a runtime precedes claiming the durable head.
     // A missing readiness method keeps the legacy dispatch behavior for older ports.
     let failure: DomainError | null = null;
@@ -204,7 +237,10 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
         await deps.deliveries.reschedule(delivery.id, now, now + TURN_WAIT_MS);
         return ok(undefined);
       }
-      const hosted = await ensureHosted(deps, session, { requireFresh: before.state === 'untracked' && deps.hosting.has(sessionId) });
+      const hostSession = modelHead ? await deps.sessions.byId(sessionId) : session;
+      if (!hostSession) return block('会话不存在，消息未送达');
+      const hostDeps = modelHead && deps.turnModels?.allowIngress(sessionId) ? { ...deps, modelResumes: undefined } : deps;
+      const hosted = await ensureHosted(hostDeps, hostSession, { requireFresh: before.state === 'untracked' && deps.hosting.has(sessionId) });
       if (!hosted.ok) {
         // No prompt has been claimed or sent. Start failures are not delivery failures.
         const now = deps.now();
@@ -232,10 +268,17 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
       await deps.deliveries.reschedule(delivery.id, now, now + TURN_WAIT_MS);
       return ok(undefined);
     }
+    if (modelHead) {
+      const prepared = await deps.turnModels!.prepare(modelHead);
+      if (prepared.status === 'blocked') return block(prepared.reason);
+      if (prepared.status !== 'ready' || !startAttemptId || prepared.generation !== startAttemptId || !prepared.agentSessionRef || currentSession?.agentSessionRef !== prepared.agentSessionRef || !(await deps.turnModels!.verify(modelHead, prepared.generation))) return defer();
+      turnModel = { head: modelHead, generation: prepared.generation, agentSessionRef: prepared.agentSessionRef };
+    }
     const binding: TurnDispatchBinding | undefined = placedWorkerId && startAttemptId && currentSession?.workerId === placedWorkerId
       && exactReady?.state === 'ready' && exactReady.startAttemptId === startAttemptId
       && deps.gateway.supportsTurnReceipt?.(sessionId, placedWorkerId, startAttemptId)
       ? { workerId: placedWorkerId, startAttemptId, dispatchAttemptId: globalThis.crypto.randomUUID(), afterSeq: currentSession.lastSeq } : undefined;
+    if (modelHead && (!binding || !deps.gateway.supportsTurnModel?.(sessionId, binding.workerId, binding.startAttemptId))) return block('运行环境不支持精确模型绑定，消息未送达');
     if (!(await deps.deliveries.claimSend(delivery.id, deps.now(), binding))) return ok(undefined);
     // Once claimed, loss of the exact connection is uncertain; never send or retry on another socket.
     if (pendingHandoff && !matchesStart()) return ok(undefined);
@@ -245,8 +288,7 @@ async function attemptClaimed(deps: DeliveryDeps, delivery: Delivery): Promise<R
       if (!hosted.ok) failure = hosted.error;
     }
     if (!failure && session) {
-      const payload = delivery.payload as PromptPayload;
-      const sent = await deps.gateway.dispatch({ kind: 'prompt', sessionId, text: payload.text, parts: payload.parts, deliveryId: delivery.id, ...(payload.messageOrigin === undefined ? {} : { messageOrigin: payload.messageOrigin }), ...(startAttemptId === undefined ? {} : { startAttemptId }), ...(binding ? { dispatchAttemptId: binding.dispatchAttemptId } : {}) });
+      const sent = await deps.gateway.dispatch({ kind: 'prompt', sessionId, text: payload.text, parts: payload.parts, deliveryId: delivery.id, ...(payload.messageOrigin === undefined ? {} : { messageOrigin: payload.messageOrigin }), ...(startAttemptId === undefined ? {} : { startAttemptId }), ...(binding ? { dispatchAttemptId: binding.dispatchAttemptId } : {}), ...(turnModel ? { turnModel } : {}) });
       if (!sent.ok) failure = sent.error;
     }
     const now = deps.now();
@@ -516,6 +558,7 @@ export async function editQueuedDelivery(
     if (!editableQueued(d)) return err({ code: 'conflict', message: '已经发出去了，不能再改' });
     const payload = d.payload as PromptPayload;
     if (payload.messageOrigin) return err({ code: 'conflict', message: '这条消息不能修改' });
+    if (payload.modelSelection) return err({ code: 'conflict', message: '绑定模型的消息不能修改，请撤回后重新发送' });
     const handoff = await handoffRecord(deps, sessionId);
     if (!handoff.ok) return handoff;
     if (handoff.value?.first?.delivery.id === id) return err({ code: 'conflict', message: '交接首条消息不能修改' });

@@ -1,3 +1,4 @@
+import { promptBody } from './prompt-body.ts';
 import type {
   AgentProfileDto,
   AgentProfileInput,
@@ -44,6 +45,7 @@ import { call, post, RequestFailed } from './http.ts';
 import type { AgentMessageDto, SessionPeerDto } from './messages.ts';
 import type { ProjectReposCheckDto, ProjectReposPatch, ProjectWorktreePatch } from './projects.ts';
 import type {
+  ModelSelection,
   ProvenanceDto,
   SessionActivityDto,
   SessionAssetsDto,
@@ -272,12 +274,8 @@ export const api = {
   /** 回答运行时的批准请求（ADR 0023）。已结束（已回答 / 超时）返回 409。 */
   respondApproval: (sessionId: string, approvalId: string, decision: 'allow' | 'deny') =>
     call<{ requested: true }>(`/api/sessions/${encodeURIComponent(sessionId)}/approvals/${encodeURIComponent(approvalId)}`, { method: 'POST', body: JSON.stringify({ decision }) }),
-  prompt: (sessionId: string, text: string, attachments: readonly AttachmentInputDto[] = [], clientMessageId?: string) =>
-    post<PromptAckDto>(`/api/sessions/${sessionId}/prompt`, {
-      text,
-      attachments,
-      ...(clientMessageId ? { clientMessageId } : {})
-    }),
+  prompt: (sessionId: string, text: string, attachments: readonly AttachmentInputDto[] = [], clientMessageId?: string, modelSelection?: ModelSelection) =>
+    post<PromptAckDto>(`/api/sessions/${sessionId}/prompt`, promptBody(text, attachments, clientMessageId, modelSelection)),
   projectFiles: (projectId: string, q: string, sessionId?: string) =>
     call<ProjectFilesDto>(
       `/api/projects/${projectId}/files?q=${encodeURIComponent(q)}${sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : ''}`

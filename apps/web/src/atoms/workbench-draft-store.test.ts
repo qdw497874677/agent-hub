@@ -51,3 +51,30 @@ test('tokens cannot release another claim and sessions are independent', () => {
   store.finish(next, true); store.finish(b, false);
   assert.equal(store.getEntry('b').text, 'two');
 });
+
+test('each claimed message freezes model intent across later picks, sessions and accounts', () => {
+  const alice = new WorkbenchDraftStore('alice');
+  const bob = new WorkbenchDraftStore('bob');
+  const selected = { agentId: 'opencode', model: 'provider/A' };
+  alice.setModelSelection('s', selected);
+  selected.model = 'mutated';
+  alice.setText('s', 'first');
+  const first = alice.claim('s')!;
+  alice.setModelSelection('s', { agentId: 'opencode', model: 'provider/B' });
+  alice.finish(first, true);
+  alice.setText('s', 'second');
+  const second = alice.claim('s')!;
+  assert.deepEqual(first.modelSelection, { agentId: 'opencode', model: 'provider/A' });
+  assert.deepEqual(second.modelSelection, { agentId: 'opencode', model: 'provider/B' });
+  assert.equal(alice.getEntry('another').modelSelection, undefined);
+  assert.equal(bob.getEntry('s').modelSelection, undefined);
+});
+
+test('returning to OpenCode default removes the optional intent without touching the draft', () => {
+  const store = new WorkbenchDraftStore();
+  store.setText('s', 'keep');
+  store.setModelSelection('s', { agentId: 'opencode', model: 'p/m' });
+  store.setModelSelection('s');
+  assert.equal(store.getEntry('s').modelSelection, undefined);
+  assert.equal(store.getEntry('s').text, 'keep');
+});
