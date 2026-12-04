@@ -20,6 +20,30 @@ function ensureColumns(db: DatabaseSync): boolean {
   return true;
 }
 
+/** P5 渠道：名单外的人在一个会话里只提示一次；一轮渠道提问 → 回复投回哪里（回合结束只认领一次）。 */
+const CHANNEL_SCHEMA = `
+CREATE TABLE IF NOT EXISTS bot_channel_refusals (bot_id TEXT NOT NULL, subject TEXT NOT NULL, conversation TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (bot_id, subject, conversation));
+CREATE TABLE IF NOT EXISTS bot_channel_turns (
+  delivery_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, binding_id TEXT NOT NULL, connector TEXT NOT NULL,
+  conversation TEXT NOT NULL, reply_to TEXT, asked_by TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL
+);`;
+export interface ChannelTurn { deliveryId: string; botId: string; bindingId: string; connector: string; conversation: string; replyTo: string | null; askedBy: string }
+export function createBotChannelsStore(db: DatabaseSync) {
+  db.exec(CHANNEL_SCHEMA);
+  const q = (sql: string) => db.prepare(sql);
+  return {
+    /** 第一次被拒返回 true（要回一句提示），之后 false。 */
+    claimRefusal(botId: string, subject: string, conversation: string, at: number): boolean { return Number(q('INSERT OR IGNORE INTO bot_channel_refusals(bot_id,subject,conversation,at) VALUES(?,?,?,?)').run(botId, subject, conversation, at).changes) > 0; },
+    turn(t: ChannelTurn, at: number): void { q('INSERT OR IGNORE INTO bot_channel_turns(delivery_id,bot_id,binding_id,connector,conversation,reply_to,asked_by,at) VALUES(?,?,?,?,?,?,?,?)').run(t.deliveryId, t.botId, t.bindingId, t.connector, t.conversation, t.replyTo, t.askedBy, at); },
+    claimTurn(deliveryId: string): ChannelTurn | null {
+      const r = q('SELECT * FROM bot_channel_turns WHERE delivery_id=? AND done=0').get(deliveryId) as Row | undefined;
+      if (!r || Number(q('UPDATE bot_channel_turns SET done=1 WHERE delivery_id=? AND done=0').run(deliveryId).changes) === 0) return null;
+      return { deliveryId: String(r.delivery_id), botId: String(r.bot_id), bindingId: String(r.binding_id), connector: String(r.connector), conversation: String(r.conversation), replyTo: r.reply_to === null ? null : String(r.reply_to), askedBy: String(r.asked_by) };
+    },
+    removeBot(botId: string): void { q('DELETE FROM bot_channel_refusals WHERE bot_id=?').run(botId); q('DELETE FROM bot_channel_turns WHERE bot_id=?').run(botId); }
+  };
+}
+
 export function createBotAutomationsStore(db: DatabaseSync) {
   let ready = false;
   const ok = () => (ready ||= ensureColumns(db));

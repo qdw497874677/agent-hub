@@ -1,5 +1,6 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
+import { untrusted } from '@agent-hub/domain';
 import type { PrincipalOf } from '../auth.ts';
 import { fail } from '../http-error.ts';
 import type { BotsV2Service } from './service.ts';
@@ -29,6 +30,8 @@ const automationTrigger = z.union([
 const runsIn = z.string().regex(/^(new|main|chat:[A-Za-z0-9_-]{1,80})$/);
 const automationCreate = z.object({ name: z.string().min(1).max(60), prompt: z.string().min(1).max(4000), trigger: automationTrigger, runsIn: runsIn.optional(), resultsTo: z.enum(['chat', 'none']).optional(), enabled: z.boolean().optional() }).strict();
 const automationPatch = z.object({ name: z.string().min(1).max(60).optional(), prompt: z.string().min(1).max(4000).optional(), trigger: automationTrigger.optional(), runsIn: runsIn.optional(), resultsTo: z.enum(['chat', 'none']).optional(), enabled: z.boolean().optional() }).strict();
+const channelCreate = z.object({ connector: z.string().min(1).max(40), kind: z.string().min(1).max(40), name: z.string().min(1).max(60), params: z.record(z.string(), z.string().max(400)).optional() }).strict();
+const fakeInbound = z.object({ bindingId: z.string().min(1).max(80), externalId: z.string().min(1).max(200), parentExternalId: z.string().max(200).optional(), text: z.string().min(1).max(8000), author: z.object({ name: z.string().max(80), externalId: z.string().max(160).optional() }).strict() }).strict();
 const message = z.object({ requestId: z.string().min(1).max(128), text: z.string().min(1).max(32_000) }).strict();
 const asker = z.object({ kind: z.enum(['user', 'channel']), subject: z.string().min(1).max(200), label: z.string().max(80).optional() }).strict();
 const docBody = z.object({ body: z.string().max(64_000) }).strict();
@@ -165,5 +168,31 @@ export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, prin
   });
   app.delete(`${base}/:id/automations/:aid`, async (c) => send(c, await service.automations.removeFor(principalOf(c), c.req.param('id'), c.req.param('aid'))));
   app.post(`${base}/:id/automations/:aid/run`, async (c) => send(c, await service.automations.runFor(principalOf(c), c.req.param('id'), c.req.param('aid')), 202));
+  app.get(`${base}/:id/channels`, async (c) => send(c, await service.channels.list(principalOf(c), c.req.param('id'))));
+  app.get('/api/v2/channel-sources', (c) => c.json(service.channels.sources()));
+  app.post(`${base}/:id/channels`, async (c) => {
+    const parsed = channelCreate.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '渠道参数不对');
+    return send(c, await service.channels.create(principalOf(c), c.req.param('id'), parsed.data), 201);
+  });
+  app.delete(`${base}/:id/channels/:cid`, async (c) => send(c, await service.channels.remove(principalOf(c), c.req.param('id'), c.req.param('cid'))));
+  // 假渠道（只在 HUB_FAKE_CHANNEL=1 时挂）：E2E 造入站、看出站。只给集群管理员。
+  const fake = service.testFake;
+  if (fake) {
+    app.post('/api/v2/test/fake-inbound', async (c) => {
+      const actor = principalOf(c);
+      if (!actor || !actor.user.clusterAdmin) return c.json({ error: { code: 'forbidden', message: '只给集群管理员' } }, 403);
+      const parsed = fakeInbound.safeParse(await json(c));
+      if (!parsed.success) return bad(c, '假入站参数不对');
+      const d = parsed.data;
+      await fake.inbound(d.bindingId, { kind: 'message', externalId: d.externalId, ...(d.parentExternalId ? { parentExternalId: d.parentExternalId } : {}), title: d.text.slice(0, 80), text: untrusted(d.text), author: d.author });
+      return c.json({ ok: true }, 202);
+    });
+    app.get('/api/v2/test/fake-sent', (c) => {
+      const actor = principalOf(c);
+      if (!actor || !actor.user.clusterAdmin) return c.json({ error: { code: 'forbidden', message: '只给集群管理员' } }, 403);
+      return c.json(fake.sent());
+    });
+  }
   app.get(`${base}/:id/work`, async (c) => send(c, await service.items.works(principalOf(c), c.req.param('id'))));
 }

@@ -82,7 +82,7 @@ export const botsV2Api = {
     call<BotV2Doc>(`${b(id)}/docs?path=${encodeURIComponent(path)}`, { method: 'PUT', body: JSON.stringify({ body }), headers: { 'if-match': String(version) } }),
   history: (id: string, path: string) => call<BotV2Doc[]>(`${b(id)}/docs/history?path=${encodeURIComponent(path)}`),
   restore: (id: string, path: string, version: number) => post<BotV2Doc>(`${b(id)}/docs/restore`, { path, version }),
-  addAsker: (id: string, subject: string) => post<unknown>(`${b(id)}/askers`, { kind: 'user', subject }),
+  addAsker: (id: string, subject: string, kind: 'user' | 'channel' = 'user', label?: string) => post<unknown>(`${b(id)}/askers`, { kind, subject, ...(label ? { label } : {}) }),
   removeAsker: (id: string, kind: string, subject: string) => call<unknown>(`${b(id)}/askers/${kind}/${encodeURIComponent(subject)}`, { method: 'DELETE' }),
   resolveRequest: (id: string, requestId: string, approve: boolean) => post<unknown>(`${b(id)}/asker-requests/${encodeURIComponent(requestId)}`, { approve }),
   chats: (id: string) => call<BotV2Chat[]>(`${b(id)}/chats`),
@@ -100,8 +100,13 @@ export const botsV2Api = {
   createAutomation: (id: string, input: BotV2AutomationInput) => post<BotV2Automation>(`${b(id)}/automations`, input),
   patchAutomation: (id: string, aid: string, patch: Partial<BotV2AutomationInput>) => call<BotV2Automation>(`${b(id)}/automations/${encodeURIComponent(aid)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   removeAutomation: (id: string, aid: string) => call<{ removed: string }>(`${b(id)}/automations/${encodeURIComponent(aid)}`, { method: 'DELETE' }),
+  channels: (id: string) => call<BotV2Channel[]>(`${b(id)}/channels`),
+  channelSources: () => call<{ id: string; label?: string; kinds: string[] }[]>('/api/v2/channel-sources'),
+  createChannel: (id: string, input: { connector: string; kind: string; name: string; params?: Record<string, string> }) => post<BotV2Channel>(`${b(id)}/channels`, input),
+  removeChannel: (id: string, cid: string) => call<{ removed: string }>(`${b(id)}/channels/${encodeURIComponent(cid)}`, { method: 'DELETE' }),
   runAutomation: (id: string, aid: string) => post<{ queued: true }>(`${b(id)}/automations/${encodeURIComponent(aid)}/run`, {})
 };
+export interface BotV2Channel { readonly id: string; readonly connector: string; readonly kind: string; readonly name: string; readonly params: Record<string, unknown>; readonly enabled: boolean; readonly pausedReason: string | null; readonly createdAt: number }
 export type BotV2Trigger = { kind: 'every'; everyMin: number } | { kind: 'once'; at: number };
 export interface BotV2AutomationInput { name: string; prompt: string; trigger: BotV2Trigger; runsIn?: string; resultsTo?: 'chat' | 'none'; enabled?: boolean }
 export interface BotV2Automation {

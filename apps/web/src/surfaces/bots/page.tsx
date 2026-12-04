@@ -237,9 +237,11 @@ function AskerSettings({ bot }: { bot: BotV2View }) {
   const team = useQuery({ queryKey: ['team'], queryFn: teamApi.team, enabled: bot.canManage });
   const needs = useQuery({ queryKey: [...BOTS_V2_KEY, 'needs-you'], queryFn: botsV2Api.needsYou, enabled: bot.isOwner });
   const [pick, setPick] = useState('');
+  const [channelId, setChannelId] = useState('');
   const done = () => client.invalidateQueries({ queryKey: [...BOTS_V2_KEY] });
   const add = useMutation({ mutationFn: (subject: string) => botsV2Api.addAsker(bot.botId, subject), onSuccess: () => { setPick(''); return done(); } });
-  const remove = useMutation({ mutationFn: (subject: string) => botsV2Api.removeAsker(bot.botId, 'user', subject), onSuccess: done });
+  const addChannel = useMutation({ mutationFn: (subject: string) => botsV2Api.addAsker(bot.botId, subject, 'channel', subject), onSuccess: () => { setChannelId(''); return done(); } });
+  const remove = useMutation({ mutationFn: (a: { kind: string; subject: string }) => botsV2Api.removeAsker(bot.botId, a.kind, a.subject), onSuccess: done });
   const resolve = useMutation({ mutationFn: ({ id, approve }: { id: string; approve: boolean }) => botsV2Api.resolveRequest(bot.botId, id, approve), onSuccess: done });
   const listed = new Set(bot.askers.map((a) => a.subject));
   const candidates = (team.data?.members ?? []).filter((m) => m.id !== bot.ownerUserId && !listed.has(m.id) && m.id !== account?.id);
@@ -257,14 +259,16 @@ function AskerSettings({ bot }: { bot: BotV2View }) {
       <ul className="flex flex-col">
         <li className="flex min-h-[40px] items-center gap-2 border-b border-hair text-sub"><span className="min-w-0 flex-1 truncate text-primary">{bot.ownerName}</span><span className="text-meta text-tertiary">主人</span></li>
         {bot.askers.map((a) => <li key={a.subject} data-testid="bot-asker" className="flex min-h-[40px] items-center gap-2 border-b border-hair text-sub">
-          <span className="min-w-0 flex-1 truncate text-primary">{a.label}</span>
-          {bot.canManage ? <button type="button" className={SMALL} onClick={() => remove.mutate(a.subject)}>移出</button> : null}</li>)}
+          <span className="min-w-0 flex-1 truncate text-primary">{a.label}</span>{a.kind === 'channel' ? <span className="text-meta text-tertiary">渠道</span> : null}
+          {bot.canManage ? <button type="button" className={SMALL} onClick={() => remove.mutate(a)}>移出</button> : null}</li>)}
       </ul>
     </section>
     {bot.canManage ? <div className="flex gap-2"><select aria-label="团队成员" data-testid="bot-asker-pick" className={INPUT} value={pick} onChange={(e) => setPick(e.target.value)}>
       <option value="">选一个团队成员…</option>{candidates.map((m) => <option key={m.id} value={m.id}>{m.displayName}</option>)}</select>
       <button type="button" className={SMALL} disabled={!pick || !bot.canApprove} onClick={() => add.mutate(pick)}>加入</button></div> : null}
-    {add.isError || remove.isError || resolve.isError ? <p role="alert" className="text-meta text-rust">{errorText(add.error ?? remove.error ?? resolve.error)}</p> : null}
+    {bot.canManage ? <div className="flex gap-2"><input aria-label="渠道身份" data-testid="bot-asker-channel" className={INPUT} value={channelId} placeholder="渠道身份，如 feishu:default:ou_xxx" onChange={(e) => setChannelId(e.target.value)} />
+      <button type="button" className={SMALL} data-testid="bot-asker-channel-add" disabled={!/^[a-z0-9-]+:[^:\s]+:\S+$/.test(channelId.trim()) || !bot.canApprove} onClick={() => addChannel.mutate(channelId.trim())}>加入</button></div> : null}
+    {add.isError || addChannel.isError || remove.isError || resolve.isError ? <p role="alert" className="text-meta text-rust">{errorText(add.error ?? addChannel.error ?? remove.error ?? resolve.error)}</p> : null}
   </div>;
 }
 

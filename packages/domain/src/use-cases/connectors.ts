@@ -35,6 +35,11 @@ export interface ConnectorHubDeps extends Pick<Deps, 'now' | 'projects' | 'sessi
   readonly principalOf?: (userId: string) => Promise<Principal | null>;
   /** 外部渠道出站记录：用来识别「自己发出去的消息又回流」的回声。 */
   readonly outbox?: Pick<OutboxStore, 'echoCandidates'>;
+  /**
+   * Bot v2 渠道（ADR 0040 §10）：外部消息先给它看一眼；返回 true = 它接手了（判名单、进线程 chat、回复走出站），
+   * 旧的 run / 会话路径不再处理。没配就恒走旧路径。
+   */
+  readonly route?: (binding: ConnectorBinding, event: InboundEvent) => Promise<boolean>;
 }
 
 /** 同一 binding 每分钟最多收这么多条外部消息（#219 C3）。 */
@@ -229,6 +234,7 @@ export function createConnectorHub(deps: ConnectorHubDeps) {
   const emitNow = async (bindingId: string, event: InboundEvent): Promise<void> => {
     const binding = await deps.store.binding(bindingId);
     if (!binding || !binding.enabled) return;
+    if (deps.route && (await deps.route(binding, event))) return;
     const now = deps.now();
     const run: TriggerRun = {
       id: newId(), bindingId, externalId: event.externalId, plannedAt: event.plannedAt ?? null, catchup: event.catchup === true,
