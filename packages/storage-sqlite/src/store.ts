@@ -5,6 +5,7 @@ import { createBotConversations } from './bot-conversations.ts';
 import { createThreadLaunch } from './thread-launch.ts';
 import { createSqliteThreadDispatch } from './thread-dispatch.ts';
 import { createSqliteThreadEvents } from './thread-events.ts';
+import { createBotsV2Store } from './bots-v2/store.ts';
 import type {
   Artifact,
   CanvasLayout,
@@ -73,6 +74,8 @@ export interface SqliteStore extends RepositorySet {
   readonly threadLaunch: ReturnType<typeof createThreadLaunch>;
   readonly threadDispatch: ReturnType<typeof createSqliteThreadDispatch>;
   readonly threadEvents: ReturnType<typeof createSqliteThreadEvents>;
+  /** Bot v2（ADR 0040）：表总是建，读写只在 AGENT_HUB_BOTS_V2 打开时发生。 */
+  readonly botsV2: ReturnType<typeof createBotsV2Store>;
   readonly plannedWorktrees: import('@agent-hub/domain').PlannedWorktreeStore;
   readonly workdirTerminals: import('@agent-hub/domain').WorkdirTerminalStore;
   readonly workdirSafety: import('@agent-hub/domain').WorkdirSafety;
@@ -694,6 +697,7 @@ export function openSqliteStore(file: string): SqliteStore {
     threadLaunch: createThreadLaunch(db, saveSession),
     threadDispatch: createSqliteThreadDispatch(db, saveSession),
     threadEvents: createSqliteThreadEvents(db),
+    botsV2: createBotsV2Store(db, saveSession),
     workerAgents: createSqliteWorkerAgents(db),
     search: createSearch(db),
     metadataSearch: createMetadataSearch(db),

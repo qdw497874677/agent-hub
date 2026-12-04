@@ -21,6 +21,7 @@ export const MACHINE_TABS: readonly MachineTab[] = ['overview', 'agent', 'settin
 
 import { imSurface } from '../surfaces/im/manifest.ts';
 import { workbenchSurface } from '../surfaces/workbench/manifest.ts';
+import { botsSurface, type BotSettingsTab } from '../surfaces/bots/manifest.ts';
 import { formatSettingsRoute, parseSettingsRoute, type SettingsRoute } from './settings-route.ts';
 import type { Surface } from './surface.ts';
 
@@ -30,7 +31,7 @@ import type { Surface } from './surface.ts';
  * 顺序 = 认领路由的优先级（当前几段前缀互不重叠，顺序只影响未来可能的重叠）。
  * 注意：manifest 只 `import type` 本文件，运行时不会绕回来，没有循环依赖。
  */
-export const SURFACES: readonly Surface[] = [workbenchSurface, imSurface];
+export const SURFACES: readonly Surface[] = [workbenchSurface, imSurface, botsSurface];
 
 export type Route =
   | { readonly page: 'home' }
@@ -44,6 +45,8 @@ export type Route =
   | { readonly page: 'admin'; readonly tab: AdminTab }
   | { readonly page: 'memory'; readonly scope: string | null }
   | { readonly page: 'bots'; readonly projectId: string | null; readonly memberId?: string; readonly section?: 'settings' | 'new' | 'work' }
+  | { readonly page: 'bot'; readonly botId: string | null; readonly chatId?: string; readonly section?: 'new' | 'settings' | 'items' | 'automations'; readonly settingsTab?: BotSettingsTab }
+  | { readonly page: 'bot-group'; readonly groupId: string | null }
   | { readonly page: 'messages'; readonly projectId: string | null; readonly groupId: string | null }
   | { readonly page: 'observe'; readonly source: string | null; readonly id: string | null }
   | { readonly page: 'project'; readonly projectId: string; readonly view: View; readonly sessionId: string | null; readonly target?: 'messages' | 'timeline'; /** 草稿会话（设计 04）：`#/p/:project/focus/draft/:taskId`，发第一句时才建会话 */ readonly draftTaskId?: string };

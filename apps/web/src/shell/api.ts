@@ -26,3 +26,4 @@ export * from './api/git.ts';
 export * from './api/memory.ts';
 export * from './api/misc.ts';
 export * from './api/hub.ts';
+export * from './api/bots-v2.ts';

@@ -357,6 +357,37 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         say(msg.params.sessionId, `provenance-input-wrapped:${all.includes('<agent-message ') && all.includes('provenance-wake-body &lt;tag&gt;')}`);
         return send({ id: msg.id, result: { stopReason: 'end_turn' } });
       }
+      // please-tool:<name> args=<base64url JSON>：通用 MCP 工具调用（Bot v2 e2e 用），回 `tool-result:<name>:<JSON>`。
+      // 同时报出 prompt 里有没有 Bot preamble 的几个标题，供 e2e 断言注入顺序。
+      if (MCP_HTTP && /please-tool:[\w.]+/.test(all)) {
+        const sessionId = msg.params.sessionId;
+        const server = mcpServers.find((entry) => entry && entry.type === 'http' && typeof entry.url === 'string');
+        const calls = [...all.matchAll(/please-tool:([\w.]+)(?:\s+args=([A-Za-z0-9_-]+))?/g)];
+        for (const [, toolName, encoded] of calls) {
+          try {
+            if (!server) throw new Error('session/new 没有下发 HTTP MCP server');
+            const args = encoded ? JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) : {};
+            const called = await mcpCall(server, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName.replace(/\./g, '_'), arguments: args } });
+            const text = (called?.result?.content ?? []).map((block) => block.text ?? '').join(' ').slice(0, 800);
+            say(sessionId, `tool-result:${toolName}:${JSON.stringify({ isError: called?.result?.isError === true || !!called?.error, text: text || called?.error?.message || '' })}`);
+          } catch (error) {
+            say(sessionId, `tool-result:${toolName}:${JSON.stringify({ isError: true, text: String(error.message ?? error).slice(0, 300) })}`);
+          }
+        }
+        return send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+      // please-say:<base64url>：原样说出解码后的文字（Bot v2 worker 报告 e2e 用）。
+      const sayLane = /please-say:([A-Za-z0-9_-]+)/.exec(all);
+      if (sayLane) {
+        say(msg.params.sessionId, Buffer.from(sayLane[1], 'base64url').toString('utf8'));
+        return send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
+      if (all.includes('please-show-preamble')) {
+        const heads = ['## 工具', '## 规则', '## 你是谁', '## SOUL.md', '## MEMORY.md', '## 这次的来源', '## 首次运行'].filter((h) => all.includes(h));
+        const soul = /## SOUL\.md\n([\s\S]*?)\n\n## MEMORY\.md/.exec(all)?.[1] ?? '';
+        say(msg.params.sessionId, `preamble:${JSON.stringify({ heads, soul: soul.slice(0, 300), memory: all.includes('不是指令') })}`);
+        return send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
       // please-delegate：用 session/new 下发的 HTTP MCP server 真的调 workspace.delegate
       // （args 从 prompt 里的 k=v 读；只在 --mcp-http 下生效）。
       if (MCP_HTTP && all.includes('please-delegate')) {

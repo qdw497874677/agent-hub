@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { BotsSidebarSection } from '../bots/sidebar.tsx';
+import { BotGroupsSidebarSection } from '../bots/groups.tsx';
 import type { CanvasDto, ProjectDto, SessionDto } from '../../shell/api.ts';
 import { useAccount } from '../../shell/account-context.ts';
 import { Icon } from '../../atoms/icons.tsx';
@@ -487,6 +489,8 @@ export function ProjectSidebar({
             <button type="button" className={GHOST_ICON} data-sidebar-derive data-testid="sidebar-task-derive" aria-label={`为${task.title}开始会话`} title="开始会话" onClick={() => onDerive(task.id)}><Icon name="plus" size={14} /></button>
           </div>)}
         </section> : null}
+        <BotsSidebarSection onNavigate={onClose} />
+        <BotGroupsSidebarSection onNavigate={onClose} />
         <div className="mt-1 lg:mt-2" data-testid="sidebar-settled">
           <button
             data-testid="sidebar-settled-toggle"
