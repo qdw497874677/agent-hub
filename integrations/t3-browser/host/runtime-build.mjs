@@ -55,7 +55,7 @@ for (const name of ['chromium-guard', 'attest-browser.mjs', 'chromium-witness.py
   const src = path.join(here, '../sandbox', name);
   if (!(await lstat(src)).isFile()) throw Error(`missing regular sandbox artifact ${name}`);
   const bytes = await readFile(src);
-  const required = { 'attest-browser.mjs': '42d698119891d5fd66eea37a660b73a99158cfc2519add29567a4b768c2f6e7a', 'chromium-policy.json': 'b444f5d5b975d0af7701724375690f4f18a8f55ff2deb8cc03ddc7d28ec6751b' };
+  const required = { 'attest-browser.mjs': '65cb07cb4b74017493306afdb82801620344ed15a444aa3bce8b2366c0070086', 'chromium-policy.json': 'b444f5d5b975d0af7701724375690f4f18a8f55ff2deb8cc03ddc7d28ec6751b' };
   if (required[name] && digest(bytes) !== required[name]) throw Error(`unreviewed sandbox artifact: ${name}`);
   await put(name, bytes, name === 'chromium-guard' ? 0o755 : 0o644);
 }

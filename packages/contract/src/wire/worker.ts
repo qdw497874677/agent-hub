@@ -40,6 +40,22 @@ export const WORKER_CAPABILITY_WORKDIR_TERMINAL_V1 = 'workdir_terminal_v1';
 export const WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1 = 'workdir_terminal_managed_v1';
 /** Safe group initialization and explicit settled proofs for workspace mutations. */
 export const WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1 = 'workspace_mutation_safety_v1';
+export const WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1 = 'development_browser_v1';
+
+const browserId = z.uuid();
+const browserHex = z.string().regex(/^[0-9a-f]{64}$/);
+export const developmentBrowserCommandSchema = z.discriminatedUnion('op', [
+  z.object({ op: z.literal('start'), threadId: browserId, tabId: browserId, port: z.number().int().min(1024).max(65535), listenerIdentity: browserHex }).strict(),
+  z.object({ op: z.literal('close'), tabId: browserId }).strict(),
+  z.object({ op: z.literal('attach'), tabId: browserId, ticket: browserHex, interactive: z.boolean(), maxWidth: z.number().int().min(1).max(4096), maxHeight: z.number().int().min(1).max(4096) }).strict()
+]);
+export const developmentBrowserEventSchema = z.discriminatedUnion('op', [
+  z.object({ op: z.literal('ready') }).strict(),
+  z.object({ op: z.literal('started'), tabId: browserId }).strict(),
+  z.object({ op: z.literal('failed'), tabId: browserId }).strict()
+]);
+export type DevelopmentBrowserCommand = z.infer<typeof developmentBrowserCommandSchema>;
+export type DevelopmentBrowserEvent = z.infer<typeof developmentBrowserEventSchema>;
 
 /** 一份代码的身份：package 版本 + git 提交（不在 git 仓库里就是 null）+ 协议版本。 */
 export const buildInfoSchema = z.object({
@@ -402,6 +418,7 @@ export const workerServiceLogSchema = z.object({
 });
 
 export const workerToServerSchema = z.union([
+  z.object({ type: z.literal('development_browser_v1'), event: developmentBrowserEventSchema }).strict(),
   workerTurnReceiptV1Schema,
   z.object({ type: z.literal('workdir_terminal_data_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId, data: z.string().max(131_072) }).strict(),
   z.object({ type: z.literal('workdir_terminal_exit_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId, code: z.number().int() }).strict(),
@@ -531,6 +548,7 @@ export const agentAliasSchema = z.object({
 });
 
 export const serverToWorkerSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('development_browser_v1'), command: developmentBrowserCommandSchema }).strict(),
   turnReceiptAckV1Schema,
   z.object({ kind: z.literal('workdir_terminal_input_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId, data: z.string().max(131_072) }).strict(),
   z.object({ kind: z.literal('workdir_terminal_detach_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId }).strict(),

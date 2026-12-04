@@ -14,7 +14,8 @@ import { createManagedRuntimeAssets, createWorkdirTerminalHost } from '@agent-hu
 import { managedRuntimeArtifactFor } from '@agent-hub/domain';
 import type { AgentAlias, AgentRuntime, PreparedRuntime, RuntimeOption } from '@agent-hub/domain';
 import { applyAgentAliases, readAgentAliases, type BuiltAliasHarness } from './agent-aliases.ts';
-import { startDevelopmentBrowser } from './development-browser.ts';
+import { provisionPackagedDevelopmentBrowser, startDevelopmentBrowser } from './development-browser.ts';
+import { createRemoteDevelopmentBrowser, developmentBrowserStreamUrl } from './remote-development-browser.ts';
 
 /**
  * worker 的组合根。单机安装时由 server 拉起（HUB_SPAWN_WORKER=1），
@@ -31,6 +32,8 @@ const label = env['WORKER_LABEL'] ?? (origin === 'local' ? '本机' : hostname()
 const workerId = env['WORKER_ID'] ?? stableWorkerId();
 let stopDevelopmentBrowser = (): void => {};
 void startDevelopmentBrowser(workerId, localSecret).then((stop) => { stopDevelopmentBrowser = stop; }).catch(() => {});
+const browserStreamUrl = !process.send ? developmentBrowserStreamUrl(hubUrl, credential, localSecret, token) : undefined;
+const remoteDevelopmentBrowser = browserStreamUrl ? createRemoteDevelopmentBrowser(browserStreamUrl, { provision: provisionPackagedDevelopmentBrowser() }) : undefined;
 
 /**
  * Worker 的身份要稳定：会话的落点存的就是它。每次启动换一个随机 id 的话，
@@ -448,6 +451,7 @@ const serviceHost = createServiceHost({
 });
 
 const link = connectWorkerLink({
+  ...(remoteDevelopmentBrowser ? { developmentBrowser: remoteDevelopmentBrowser } : {}),
   turnReceiptDir: join(stateDir, 'turn-receipts-v1'),
   ...(inventory ? { inventory } : {}),
   url: hubUrl,
