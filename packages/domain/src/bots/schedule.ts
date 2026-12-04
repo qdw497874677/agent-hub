@@ -112,7 +112,8 @@ function minGap(mins: readonly number[]): number {
 
 const safeZone = (tz: string): string => { try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return tz; } catch { return 'UTC'; } };
 const fmtCache = new Map<string, Intl.DateTimeFormat>();
-function partsIn(at: number, tz: string): { y: number; mo: number; d: number; h: number; mi: number; wd: number } {
+/** 某时刻在时区里的墙钟（wd：0 = 周日）。 */
+export function partsIn(at: number, tz: string): { y: number; mo: number; d: number; h: number; mi: number; wd: number } {
   let f = fmtCache.get(tz);
   if (!f) { f = new Intl.DateTimeFormat('en-US', { timeZone: tz, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', weekday: 'short' }); fmtCache.set(tz, f); }
   const p = Object.fromEntries(f.formatToParts(new Date(at)).map((x) => [x.type, x.value]));

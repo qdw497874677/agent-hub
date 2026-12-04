@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import { z } from 'zod';
-import { untrusted } from '@agent-hub/domain';
+import { BOT_TEMPLATES, untrusted } from '@agent-hub/domain';
 import type { PrincipalOf } from '../auth.ts';
 import { fail } from '../http-error.ts';
 import type { BotsV2Service } from './service.ts';
@@ -11,7 +11,8 @@ const options = z.record(z.string(), z.union([z.string().max(200), z.boolean()])
 const createBody = z.object({
   handle: z.string().min(1).max(40), displayName: z.string().min(1).max(40), color, purpose: z.string().max(500).optional(),
   runtime: z.string().min(1).max(80), model: z.string().max(2000).optional(), options,
-  homeProjectId: z.string().min(1).max(100), homeWorkdirId: z.string().max(100).nullable().optional()
+  homeProjectId: z.string().min(1).max(100), homeWorkdirId: z.string().max(100).nullable().optional(),
+  template: z.string().max(40).optional()
 }).strict();
 const settings = z.object({
   itemsStaleDays: z.union([z.literal(3), z.literal(5), z.literal(7), z.literal(14), z.null()]).optional(),
@@ -33,7 +34,7 @@ const automationTrigger = z.object({
   kind: z.enum(['every', 'schedule', 'event', 'once']), everyMin: z.number().int().optional(), cron: z.string().max(100).optional(), rrule: z.string().max(300).optional(),
   preset: z.string().max(20).optional(), at: z.union([z.number().int(), z.string().max(5), z.null()]).optional(), weekday: z.number().int().min(0).max(6).optional(), on: z.array(eventRule).max(5).optional()
 }).strict();
-const routinePatch = z.object({ on: z.boolean().optional(), every: z.string().max(20).optional(), focus: z.string().max(300).optional() }).strict();
+const routinePatch = z.object({ on: z.boolean().optional(), every: z.string().max(20).optional(), focus: z.string().max(300).optional(), weekdaysOnly: z.boolean().optional() }).strict();
 const runsIn = z.string().regex(/^(new|main|(chat|group):[A-Za-z0-9_-]{1,80})$/);
 const resultsTo = z.string().min(1).max(260);
 const automationCreate = z.object({ name: z.string().min(1).max(60), prompt: z.string().min(1).max(4000), trigger: automationTrigger, runsIn: runsIn.optional(), resultsTo: resultsTo.optional(), letBotReact: z.boolean().optional(), item: z.number().int().min(1).optional(), enabled: z.boolean().optional() }).strict();
@@ -190,6 +191,7 @@ export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, prin
   });
   app.post(`${base}/:id/automations/:aid/run`, async (c) => send(c, await service.automations.runFor(principalOf(c), c.req.param('id'), c.req.param('aid')), 202));
   app.get('/api/v2/automation-templates', (c) => c.json(service.automations.templates()));
+  app.get('/api/v2/bot-templates', (c) => c.json(BOT_TEMPLATES));
   app.post(`${base}/:id/automations/from-template`, async (c) => {
     const parsed = z.object({ templateId: z.string().min(1).max(40) }).strict().safeParse(await json(c));
     if (!parsed.success) return bad(c, '要给 templateId');

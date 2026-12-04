@@ -25,3 +25,29 @@ test('群：帖子 requestId 幂等、同一轮只叫醒一次、转投只认领
   assert.equal(groups.group('g1'), null);
   assert.equal(groups.posts('g1', 1).length, 0);
 });
+
+test('旧群 → v2 群：成员按同名 + 授权对上；主持人 → 只让它回；对不上的不迁；幂等', async (t) => {
+  const { migrateBotsToV2, migrateGroupsToV2 } = await import('./migrate.ts');
+  const { asProjectId } = await import('@agent-hub/domain');
+  const store = openSqliteStore(':memory:');
+  t.after(() => store.close());
+  const db = store.db;
+  db.prepare("INSERT INTO teams(id,name,owner_id,created_at) VALUES('team_a','A','u_owner',1)").run();
+  const bot = (id: string, name: string) => ({ id, teamId: 'team_a', name, displayName: name, color: 'sage', description: '', ref: { runtime: 'opencode' }, reuse: 'per-trace', createdAt: 1, updatedAt: 1 });
+  await store.bots.save(bot('bot_a', 'qa') as never);
+  await store.bots.save(bot('bot_b', 'ops') as never);
+  await store.bots.grant({ botId: 'bot_a', projectId: asProjectId('p1'), workspaceId: null, createdAt: 2, createdBy: 'u_owner' });
+  await store.bots.grant({ botId: 'bot_b', projectId: asProjectId('p1'), workspaceId: null, createdAt: 2, createdBy: 'u_owner' });
+  migrateBotsToV2(db, 10);
+  const put = (id: string, doc: object) => db.prepare('INSERT INTO agent_groups(id,project_id,doc,created_at) VALUES(?,?,?,?)').run(id, 'p1', JSON.stringify(doc), 5);
+  put('g_old', { name: '发版群', members: ['qa', 'ops', 'ghost'], hostRole: 'ops', speakingStrategy: 'host', createdBy: 'u_owner' });
+  put('g_none', { name: '空', members: ['ghost'], speakingStrategy: 'volunteer' });
+  assert.deepEqual(migrateGroupsToV2(db, 20), { migrated: 1 });
+  assert.deepEqual(migrateGroupsToV2(db, 30), { migrated: 0 });
+  const [g] = store.botsV2.groups.byTeam('team_a');
+  assert.equal(g?.name, '发版群');
+  assert.deepEqual([...g!.members].sort(), ['bot_a', 'bot_b']);
+  assert.deepEqual(g!.replyMode, { kind: 'bot', botId: 'bot_b' });
+  assert.match(store.botsV2.groups.posts(g!.id, 1)[0]!.text, /从旧群「发版群」迁来[\s\S]*@ghost/);
+  assert.ok(db.prepare("SELECT 1 FROM agent_groups WHERE id='g_old'").get(), '旧群原样保留');
+});

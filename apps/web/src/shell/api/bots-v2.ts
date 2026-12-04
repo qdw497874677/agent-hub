@@ -15,6 +15,7 @@ export interface BotV2Settings {
   readonly notifications: { needsYou: boolean; done: boolean; failed: boolean };
   readonly lookAround: { on: boolean; every: string };
   readonly tidyUp: { on: boolean; every: string };
+  readonly timeZone?: string;
 }
 export interface BotV2View extends Omit<BotV2ListItem, 'needsYou' | 'chats'> {
   readonly teamId: string; readonly ownerName: string; readonly canManage: boolean;
@@ -54,7 +55,8 @@ export interface BotV2Work {
   readonly report: string | null; readonly item: number | null; readonly sessionStatus: string | null; readonly updatedAt: number;
 }
 export interface BotV2Receipt { readonly chatId: string; readonly receipt: { sessionId: string; requestId: string; seq: number; turn: number; deliveryId: string } }
-export interface BotV2CreateInput { handle: string; displayName: string; color?: BotV2Color; purpose?: string; runtime: string; model?: string; homeProjectId: string; homeWorkdirId?: string | null }
+export interface BotV2BotTemplate { id: string; name: string; description: string; displayName: string; handle: string; color: BotV2Color; purpose: string; automations: string[] }
+export interface BotV2CreateInput { handle: string; displayName: string; color?: BotV2Color; purpose?: string; runtime: string; model?: string; homeProjectId: string; homeWorkdirId?: string | null; template?: string }
 export type BotV2Patch = Partial<{ displayName: string; color: BotV2Color; runtime: string; model: string | null; permissionMode: BotV2PermissionMode | null; paused: boolean; settings: Partial<BotV2Settings>; homeProjectId: string; homeWorkdirId: string | null; firstRun: false }>;
 
 export type BotV2ReplyMode = { kind: 'bot'; botId: string } | { kind: 'all' } | { kind: 'mentions' };
@@ -114,15 +116,16 @@ export const botsV2Api = {
   automationHook: (id: string, aid: string, rotate = false) => post<{ path: string; key: string; header: string }>(`${b(id)}/automations/${encodeURIComponent(aid)}/hook`, { rotate }),
   runAutomation: (id: string, aid: string) => post<{ queued: true }>(`${b(id)}/automations/${encodeURIComponent(aid)}/run`, {}),
   automationTemplates: () => call<BotV2Template[]>('/api/v2/automation-templates'),
+  botTemplates: () => call<BotV2BotTemplate[]>('/api/v2/bot-templates'),
   createFromTemplate: (id: string, templateId: string) => post<BotV2Automation>(`${b(id)}/automations/from-template`, { templateId }),
   routines: (id: string) => call<BotV2Routines>(`${b(id)}/routines`),
-  setRoutine: (id: string, kind: string, patch: { on?: boolean; every?: string; focus?: string }) => call<BotV2Routines>(`${b(id)}/routines/${encodeURIComponent(kind)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  setRoutine: (id: string, kind: string, patch: { on?: boolean; every?: string; focus?: string; weekdaysOnly?: boolean }) => call<BotV2Routines>(`${b(id)}/routines/${encodeURIComponent(kind)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   runRoutine: (id: string, kind: string) => post<{ runId: string }>(`${b(id)}/routines/${encodeURIComponent(kind)}/run`, {}),
   undoRoutine: (id: string, runId: string) => post<unknown>(`${b(id)}/routines/runs/${encodeURIComponent(runId)}/undo`, {})
 };
 export interface BotV2Template { readonly id: string; readonly name: string; readonly description: string }
 export interface BotV2RoutineRun { readonly id: string; readonly at: number; readonly state: string; readonly summary: string; readonly undoVersion: number | null; readonly undone: boolean }
-export interface BotV2Routine { readonly kind: 'look-around' | 'tidy'; readonly label: string; readonly on: boolean; readonly every: string; readonly focus: string; readonly everyOptions: readonly { id: string; label: string }[]; readonly runs: readonly BotV2RoutineRun[] }
+export interface BotV2Routine { readonly kind: 'look-around' | 'tidy'; readonly label: string; readonly on: boolean; readonly every: string; readonly focus: string; readonly weekdaysOnly: boolean; readonly timeZone: string; readonly everyOptions: readonly { id: string; label: string }[]; readonly runs: readonly BotV2RoutineRun[] }
 export interface BotV2Routines { readonly model: string; readonly modelReady: boolean; readonly modelProblem: string | null; readonly routines: readonly BotV2Routine[] }
 export interface BotV2Channel { readonly id: string; readonly connector: string; readonly kind: string; readonly name: string; readonly params: Record<string, unknown>; readonly enabled: boolean; readonly pausedReason: string | null; readonly createdAt: number }
 export interface BotV2EventRule { source: 'github' | 'feishu' | 'fake' | 'webhook'; event: string; in?: string[]; textContains?: string; from?: string[] }

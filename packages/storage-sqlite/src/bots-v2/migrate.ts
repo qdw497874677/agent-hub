@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { BOT_AVATAR_COLORS, DEFAULT_BOT_SETTINGS, MEMORY_SEED, dayOf, newId, type BotAvatarColor, type BotProfile } from '@agent-hub/domain';
+import { BOT_AVATAR_COLORS, DEFAULT_BOT_GROUP_LIMITS, DEFAULT_BOT_SETTINGS, MEMORY_SEED, dayOf, newId, type BotAvatarColor, type BotGroup, type BotProfile, type BotReplyMode } from '@agent-hub/domain';
 import { inTransaction } from '../tx.ts';
 import { SCHEMA_MIGRATIONS_TABLE } from '../migrations.ts';
 
@@ -99,4 +99,49 @@ function putDoc(db: DatabaseSync, botId: string, path: string, body: string, now
   if (db.prepare('SELECT 1 FROM bot_docs WHERE bot_id=? AND path=?').get(botId, path)) return;
   db.prepare("INSERT INTO bot_docs(bot_id,path,version,body,updated_by,updated_at) VALUES(?,?,1,?,'migration',?)").run(botId, path, body, now);
   db.prepare("INSERT INTO bot_doc_history(bot_id,path,version,body,updated_by,updated_at) VALUES(?,?,1,?,'migration',?)").run(botId, path, body, now);
+}
+
+/**
+ * P7：旧群（项目里的 agent_groups，成员是旧 Bot 的 @id）→ v2 团队群。一次性、幂等（记 bot_group_migrations）：
+ * - 成员按「同名 + 授权过这个项目 + 已有 v2 档案」对上；一个都对不上的群不迁；
+ * - 主持人模式 → 只让主持人回（主持人没对上就只回被 @ 的）；自由发言 → 都回；
+ * - 旧帖子不搬：留一条系统帖说明，旧群原样保留（关掉 flag 旧路径照旧）。
+ */
+export function migrateGroupsToV2(db: DatabaseSync, now: number): { migrated: number } {
+  if (!tableExists(db, 'agent_groups') || !tableExists(db, 'bot_groups_v2') || !tableExists(db, 'bot_profiles_v2')) return { migrated: 0 };
+  db.exec('CREATE TABLE IF NOT EXISTS bot_group_migrations (old_id TEXT PRIMARY KEY, new_id TEXT, at INTEGER NOT NULL)');
+  return inTransaction(db, () => {
+    let migrated = 0;
+    const rows = db.prepare('SELECT g.* FROM agent_groups g LEFT JOIN bot_group_migrations m ON m.old_id=g.id WHERE m.old_id IS NULL ORDER BY g.created_at').all() as Row[];
+    for (const row of rows) {
+      let doc: { name?: string; members?: string[]; hostRole?: string | null; speakingStrategy?: string; createdBy?: string } = {};
+      try { doc = JSON.parse(String(row.doc)); } catch { /* 坏 doc：不迁 */ }
+      const projectId = String(row.project_id);
+      const members: { botId: string; teamId: string; handle: string }[] = [];
+      for (const name of doc.members ?? []) {
+        const hit = db.prepare(`SELECT o.id, o.team_id FROM bots o JOIN bot_profiles_v2 p ON p.bot_id=o.id
+          WHERE o.name=? AND EXISTS (SELECT 1 FROM bot_grants g WHERE g.bot_id=o.id AND g.project_id=?) LIMIT 1`).get(String(name), projectId) as Row | undefined;
+        if (hit && !members.some((m) => m.botId === String(hit.id))) members.push({ botId: String(hit.id), teamId: String(hit.team_id), handle: String(name) });
+      }
+      const teamId = members[0]?.teamId;
+      if (!teamId || members.length === 0) { db.prepare('INSERT INTO bot_group_migrations(old_id,new_id,at) VALUES(?,NULL,?)').run(String(row.id), now); continue; }
+      const same = members.filter((m) => m.teamId === teamId).slice(0, 12);
+      const host = doc.hostRole ? same.find((m) => m.handle === doc.hostRole) : undefined;
+      const replyMode: BotReplyMode = doc.speakingStrategy === 'host' ? (host ? { kind: 'bot', botId: host.botId } : { kind: 'mentions' }) : { kind: 'all' };
+      const id = `grp_${newId()}`;
+      const name = String(doc.name ?? '旧群').trim().slice(0, 40) || '旧群';
+      const createdBy = doc.createdBy ?? (db.prepare('SELECT owner_id FROM teams WHERE id=?').get(teamId) as Row | undefined)?.owner_id as string | undefined ?? 'migration';
+      const g: Omit<BotGroup, 'id' | 'teamId' | 'createdAt' | 'updatedAt'> = { name, createdBy, members: same.map((m) => m.botId), replyMode, limits: DEFAULT_BOT_GROUP_LIMITS, room: 1, held: null };
+      db.prepare('INSERT INTO bot_groups_v2(id,team_id,doc,created_at,updated_at) VALUES(?,?,?,?,?)').run(id, teamId, JSON.stringify(g), Number(row.created_at) || now, now);
+      const dropped = (doc.members ?? []).filter((n) => !same.some((m) => m.handle === n));
+      const note = `从旧群「${name}」迁来。旧消息还在旧版里，这里从新的开始。${dropped.length ? `没迁过来的成员：${dropped.map((n) => `@${n}`).join('、')}（不是 v2 Bot 或不在同一团队）。` : ''}`;
+      if (tableExists(db, 'bot_group_posts')) {
+        const pid = `gp_${newId()}`;
+        db.prepare("INSERT INTO bot_group_posts(id,group_id,room,author,author_name,text,chain,depth,at) VALUES(?,?,1,'system','系统',?,?,0,?)").run(pid, id, note, pid, now);
+      }
+      db.prepare('INSERT INTO bot_group_migrations(old_id,new_id,at) VALUES(?,?,?)').run(String(row.id), id, now);
+      migrated++;
+    }
+    return { migrated };
+  });
 }

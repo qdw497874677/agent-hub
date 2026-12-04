@@ -197,3 +197,48 @@ test('P7 对齐 Orca：PR 状态与自动完成、墙钟定时、GitHub / webhoo
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('P7 模板建 Bot（带暂停的自动化）+ 时区 / 工作日 / 提醒设置', async ({ page, baseURL }) => {
+  test.setTimeout(180_000);
+  mkdirSync(SHOTS, { recursive: true });
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await loginByApi(page);
+  const { root, projectId } = await setupProject(page, baseURL!, 'Bot v2 模板');
+  try {
+    await page.goto('/#/b/new');
+    await page.getByTestId('bot-template-assistant').click();
+    await expect(page.getByTestId('bot-create-name')).toHaveValue('助理');
+    await expect(page.getByTestId('bot-create-template-autos')).toContainText('每日小结');
+    const handle = `tpl${Date.now().toString(36)}`;
+    await page.getByTestId('bot-create-handle').fill(handle);
+    await page.getByTestId('bot-create-project').selectOption(projectId);
+    await expect(page.getByTestId('bot-create-runtime')).toBeEnabled();
+    await page.getByTestId('bot-create-runtime').selectOption('fakeacp');
+    await page.screenshot({ path: `${SHOTS}/p7-template-1280.png`, fullPage: true });
+    await page.getByTestId('bot-create-submit').click();
+    await expect(page).toHaveURL(/#\/b\/[^/]+$/);
+    const botId = decodeURIComponent(/#\/b\/([^/]+)$/.exec(page.url())![1]!);
+    const autos = await json<Auto[]>(page.request.get(`/api/v2/bots/${botId}/automations`));
+    expect(autos.map((a) => a.name).sort()).toEqual(['每周回顾', '每日小结']);
+    expect(autos.every((a) => !a.enabled)).toBe(true);
+
+    await page.goto(`/#/b/${botId}/settings`);
+    await page.getByTestId('bot-timezone').selectOption('America/Los_Angeles');
+    await expect.poll(async () => (await json<{ settings: { timeZone?: string } }>(page.request.get(`/api/v2/bots/${botId}`))).settings.timeZone).toBe('America/Los_Angeles');
+    await expect(page.getByTestId('bot-notify-needs-you')).toBeVisible();
+    await page.screenshot({ path: `${SHOTS}/p7-settings-1280.png`, fullPage: true });
+    await page.goto(`/#/b/${botId}/automations`);
+    await expect(page.getByTestId('bot-routine-tz').first()).toContainText('Los_Angeles');
+    await expect(page.getByTestId('bot-routine-weekdays').first()).toBeVisible();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`/#/b/${botId}/settings`);
+    await expect(page.getByTestId('bot-timezone')).toBeVisible();
+    await page.screenshot({ path: `${SHOTS}/p7-settings-390.png`, fullPage: true });
+    await page.goto('/#/b/new');
+    await expect(page.getByTestId('bot-create-templates')).toBeVisible();
+    await page.screenshot({ path: `${SHOTS}/p7-template-390.png`, fullPage: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

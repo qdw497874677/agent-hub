@@ -36,6 +36,8 @@ export interface BotRoutineSetting {
   readonly every: string;
   /** 巡视：主人想让它重点看的（可选，≤300 字）。 */
   readonly focus?: string;
+  /** 巡视：只在工作日跑（默认 true）。 */
+  readonly weekdaysOnly?: boolean;
 }
 
 export interface BotSettings {

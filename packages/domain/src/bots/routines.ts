@@ -7,6 +7,7 @@
 import { looksSecret } from './memory-doc.ts';
 import type { AutomationTrigger, AutomationRunsIn } from './automations.ts';
 import type { BotRoutineSetting } from './model.ts';
+import { DEFAULT_BOT_TIMEZONE, partsIn, zonedTime } from './schedule.ts';
 
 export const ROUTINE_PROVIDER_SLUG = 'cn-glm-flash';
 export const ROUTINE_MODEL_ID = 'glm-5.3-flash';
@@ -20,26 +21,60 @@ export const isRoutineKind = (v: unknown): v is RoutineKind => v === 'look-aroun
 /** 档案 settings 里的键。 */
 export const ROUTINE_SETTING_KEY = { 'look-around': 'lookAround', tidy: 'tidyUp' } as const;
 
-/** 节奏：离上次运行多久再跑（不按钟点对齐）。 */
-export const ROUTINE_EVERY: Record<RoutineKind, Record<string, { label: string; ms: number }>> = {
+/**
+ * 节奏（对齐 Orca：按 Bot 时区的墙钟对齐）：
+ * - 巡视在固定钟点跑（默认只在工作日）；错过一个钟点超过 1 小时就等下一个。
+ * - 整理在凌晨 3–8 点的窗口里跑，而且只在上次之后有新对话时才跑；每周 = 周一凌晨（周日夜里）。
+ * `ms` 只用来给界面显示大概频率。
+ */
+export const ROUTINE_EVERY: Record<RoutineKind, Record<string, { label: string; ms: number; hours?: readonly number[] }>> = {
   'look-around': {
-    'every-4h': { label: '每 4 小时', ms: 4 * 3600_000 },
-    'twice-daily': { label: '每天两次', ms: 12 * 3600_000 },
-    mornings: { label: '每天一次', ms: 24 * 3600_000 }
+    'every-2h': { label: '每 2 小时（8–20 点）', ms: 2 * 3600_000, hours: [8, 10, 12, 14, 16, 18, 20] },
+    'every-4h': { label: '每 4 小时（8、12、16、20 点）', ms: 4 * 3600_000, hours: [8, 12, 16, 20] },
+    'twice-daily': { label: '每天两次（8、13 点）', ms: 12 * 3600_000, hours: [8, 13] },
+    mornings: { label: '每天早上 8 点', ms: 24 * 3600_000, hours: [8] }
   },
   tidy: {
-    night: { label: '每天一次', ms: 24 * 3600_000 },
-    week: { label: '每周一次', ms: 7 * 24 * 3600_000 }
+    night: { label: '每天夜里（有新对话时）', ms: 24 * 3600_000 },
+    week: { label: '每周日夜里', ms: 7 * 24 * 3600_000 }
   }
 };
+export const ROUTINE_GRACE_MS = 3600_000;
+export const TIDY_WINDOW = { from: 3, to: 8 } as const;
 export function routineEveryMs(kind: RoutineKind, every: string): number | null {
   return ROUTINE_EVERY[kind][every]?.ms ?? null;
 }
-export function routineDue(kind: RoutineKind, s: BotRoutineSetting, lastRunAt: number | null, now: number): boolean {
+/** 最近一个已经到了的钟点（今天或昨天），按时区。 */
+function lastSlot(hours: readonly number[], now: number, tz: string): { at: number; wd: number } | null {
+  for (let back = 0; back <= 1; back++) {
+    const p = partsIn(now - back * 86_400_000, tz);
+    for (const h of [...hours].sort((a, b) => b - a)) {
+      const at = zonedTime(p.y, p.mo, p.d, h, 0, tz);
+      if (at <= now) return { at, wd: partsIn(at, tz).wd };
+    }
+  }
+  return null;
+}
+/**
+ * 到点了没有。`opts.timeZone` 默认 Asia/Shanghai；`opts.activeSince`：整理用，上次之后有没有新对话（不知道就当有）。
+ */
+export function routineDue(kind: RoutineKind, s: BotRoutineSetting, lastRunAt: number | null, now: number, opts: { timeZone?: string; activeSince?: boolean } = {}): boolean {
   if (!s.on) return false;
-  const ms = routineEveryMs(kind, s.every);
-  if (ms === null) return false;
-  return lastRunAt === null || now - lastRunAt >= ms;
+  const rule = ROUTINE_EVERY[kind][s.every];
+  if (!rule) return false;
+  const tz = opts.timeZone ?? DEFAULT_BOT_TIMEZONE;
+  if (kind === 'look-around') {
+    const slot = lastSlot(rule.hours ?? [8], now, tz);
+    if (!slot || now - slot.at > ROUTINE_GRACE_MS) return false;
+    if ((s.weekdaysOnly ?? true) && (slot.wd === 0 || slot.wd === 6)) return false;
+    return lastRunAt === null || lastRunAt < slot.at;
+  }
+  const p = partsIn(now, tz);
+  if (p.h < TIDY_WINDOW.from || p.h >= TIDY_WINDOW.to) return false;
+  if (s.every === 'week' && p.wd !== 1) return false;
+  const windowStart = zonedTime(p.y, p.mo, p.d, TIDY_WINDOW.from, 0, tz);
+  if (lastRunAt !== null && lastRunAt >= windowStart) return false;
+  return opts.activeSince !== false;
 }
 
 export const ROUTINE_ORIGIN_PREFIX = 'routine:';
@@ -65,6 +100,7 @@ export function lookAroundPrompt(focus: string): string {
     '[例行 · 巡视]',
     '看一圈：待办里卡住的、派出去的活、自动化有没有失败、家目录里有没有新变化。',
     '这一轮只能用只读工具，不改任何东西。有要主人处理的，列成三条以内，没有就回一句「一切正常」。',
+    '值得做的下一步不要自己动手：用 bot.suggest 提成建议（标题 + 为什么），主人在待办页决定交不交给你。',
     ...(focus.trim() ? ['', `主人想让你重点看：${focus.trim()}`] : [])
   ].join('\n');
 }
@@ -112,6 +148,35 @@ export const BOT_AUTOMATION_TEMPLATES: readonly BotAutomationTemplate[] = [
   {
     id: 'weekly-review', name: '每周回顾', description: '每周五下午 5 点：这周做了什么、哪些待办该关掉',
     prompt: '回顾这一周：完成了什么、哪些待办超过一周没动该关掉或问主人、下周的重点。', trigger: { kind: 'schedule', cron: '0 17 * * 5' }, runsIn: 'new'
+  },
+  {
+    id: 'issue-triage', name: '分拣 Issue', description: '工作日每天 10 点和 15 点：新 Issue 打标签、找重复、拿不准的问你',
+    prompt: '看一遍新开的、还没分拣的 Issue：建议标签和优先级，找出重复的；拿不准的列出来问我。不要自己关 Issue。', trigger: { kind: 'schedule', cron: '0 10,15 * * 1-5' }, runsIn: 'main'
+  },
+  {
+    id: 'release-notes', name: '发版说明', description: '每周四下午 4 点：整理上次发版以来合并的 PR，起草发版说明',
+    prompt: '列出上次发版以来合并的 PR，按「新功能 / 修复 / 其他」起草发版说明，标出有风险要先确认的改动。', trigger: { kind: 'schedule', cron: '0 16 * * 4' }, runsIn: 'new'
   }
 ];
 export const automationTemplate = (id: string) => BOT_AUTOMATION_TEMPLATES.find((t) => t.id === id) ?? null;
+
+/** 建 Bot 时可选的模板：一句话用途 + 一组默认暂停的自动化（建好后在「自动化」里打开）。 */
+export interface BotTemplate {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly displayName: string;
+  readonly handle: string;
+  readonly color: string;
+  readonly purpose: string;
+  readonly automations: readonly string[];
+}
+export const BOT_TEMPLATES: readonly BotTemplate[] = [
+  { id: 'blank', name: '空白', description: '从零开始，自己写用途', displayName: '', handle: '', color: 'amber', purpose: '', automations: [] },
+  { id: 'assistant', name: '个人助理', description: '每日小结 + 每周回顾', displayName: '助理', handle: 'assistant', color: 'sage', purpose: '帮我盯住手上的事：记待办、提醒我、每天早上告诉我今天最该做什么。', automations: ['daily-brief', 'weekly-review'] },
+  { id: 'pr-keeper', name: 'PR 管家', description: '盯我开的 PR：检查失败、有新评论就说', displayName: 'PR 管家', handle: 'pr-keeper', color: 'sky', purpose: '盯我开的 PR：检查红了先查原因、能修就修；有人评论就整理要点给我。', automations: ['pr-watch'] },
+  { id: 'reviewer', name: '代码评审', description: '只在你问的时候审 PR', displayName: '审阅员', handle: 'reviewer', color: 'rose', purpose: '帮我审 PR：先挑正确性和安全问题，再说可读性；只评论，不直接改代码。', automations: [] },
+  { id: 'triage', name: 'Issue 分拣', description: '工作日两次分拣新 Issue', displayName: '分拣员', handle: 'triage', color: 'olive', purpose: '帮我分拣 Issue：打标签、定优先级、找重复，拿不准的问我；不自己关 Issue。', automations: ['issue-triage'] },
+  { id: 'release', name: '发版助手', description: '每周起草发版说明', displayName: '发版助手', handle: 'release', color: 'slate', purpose: '帮我管发版：整理合并的 PR、起草发版说明、提醒我有风险的改动。', automations: ['release-notes'] }
+];
+export const botTemplate = (id: string) => BOT_TEMPLATES.find((t) => t.id === id) ?? null;

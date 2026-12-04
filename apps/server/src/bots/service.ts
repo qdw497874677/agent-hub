@@ -2,13 +2,13 @@ import {
   DEFAULT_BOT_TIMEZONE,
   addMemoryLine, asProjectId, defaultWorkspaceFor, asSessionId, asWorkspaceId, authorizeProject, authorizeSession, authorizeWorker,
   BOT_AVATAR_COLORS, BOT_PERMISSION_MODES, buildBotPreamble, botRulesKey, rulesUpdateText, askedByFooter as askedByFooterText, canStartNewChat, canUpdateSoul, canWriteMemory, conflict,
-  createBotUseCase, dayOf, decideAsk, ASK_REFUSAL, DEFAULT_BOT_SETTINGS, effectivePermission, err, forbidden, forgetMemoryLine,
+  botTemplate, createBotUseCase, dayOf, decideAsk, ASK_REFUSAL, DEFAULT_BOT_SETTINGS, effectivePermission, err, forbidden, forgetMemoryLine,
   grantBotUseCase, invalid, isBotDocPath, isUsable, looksSecret, MEMORY_PATH, MEMORY_SEED, newId, notFound, ok, prepareDerivedSession,
   privilegeTierFor, removeBotUseCase, setupNotReady, SOUL_PATH, usableByProject, withPreamble, BOT_DOC_MAX,
   type BotAsker, type BotAvatarColor, type BotChat, type BotPermissionMode, type BotProfile, type BotSettings, type BotToolsPort,
   type BotTurn, type PreambleSource, type InboundEvent, type Deps, type DomainError, type Principal, type Result, type Session, type WorkerCommand, type BotsDeps, type ProviderRepository
 } from '@agent-hub/domain';
-import { migrateBotsToV2, type SqliteStore } from '@agent-hub/storage-sqlite';
+import { migrateBotsToV2, migrateGroupsToV2, type SqliteStore } from '@agent-hub/storage-sqlite';
 import { loadActor } from '../role-session.ts';
 import { homedir } from 'node:os';
 import { createBotItemsService, type BotPrDeps, type BotsCore, type PendingRecords } from './items.ts';
@@ -29,6 +29,8 @@ export interface CreateBotInput {
   handle: string; displayName: string; color?: string; purpose?: string;
   runtime: string; model?: string; options?: Record<string, string | boolean>;
   homeProjectId: string; homeWorkdirId?: string | null;
+  /** P7：建 Bot 模板（BOT_TEMPLATES）：带上它的默认暂停自动化。 */
+  template?: string;
 }
 export interface PatchBotInput {
   displayName?: string; color?: string; runtime?: string; model?: string | null; options?: Record<string, string | boolean>;
@@ -423,7 +425,8 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
   tools.automation = (op, args, sessionId) => automationsSvc.tool(op, args, sessionId);
   const routinesSvc = createBotRoutinesService(deps, v2.routines, {
     profile: (id) => v2.profile(id), saveProfile: (p) => v2.saveProfile(p), managed: (a, id) => managed(a, id), ownerOnly: (a, id) => ownerOnly(a, id), ownerActive,
-    chatBySession: (id) => v2.chatBySession(id), chatByOrigin, doc: (b, p) => v2.doc(b, p), docHistory: (b, p, n) => v2.docHistory(b, p, n),
+    chatBySession: (id) => v2.chatBySession(id), chatByOrigin, doc: (b, p) => v2.doc(b, p),
+    activeSince: async (botId, since) => (await v2.chats(botId, false)).some((c) => c.updatedAt > since && c.kind !== 'automation' && !(c.origin ?? '').startsWith('routine:')), docHistory: (b, p, n) => v2.docHistory(b, p, n),
     putDoc: (b, p, body, by, at, expected) => v2.putDoc(b, p, body, by, at, expected), deliver
   }, extras.providers ?? null, { ...(extras.log ? { log: extras.log } : {}), ...(extras.fetch ? { fetch: extras.fetch } : {}) });
   const channelsSvc = createBotChannelsService(deps, store.connectors, v2.automations, v2.channels,
@@ -432,7 +435,8 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
   return {
     tools,
     items: itemsSvc,
-    groups: groupsSvc,
+    // P7：旧群按需迁成 v2 群（幂等）：先补档案再迁群。
+    groups: { ...groupsSvc, async list(actor: Principal | null) { migrateBotsToV2(v2.db, now()); migrateGroupsToV2(v2.db, now()); return groupsSvc.list(actor); } },
     automations: automationsSvc,
     channels: channelsSvc,
     routines: routinesSvc,
@@ -458,13 +462,15 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
       if (!actor || actor.via) return err(forbidden('要以账号身份使用 Bot'));
       // flag 打开期间经旧入口新建的 Bot 也补上档案（幂等，只插缺的）。
       migrateBotsToV2(v2.db, now());
+      migrateGroupsToV2(v2.db, now());
       const teamId = actor.user.teamId;
       if (!teamId) return ok([]);
       const out = [];
       for (const profile of await v2.profilesByTeam(teamId)) {
         const askers = await v2.askers(profile.botId);
         const decision = decideAsk(profile, askers, { kind: 'user', userId: actor.user.id, teamId }, true);
-        const pending = profile.ownerUserId === actor.user.id ? (await v2.askerRequests(profile.botId, true)).length + v2.items.list(profile.botId, ['needs_you'], 50).length : 0;
+        // 设置里关了「等你」提醒：侧栏不显示数字（等你页照常能看）。
+        const pending = profile.ownerUserId === actor.user.id && profile.settings.notifications.needsYou !== false ? (await v2.askerRequests(profile.botId, true)).length + v2.items.list(profile.botId, ['needs_you'], 50).length : 0;
         out.push({ botId: profile.botId, handle: profile.handle, displayName: profile.displayName, avatar: profile.avatar, ownerUserId: profile.ownerUserId,
           isOwner: profile.ownerUserId === actor.user.id, canAsk: decision.allow, paused: profile.paused, firstRun: profile.firstRun, needsYou: pending,
           chats: decision.allow ? (await v2.chats(profile.botId, false)).filter((c) => profile.ownerUserId === actor.user.id || c.askerUserId === actor.user.id).map((c) => ({ id: c.id, kind: c.kind, title: c.title, updatedAt: c.updatedAt })) : [] });
@@ -502,6 +508,7 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
       await v2.saveProfile(profile);
       await v2.putDoc(bot.id, SOUL_PATH, `# ${displayName}\n\n${purpose}`.trimEnd() + '\n', `owner:${actor.user.id}`, at, null);
       await v2.putDoc(bot.id, MEMORY_PATH, MEMORY_SEED, `owner:${actor.user.id}`, at, null);
+      for (const id of (input.template ? botTemplate(input.template)?.automations : undefined) ?? []) await automationsSvc.createFromTemplate(actor, bot.id, id);
       return ok(await view(profile, [], actor));
     },
     async patch(actor: Principal | null, botId: string, input: PatchBotInput) {
