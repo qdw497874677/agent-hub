@@ -193,6 +193,8 @@ export * from './tools/session-tools.ts';
 export * from './tools/session-control-tools.ts';
 export * from './tools/agent-orchestration-tools.ts';
 export * from './tools/git-tools.ts';
+export * from './tools/bot-tools.ts';
+export * from './bots/index.ts';
 export * from './tools/project-tools.ts';
 export * from './tools/artifact-tools.ts';
 export * from './tools/files-tools.ts';

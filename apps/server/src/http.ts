@@ -200,6 +200,8 @@ import { installAccessRoutes } from './access-routes.ts';
 import { installMessagingRoutes, type MessagingRouteDeps } from './messaging-routes.ts';
 import { installBotRoutes, type BotsApi } from './bot-routes.ts';
 import { installBotConversationRoutes } from './bot-conversation-routes.ts';
+import { installBotsV2Routes } from './bots/routes.ts';
+import type { BotsV2Service } from './bots/service.ts';
 import type { BotConversationService } from './bot-conversation.ts';
 import { installBotWorkRoutes } from './bot-work-routes.ts';
 import { installModelFavoritesRoutes } from './model-favorites-routes.ts';
@@ -303,6 +305,8 @@ export interface AppOptions {
   /** 一等 bot（C3a）：/api/bots。 */
   readonly bots?: BotsApi;
   readonly botConversations?: BotConversationService;
+  /** Bot v2（ADR 0040）：只在 AGENT_HUB_BOTS_V2=1 时传入。 */
+  readonly botsV2?: BotsV2Service;
   readonly botWork?: BotWorkService;
   readonly modelFavorites?: Parameters<typeof installModelFavoritesRoutes>[1];
   /** 上下文策略（ADR 0020）。 */
@@ -490,6 +494,7 @@ export function createApp(options: AppOptions): Hono {
     });
     if (options.bots) installBotRoutes(app, options.bots, subjectOf, { deps, groups: options.groups?.groups }, options.groups?.agentTokens, options.connectors?.hub);
     if (options.botConversations) installBotConversationRoutes(app, options.botConversations, principalOf);
+    if (options.botsV2) installBotsV2Routes(app, options.botsV2, principalOf);
     if (options.botWork) installBotWorkRoutes(app, options.botWork, principalOf);
     if (options.modelFavorites) installModelFavoritesRoutes(app, options.modelFavorites, principalOf);
     if (options.context) installContextRoutes(app, options.context, subjectOf);

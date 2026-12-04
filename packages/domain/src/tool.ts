@@ -15,7 +15,7 @@ import type { SessionId, TaskId } from './ids.ts';
  * artifact = 任务/会话的产出物（issue #216 P2）：列、按 id 读、登记外部引用；
  * files = 只读浏览会话工作空间（复用 WorkspaceFilesService 的路径与 workspace.files.read 校验）。
  */
-export type ToolScope = 'task:read' | 'task:log:write' | 'task:status:write' | 'agent:message' | 'memory' | 'context' | 'task:create' | 'connector' | 'git' | 'session:control' | 'workspace:delegate' | 'delegation:report' | 'project' | 'artifact' | 'files' | 'project:read' | 'project:task-write' | 'project:asset-write' | 'project:worktree-open' | 'project:message-send' | 'project:candidate-import' | 'project:repo-read';
+export type ToolScope = 'bot' | 'task:read' | 'task:log:write' | 'task:status:write' | 'agent:message' | 'memory' | 'context' | 'task:create' | 'connector' | 'git' | 'session:control' | 'workspace:delegate' | 'delegation:report' | 'project' | 'artifact' | 'files' | 'project:read' | 'project:task-write' | 'project:asset-write' | 'project:worktree-open' | 'project:message-send' | 'project:candidate-import' | 'project:repo-read';
 
 /**
  * 项目会话的显式授权对应的工具 scope：**故意不在默认授权里**，也不和旧工具共用。
@@ -45,7 +45,7 @@ export const PROJECT_SESSION_TOOL_SCOPES: readonly ToolScope[] = [
 /** 限定受限执行会话向本次派工的原会话回报；由应用层实时核实，不是默认或项目授权。 */
 export const WORKSPACE_REPORT_SCOPE = 'delegation:report' as const;
 
-export const TOOL_SCOPES: readonly ToolScope[] = ['task:read', 'task:log:write', 'task:status:write', 'agent:message', 'memory', 'context', 'task:create', 'connector', 'git', 'session:control', 'workspace:delegate', WORKSPACE_REPORT_SCOPE, 'project', 'artifact', 'files', ...PROJECT_SESSION_TOOL_SCOPES];
+export const TOOL_SCOPES: readonly ToolScope[] = ['bot', 'task:read', 'task:log:write', 'task:status:write', 'agent:message', 'memory', 'context', 'task:create', 'connector', 'git', 'session:control', 'workspace:delegate', WORKSPACE_REPORT_SCOPE, 'project', 'artifact', 'files', ...PROJECT_SESSION_TOOL_SCOPES];
 
 /**
  * 派工提案的专用 scope：**故意不在默认授权里**。
@@ -65,6 +65,7 @@ export const DEFAULT_TOOL_SCOPES: readonly ToolScope[] = ['task:read', 'task:log
  * 项目写授权由用户在原会话上显式开启，不向下继承（docs/design/project-session-mcp.md §25）。
  */
 export const RESTRICTED_CHILD_EXCLUDED_SCOPES: readonly ToolScope[] = [
+  'bot',
   'task:create',
   'git',
   'session:control',
@@ -149,3 +150,6 @@ export interface ToolCallRecord {
   readonly latencyMs: number;
   readonly at: number;
 }
+
+/** Bot v2 会话（ADR 0040）额外拿到的 scope：只签给 bot_chats 里登记过的会话，不进默认授权。 */
+export const BOT_TOOL_SCOPE = 'bot' as const;

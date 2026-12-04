@@ -258,6 +258,8 @@ export interface ToolWiringInput {
   readonly projectRepositoryTools?: ToolProvider;
   readonly projectAssetTools?: ToolProvider;
   readonly workspaceReportTools?: ToolProvider;
+  /** Bot v2（ADR 0040）：只在 AGENT_HUB_BOTS_V2=1 时传入；scope 'bot' 只签给 bot_chats 会话。 */
+  readonly botTools?: ToolProvider;
   readonly projectSessionScopeCap?: NonNullable<Parameters<typeof createToolGateway>[0]['scopeCap']>;
 }
 
@@ -285,6 +287,7 @@ export function wireTools(input: ToolWiringInput): ToolGateway {
       ...(input.projectRepositoryTools ? [input.projectRepositoryTools] : []),
       ...(input.projectAssetTools ? [input.projectAssetTools] : []),
       ...(input.workspaceReportTools ? [input.workspaceReportTools] : []),
+      ...(input.botTools ? [input.botTools] : []),
       createSessionToolProvider({ ...deps, extraProjects: async (sid) => { const bot = await botOfSession(sid as SessionId); return bot ? store.connectors.agentProjects(bot.projectId, bot.name) : []; } }),
       // issue #216：agent 不 shell git/gh 也能 commit / push / 开 PR；权限与审计走工作流。
       createGitToolProvider({ workflow: gitService, subjectOf, writeSubjectOf: gitWriteSubjectOf, resolvePeer: (from, address) => messageBus.resolvePeer(from, address) }),
