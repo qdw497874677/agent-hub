@@ -719,6 +719,7 @@ export function DeriveDialog({
           id="derive-model"
           className={`mb-3 ${launchField}`}
           scope={agentId}
+          favoriteAgentId={agent?.id}
           value={model}
           notifyReselect
           disabled={offered.models.length === 0}

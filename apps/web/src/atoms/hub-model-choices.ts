@@ -8,7 +8,7 @@
  * 这个模块不带 DOM / JSX：根 tsconfig 只把 web 的单测文件拉进来编译，那边没有 DOM lib，
  * 所以**不要**从这里 import `shell/api.ts`（形状按结构声明）。同理不 import contract。
  */
-import { modelScope, scopeNote } from './model-scope.ts';
+import { modelScope } from './model-scope.ts';
 
 /** 一个 hub 模型：id 已经是 `hub-<slug>/<model>`，label 是给人看的名字。 */
 export interface HubModelChoiceSpec {
@@ -42,8 +42,8 @@ interface OptionSpec {
   readonly choices: readonly OptionChoiceSpec[];
 }
 
-/** 换提供商 = 重启这条会话的进程（hub 侧 `switchSessionModel` 会接回历史）。 */
-export const HUB_SWITCH_NOTE = scopeNote('');
+/** 切换方式由会话和目标模型决定，而非仅由来源决定。 */
+export const HUB_SWITCH_NOTE = '跨来源切换方式取决于当前会话和目标模型；当前回合未结束时不能切换。';
 
 const valueOf = (choice: OptionChoiceSpec): readonly OptionValueSpec[] =>
   choice.kind === 'group' ? choice.values : [choice.value];
@@ -94,8 +94,8 @@ export function mergeHubModelChoices<T extends OptionSpec>(
 }
 
 /**
- * 清单里 hub 模型与原生模型并存时，提醒一句「换提供商会重启进程」。
- * 只有一类时返回 `undefined`（同一条提供商里换模型、或全原生之间换，都不重启）。
+ * 清单里 hub 模型与原生模型并存时，提醒切换方式取决于会话与目标。
+ * 只有一类时返回 `undefined`。
  */
 export function hubSwitchNote(optionSpec: readonly OptionSpec[]): string | undefined {
   const option = optionSpec.find((each) => each.id === 'model');

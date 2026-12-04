@@ -1,6 +1,8 @@
 import { forbidden, invalid, type DomainError } from './errors.ts';
 import { can, isSystem, principalOfSubject, type Resource, type Subject } from './access.ts';
 import type { Result } from './result.ts';
+import { isValidProviderSlug } from './model-source.ts';
+export * from './model-source.ts';
 
 /**
  * Hub 统一配置的模型提供商（docs/adr/0013）。密钥不在这个实体里：单独加密存放，
@@ -93,24 +95,6 @@ export interface ProviderUsage {
 
 export const EMPTY_USAGE: ProviderUsage = { requests: 0, errors: 0, bytesIn: 0, bytesOut: 0, sessions: 0, lastUsedAt: null };
 
-export const HUB_MODEL_PREFIX = 'hub-';
-
-export function hubModelId(slug: string, modelId: string): string {
-  return `${HUB_MODEL_PREFIX}${slug}/${modelId}`;
-}
-
-/** 「hub-<slug>/<model>」拆开；不是 hub 模型返回 null。 */
-export function parseHubModel(model: string | undefined | null): { slug: string; modelId: string } | null {
-  if (!model?.startsWith(HUB_MODEL_PREFIX)) return null;
-  const rest = model.slice(HUB_MODEL_PREFIX.length);
-  const slash = rest.indexOf('/');
-  if (slash <= 0 || slash === rest.length - 1) return null;
-  const slug = rest.slice(0, slash);
-  return SLUG.test(slug) ? { slug, modelId: rest.slice(slash + 1) } : null;
-}
-
-const SLUG = /^[a-z0-9][a-z0-9-]{0,30}$/;
-
 export interface ProviderInput {
   readonly slug: string;
   readonly name: string;
@@ -123,7 +107,7 @@ export interface ProviderInput {
 
 export function validateProviderInput(input: ProviderInput): Result<ProviderInput, DomainError> {
   const slug = input.slug.trim().toLowerCase();
-  if (!SLUG.test(slug)) return { ok: false, error: invalid('标识只能用小写字母、数字和短横线，1–31 位，字母或数字开头') };
+  if (!isValidProviderSlug(slug)) return { ok: false, error: invalid('标识只能用小写字母、数字和短横线，1–31 位，字母或数字开头') };
   const name = input.name.trim();
   if (!name || name.length > 80) return { ok: false, error: invalid('名称必填，最多 80 字') };
   if (!PROVIDER_PROTOCOLS.includes(input.protocol)) return { ok: false, error: invalid('不支持的协议') };
@@ -227,6 +211,15 @@ export function effectiveRouting(provider: Pick<ModelProvider, 'routing'>, worke
  * via=direct：baseUrl 是提供商地址，apiKey 是真密钥（只交给 worker 的本机中继，不进 agent）。
  * via=hub：baseUrl 是 hub 上的中转路径（/provider-relay/<handle>，worker 按 hub 地址补全），apiKey 是这次会话的中转令牌；真密钥不离开 hub。
  */
+/** Keyless descriptions of other providers sharing the same Hub relay grant. */
+export interface ProviderRelayDescriptor {
+  readonly slug: string;
+  readonly name: string;
+  readonly protocol: ProviderProtocol;
+  /** Registration metadata only; upstream request extras remain on the Hub. */
+  readonly models: readonly Pick<ProviderModel, 'id' | 'name' | 'contextWindow' | 'maxTokens'>[];
+}
+
 export interface ProviderGrant {
   readonly slug: string;
   readonly name: string;
@@ -235,6 +228,7 @@ export interface ProviderGrant {
   readonly apiKey: string;
   readonly models: readonly ProviderModel[];
   readonly via: ProviderRouting;
+  readonly relayCatalog?: readonly ProviderRelayDescriptor[];
 }
 
 /** worker 交给运行时的那一份：baseUrl 是本机中继地址，token 是中继令牌——都不是真密钥。 */
@@ -245,6 +239,7 @@ export interface ProviderLaunch {
   readonly models: readonly ProviderModel[];
   readonly baseUrl: string;
   readonly token: string;
+  readonly relayCatalog?: readonly ProviderRelayDescriptor[];
 }
 
 /** agent 进程里装中继令牌 / 地址的环境变量名（渲染出来的配置只引用名字，不写值）。 */

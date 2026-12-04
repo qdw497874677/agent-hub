@@ -4,6 +4,7 @@ import { ComboboxCollection, ComboboxEmpty, ComboboxGroup, ComboboxGroupLabel, C
 import { Sheet } from '../shell/dialog-shell.tsx';
 import { useNarrow } from '../shell/device.ts';
 import { groupModels, pushRecent, type ModelItem } from './model-list.ts';
+import { FavoriteStar, useModelFavorites } from './model-favorites.tsx';
 
 const recentKey = (scope: string) => `agent-hub.recent-models.${scope}`;
 
@@ -53,7 +54,9 @@ export function ModelPicker({
   onOpenChange,
   restoreFocusRef,
   notifyReselect = false,
-  placeholder = '默认'
+  placeholder = '默认',
+  favoriteAgentId,
+  favoriteModelIds
 }: {
   items: readonly ModelItem[];
   value: string;
@@ -88,6 +91,10 @@ export function ModelPicker({
   notifyReselect?: boolean;
   /** 值为空时按钮上写什么（派生对话框里只能用 hub 模型时写「选择模型…」）。 */
   placeholder?: string;
+  /** 只有明确的 agent 才能跨入口共享收藏，不能从最近使用的 scope 推断。 */
+  favoriteAgentId?: string;
+  /** 候选中包含默认或清单外项目时，限制可收藏的模型。 */
+  favoriteModelIds?: readonly string[];
 }) {
   const [internalOpen, setInternalOpen] = useState(false);
   const open = controlledOpen ?? internalOpen;
@@ -135,6 +142,8 @@ export function ModelPicker({
               value={value}
               label={label}
               scope={scope}
+              favoriteAgentId={favoriteAgentId}
+              favoriteModelIds={favoriteModelIds}
               note={note}
               agentLabel={agentLabel}
               sessionPicker={sessionPicker}
@@ -166,6 +175,8 @@ function ModelSheet({
   value,
   label,
   scope,
+  favoriteAgentId,
+  favoriteModelIds,
   note,
   agentLabel,
   sessionPicker,
@@ -180,6 +191,8 @@ function ModelSheet({
   value: string;
   label: string;
   scope: string;
+  favoriteAgentId?: string;
+  favoriteModelIds?: readonly string[];
   note?: string;
   agentLabel?: string;
   sessionPicker: boolean;
@@ -193,9 +206,11 @@ function ModelSheet({
   const [query, setQuery] = useState('');
   const narrow = useNarrow();
   const recent = useMemo(() => readRecent(scope), [scope]);
+  const favorites = useModelFavorites(Boolean(favoriteAgentId));
+  const favoriteAllowed = (item: ModelItem) => Boolean(favoriteAgentId && item.value && !item.disabled && (!favoriteModelIds || favoriteModelIds.includes(item.value)));
   const groups = useMemo(() => groupModels(items, query, recent), [items, query, recent]);
   // 最近用过和提供方组可能包含同一模型；行身份与模型值分开。
-  const rows = useMemo(() => groups.map((group, groupIndex) => {
+  const rows = groups.map((group, groupIndex) => {
     const isRecent = !query.trim() && groupIndex === 0 && recent.some((id) => items.some((item) => item.value === id));
     const occurrences = new Map<string, number>();
     return {
@@ -206,7 +221,16 @@ function ModelSheet({
         return { item, id: JSON.stringify([isRecent ? 'recent' : 'provider', group.heading, item.value, occurrence]) };
       })
     };
-  }), [groups, items, query, recent]);
+  });
+  if (!query.trim() && favoriteAgentId && favorites.ready) {
+    const seen = new Set<string>();
+    const favoriteItems = items.filter((item) => {
+      if (!favoriteAllowed(item) || seen.has(item.value) || !favorites.has(favoriteAgentId, item.value)) return false;
+      seen.add(item.value);
+      return true;
+    });
+    if (favoriteItems.length) rows.unshift({ heading: '收藏', items: favoriteItems.map((item) => ({ item, id: JSON.stringify(['favorite', item.value]) })) });
+  }
   const title = dialogTitle ?? `选择${label}`;
   const composing = useRef(false);
   const closeRef = useRef(onClose);
@@ -280,19 +304,21 @@ function ModelSheet({
               {note}
             </p>
           ) : null}
+          {favoriteAgentId && favorites.error ? <div role="status" className="flex items-center gap-2 px-3 text-meta text-rust"><span>{favorites.error}</span><button type="button" className="min-h-[44px] rounded-control px-2 underline focus-visible:outline-2 focus-visible:outline-ring" onClick={favorites.retry}>重试</button></div> : null}
           <ComboboxList data-testid={sessionPicker && agentLabel ? 'session-model-list' : undefined} className="flex-1 p-1.5">
-            {rows.map((group, groupIndex) => (
-              <ComboboxGroup key={`${groupIndex}:${group.heading}`} items={group.items}>
+            {rows.map((group) => (
+              <ComboboxGroup key={`${group.heading}:${group.items[0]?.id}`} items={group.items}>
                 <ComboboxGroupLabel className="px-3 pb-1 pt-2 text-meta text-tertiary">{group.heading}</ComboboxGroupLabel>
                 <ComboboxCollection>{(row: (typeof group.items)[number]) => {
                   const { item } = row;
-                  return <ComboboxItem
+                  return <div key={row.id} className="flex min-w-0 items-center">
+                  <ComboboxItem
                     key={row.id}
                     value={row}
                     disabled={item.disabled === true}
                     aria-label={newSessionModels?.has(item.value) ? `${item.label}，用此模型新开会话` : item.label}
                     data-testid={newSessionModels?.has(item.value) ? 'new-session-with-model' : undefined}
-                    className="min-h-[44px] w-full cursor-pointer gap-2 px-3 text-body text-secondary data-[disabled]:opacity-45 [&:not([data-disabled]):hover]:bg-hover [@media(pointer:fine)]:min-h-0 [@media(pointer:fine)]:py-1.5"
+                    className="min-h-[44px] min-w-0 flex-1 cursor-pointer gap-2 px-3 text-body text-secondary data-[disabled]:opacity-45 [&:not([data-disabled]):hover]:bg-hover [@media(pointer:fine)]:min-h-0 [@media(pointer:fine)]:py-1.5"
                   >
                     <span aria-hidden className="w-4 shrink-0 text-center text-primary">
                       {item.value === value ? '✓' : ''}
@@ -309,7 +335,14 @@ function ModelSheet({
                       {item.description ? <span className="block text-meta text-tertiary">{item.description}</span> : null}
                       {newSessionModels?.has(item.value) ? <span className="block text-meta text-link">用此模型新开会话 →</span> : null}
                     </span>
-                  </ComboboxItem>;
+                  </ComboboxItem>
+                  {favoriteAgentId && favorites.ready && favoriteAllowed(item) ? <FavoriteStar
+                    label={item.label}
+                    favorite={favorites.has(favoriteAgentId, item.value)}
+                    disabled={favorites.pending(favoriteAgentId, item.value)}
+                    onToggle={() => favorites.set(favoriteAgentId, item.value, !favorites.has(favoriteAgentId, item.value))}
+                  /> : null}
+                  </div>;
                 }}</ComboboxCollection>
               </ComboboxGroup>
             ))}
