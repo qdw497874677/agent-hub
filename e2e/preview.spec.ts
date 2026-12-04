@@ -7,6 +7,7 @@ import { readHubLog, reservePort, spawnHub, stop } from '../apps/server/src/test
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { TEST_EMAIL } from './login.ts';
 import { openLegacyPreview } from './service-workbench.ts';
+import { expectDraft } from './composer-draft.ts';
 
 type Target = {
   port: number; workerId: string; label: string | null; linkId: string | null; url: string | null;
@@ -320,7 +321,7 @@ for (const width of [1280, 390]) {
         await form.getByTestId('preview-feedback-description').fill('商品页的布局需要检查');
         await append.click();
         await expect(dialog).toBeHidden();
-        await expect(composer).toHaveValue(`${originalDraft}\n\n预览：${links[0]!.label}\n页面路径：/catalog/item\n复现说明：商品页的布局需要检查`);
+        await expectDraft(composer, `${originalDraft}\n\n预览：${links[0]!.label}\n页面路径：/catalog/item\n复现说明：商品页的布局需要检查`);
         expect(promptWrites).toBe(0);
         await expect(page).toHaveURL(new RegExp(`/focus/${session.id}$`));
         await openLegacyPreview(page);

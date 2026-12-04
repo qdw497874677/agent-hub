@@ -90,7 +90,7 @@ function RailDialog({ title, panel, trigger, onClose, children }: { title: strin
   return createPortal(<div className="fixed inset-0 z-50" onClick={onClose} data-testid="shell-overlay">
     <div ref={panelRef} role="dialog" aria-modal="true" aria-label={title} tabIndex={-1} data-testid={`shell-panel-${panel}`}
       style={{ left: position.left, top: position.top }}
-      className={`fixed max-h-[calc(100dvh-16px)] overflow-y-auto overscroll-contain rounded-overlay border border-border bg-overlay shadow-overlay outline-none ${panel === 'more' ? 'w-[min(286px,calc(100vw-92px))] p-[8px]' : 'w-[min(420px,calc(100vw-92px))] p-4'}`}
+      className={`fixed max-h-[calc(100dvh-16px)] overflow-y-auto overscroll-contain rounded-overlay border border-border glass-overlay pop-in shadow-overlay outline-none ${panel === 'more' ? 'w-[min(286px,calc(100vw-92px))] p-[8px]' : 'w-[min(420px,calc(100vw-92px))] p-4'}`}
       onClick={(event) => event.stopPropagation()}>{children}</div>
   </div>, document.body);
 }

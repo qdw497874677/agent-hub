@@ -363,7 +363,7 @@ function ModelSheet({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-end justify-center bg-black/55 sm:items-start sm:pt-[12vh]"
+      className="fixed inset-0 z-[60] flex items-end justify-center glass-backdrop sm:items-start sm:pt-[12vh]"
       onClick={onClose}
       onPointerDown={(event) => event.stopPropagation()}
     >
@@ -371,7 +371,7 @@ function ModelSheet({
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="flex max-h-[60vh] w-full flex-col overflow-hidden rounded-overlay border border-border bg-overlay shadow-overlay sm:max-w-[440px]"
+        className="flex max-h-[60vh] w-full flex-col overflow-hidden rounded-overlay border border-border glass-dialog shadow-overlay sm:max-w-[440px]"
         onClick={(event) => event.stopPropagation()}
       >
         {command}

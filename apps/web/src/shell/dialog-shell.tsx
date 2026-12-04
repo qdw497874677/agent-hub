@@ -268,7 +268,7 @@ export function Sheet({
       <div
         data-testid="dialog-scrim"
         aria-hidden
-        className={`absolute inset-0 bg-black/55 transition-opacity duration-[240ms] motion-reduce:transition-none ${
+        className={`absolute inset-0 glass-backdrop transition-opacity duration-[240ms] motion-reduce:transition-none ${
           motion.open ? 'opacity-100' : 'opacity-0'
         }`}
         onClick={motion.requestClose}
@@ -276,7 +276,7 @@ export function Sheet({
       <div
         data-testid="dialog-sheet"
         style={motion.style}
-        className={`absolute inset-x-0 bottom-0 flex w-full flex-col overflow-hidden rounded-t-[16px] border-t border-border bg-overlay shadow-overlay ${maxHeightClassName} ${panelClassName}`}
+        className={`absolute inset-x-0 bottom-0 flex w-full flex-col overflow-hidden rounded-t-[16px] border-t border-border glass-dialog shadow-overlay ${maxHeightClassName} ${panelClassName}`}
       >
         <div
           ref={motion.panelRef}
@@ -347,7 +347,7 @@ export function Drawer({
       <div
         data-testid="dialog-scrim"
         aria-hidden
-        className={`absolute inset-0 bg-black/55 transition-opacity duration-[240ms] motion-reduce:transition-none ${
+        className={`absolute inset-0 glass-backdrop transition-opacity duration-[240ms] motion-reduce:transition-none ${
           motion.open ? 'opacity-100' : 'opacity-0'
         }`}
         onClick={motion.requestClose}
@@ -356,7 +356,7 @@ export function Drawer({
         data-testid="dialog-drawer"
         data-settled={motion.settled ? 'true' : undefined}
         style={{ ...motion.style, paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)', paddingLeft: 'env(safe-area-inset-left)' }}
-        className="absolute inset-y-0 left-0 flex h-full w-[min(calc(100vw_-_48px),360px)] flex-col overflow-hidden border-r border-border bg-overlay shadow-overlay"
+        className="absolute inset-y-0 left-0 flex h-full w-[min(calc(100vw_-_48px),360px)] flex-col overflow-hidden border-r border-border glass-dialog shadow-overlay"
       >
         <div
           ref={motion.panelRef}
@@ -415,7 +415,7 @@ export function InlineSheet({
           transform: offset === 0 ? undefined : `translateY(${offset}px)`,
           transition: offset === 0 ? `transform ${SHEET_OUT_MS}ms ${SHEET_EASE}` : 'none'
         }}
-        className={`flex w-full flex-col overflow-hidden rounded-t-[16px] border-t border-border bg-overlay shadow-overlay ${
+        className={`flex w-full flex-col overflow-hidden rounded-t-[16px] border-t border-border glass-dialog shadow-overlay ${
           collapsed ? '' : maxHeightClassName
         }`}
       >
@@ -610,7 +610,7 @@ function DesktopDialog({
       <div
         data-testid="dialog-scrim"
         aria-hidden
-        className="desktop-dialog-scrim absolute inset-0 -z-10 bg-black/55 backdrop-blur-[2px]"
+        className="desktop-dialog-scrim glass-backdrop absolute inset-0 -z-10"
         onClick={requestClose}
       />
       <div
@@ -620,7 +620,7 @@ function DesktopDialog({
         aria-label={title}
         tabIndex={-1}
         data-testid={testId}
-        className={`desktop-dialog-panel w-full rounded-overlay border border-border bg-overlay shadow-overlay outline-none ${
+        className={`desktop-dialog-panel w-full rounded-overlay border border-border glass-dialog shadow-overlay outline-none ${
           footer === undefined
             ? `p-4 ${wide ? 'relative flex max-h-[88dvh] max-w-[820px] flex-col' : 'max-h-[88dvh] max-w-[420px] overflow-y-auto overscroll-contain'}`
             : `relative flex max-h-[88dvh] flex-col overflow-hidden ${wide ? 'max-w-[820px]' : 'max-w-[420px]'}`

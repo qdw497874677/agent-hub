@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { FAKE_AGENT_ID, ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
+import { expectDraft } from './composer-draft.ts';
 
 for (const width of [1280, 390]) {
   test(`运行时初始化期间可以排队，失败后明确重试 (${width}px)`, async ({ page, baseURL }) => {
@@ -36,7 +37,7 @@ for (const width of [1280, 390]) {
       for (const key of ['a', 'b', 'withdraw']) {
         await composer.fill(`please-mark:${key}`);
         await page.getByRole('button', { name: /^(发送|排队发送)$/ }).click();
-        await expect(composer).toHaveValue('');
+        await expectDraft(composer, '');
       }
       await expect.poll(states).toEqual(['queued:0', 'queued:0', 'queued:0']);
       for (const key of ['a', 'b', 'withdraw']) expect(count(key)).toBe(0);

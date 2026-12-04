@@ -30,7 +30,7 @@ export function ActionDot({
         <button
           type="button"
           aria-label={offline ? '加入队列' : '排队发送'}
-          className={`grid ${box} shrink-0 place-items-center rounded-full border border-strong text-primary hover:bg-hover`}
+          className={`grid ${box} shrink-0 place-items-center rounded-full border border-strong text-primary hover:bg-hover motion-safe:transition-[background-color,scale] motion-safe:duration-[var(--dur-fast)] motion-safe:active:scale-90`}
           title="排队发送：先交给服务器等待投递（⌘↵）"
           onClick={onSend}
         >
@@ -41,7 +41,7 @@ export function ActionDot({
         type="button"
         data-testid="composer-primary-action"
         aria-label={label}
-        className={`grid ${box} shrink-0 place-items-center rounded-full border motion-safe:transition-colors motion-safe:duration-[var(--dur-fast)] ${
+        className={`grid ${box} shrink-0 place-items-center rounded-full border motion-safe:transition-[color,background-color,border-color,scale] motion-safe:duration-[var(--dur-fast)] motion-safe:active:scale-90 ${
           running
             ? 'border-danger/70 text-danger hover:bg-danger/15'
             : 'border-transparent bg-brand text-brand-fg shadow-xs hover:bg-brand/90 disabled:bg-brand/40 disabled:text-brand-fg/70'

@@ -1328,7 +1328,7 @@ export function FocusView({
                       return (
                         <WorkGroup key={`${session.id}:${item.key}`} summary={item.summary} defaultOpen={item.open} live={item.live} stale={Boolean(syncState)} forceOpen={findOpen}>
                           {(open, mounted) => item.items.map((entry) => (
-                            <div key={entry.index} data-testid="work-group-entry" hidden={!open}>{mounted ? renderBlock(entry, true) : null}</div>
+                            <div key={entry.index} data-testid="work-group-entry" className="step-in" hidden={!open}>{mounted ? renderBlock(entry, true) : null}</div>
                           ))}
                         </WorkGroup>
                       );
@@ -1590,6 +1590,7 @@ function TurnBadge({ turn, onOpen }: { turn: TurnRow; onOpen: (turn: number) => 
   );
 }
 function TurnFrag({ badge, onOpen, children }: { badge: TurnRow | null; onOpen: (turn: number) => void; children: ReactNode }) {
+  // 「从这里重来」已经并进消息下方的操作行（MessageActions：图标 + ⋯ 菜单），这里只管轮次徽标。
   return (
     <>
       {badge ? <TurnBadge turn={badge} onOpen={onOpen} /> : null}

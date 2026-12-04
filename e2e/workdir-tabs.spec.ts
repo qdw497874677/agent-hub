@@ -5,6 +5,7 @@ import { test, expect, type Page } from '@playwright/test';
 import { readHubLog, reservePort, spawnHub, stop } from '../apps/server/src/test-support/spawn.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { TEST_EMAIL } from './login.ts';
+import { expectDraft } from './composer-draft.ts';
 
 type Terminal = { id: string; state: 'pending' | 'running' | 'closing' | 'ended' };
 const shots = process.env['E2E_SCREENSHOTS'];
@@ -246,7 +247,7 @@ for (const width of [1280, 390]) {
         await expect.poll(() => existsSync(proof2)).toBe(true);
         expect(readFileSync(proof2, 'utf8').trim()).toBe(pid);
         await select('session');
-        await expect(composer).toHaveValue('这个草稿随标签切换保留');
+        await expectDraft(composer, '这个草稿随标签切换保留');
         if (shots) await page.screenshot({ path: join(shots, `workdir-session-${width}.png`) });
         await trigger.click();
         await picker.locator(`[data-testid="session-tab-close"][data-session-id="${session.id}"]`).click();

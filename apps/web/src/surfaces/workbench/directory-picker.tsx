@@ -319,7 +319,7 @@ function DirectoryPickerBody({
     <>
       <div
         aria-hidden
-        className="fixed inset-0 z-[65] bg-black/45 backdrop-blur-[1px]"
+        className="fixed inset-0 z-[65] glass-backdrop"
         onClick={() => {
           if (onCancel) onCancel();
         }}

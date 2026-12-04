@@ -6,6 +6,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { openDocumentNewMenu } from './document-tabs.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
+import { expectDraft } from './composer-draft.ts';
 
 type Session = { id: string; taskId: string; workerId: string; workspaceId: string | null; groupId: string | null };
 
@@ -111,7 +112,7 @@ for (const width of [1280, 390]) {
         await expect(active).toHaveCount(1);
         await expect(active).toHaveAttribute('data-window-id', windowId!);
         await expect(active).toHaveAttribute('data-session-id', newSession.id);
-        await expect(composer).toHaveValue('');
+        await expectDraft(composer, '');
         await expect(transcript).not.toContainText('仅属于原会话的记录');
         expect(git('worktree', 'list', '--porcelain')).toBe(before);
         expect(git('branch', '--list')).toBe(branch);
@@ -123,7 +124,7 @@ for (const width of [1280, 390]) {
         await picker.locator(`[data-testid="session-tab-close"][data-session-id="${newSession.id}"]`).click({ timeout: 10_000 });
         await expect(active).toHaveAttribute('data-window-id', windowId!);
         await expect(active).toHaveAttribute('data-session-id', first.id);
-        await expect(composer).toHaveValue('只属于原会话的草稿');
+        await expectDraft(composer, '只属于原会话的草稿');
         expect((await sessions()).map((row) => row.id)).toContain(newSession.id);
       } finally {
         stopFakeWorker();
@@ -161,7 +162,7 @@ for (const width of [1280, 390]) {
         expect(alertBox!.y + alertBox!.height).toBeLessThanOrEqual(viewport.height);
         await expect(dialog.getByTestId('session-tab-create-confirm')).toBeDisabled();
         await expect(page).toHaveURL(new RegExp(`/focus/${first.id}$`));
-        await expect(composer).toHaveValue(draft);
+        await expectDraft(composer, draft);
         expect(status).toBe(201);
         expect(writes).toBe(1);
         expect(await sessions()).toHaveLength(2);

@@ -9,6 +9,19 @@ import type { IconName } from './icon-names.ts';
 export type { IconName } from './icon-names.ts';
 
 const PATHS: Record<IconName, ReactNode> = {
+  copy: (
+    <>
+      <rect x="8" y="8" width="13" height="13" rx="2" />
+      <path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" />
+    </>
+  ),
+  quote: <path d="M10 11H5a2 2 0 0 0-2 2v5h6v-5c0-3 1-5 3-6M21 11h-5a2 2 0 0 0-2 2v5h6v-5c0-3 1-5 3-6" />,
+  undo: (
+    <>
+      <path d="M9 14 4 9l5-5" />
+      <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+    </>
+  ),
   home: (
     <>
       <path d="M3 10.5 12 3l9 7.5" />

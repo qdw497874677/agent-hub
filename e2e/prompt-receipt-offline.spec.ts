@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
+import { expectDraft } from './composer-draft.ts';
 import { loginByApi } from './login.ts';
 import { FAKE_AGENT_ID, ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
 
@@ -115,7 +116,7 @@ test('响应在服务端202之后丢失；查询原消息，不恢复重复草�
       const res=await route.fetch(); firstStatus=res.status(); await route.abort('connectionreset');
     });
     await area.fill(text); await area.press('Control+Enter');
-    await expect.poll(()=>firstStatus).toBe(202); await expect(area).toHaveValue('');
+    await expect.poll(()=>firstStatus).toBe(202); await expectDraft(area, '');
     expect(await promptCount(page,headers,sessionId,text)).toBe(1);
     await expect(page.getByTestId('pending-check')).toBeVisible();
     await page.getByTestId('pending-check').click();
@@ -151,7 +152,7 @@ test('未确认的请求保留原 ID；新草稿独立，明确拒绝恢复草�
     expect(ids[1]).toBe(ids[0]);
     const events = await (await page.request.get(`/api/sessions/${sessionId}/events`, { headers })).json() as Array<{ event: { kind: string; text?: string; clientMessageId?: string } }>;
     expect(events.filter(({ event }) => event.kind === 'prompt' && event.text === '原始消息').map(({ event }) => event.clientMessageId)).toEqual([ids[0]]);
-    await expect(area).toHaveValue('独立新草稿');
+    await expectDraft(area, '独立新草稿');
     await area.press('Control+Enter');
     await expect.poll(() => promptCount(page, headers, sessionId, '独立新草稿')).toBe(1);
     expect(ids[2]).not.toBe(ids[0]);
@@ -162,7 +163,7 @@ test('未确认的请求保留原 ID；新草稿独立，明确拒绝恢复草�
     mode = 'reject';
     await area.fill('拒绝后保留');
     await area.press('Control+Enter');
-    await expect(area).toHaveValue('拒绝后保留');
+    await expectDraft(area, '拒绝后保留');
     await expect(page.getByText('明确拒绝')).toBeVisible();
     expect(await promptCount(page, headers, sessionId, '拒绝后保留')).toBe(0);
   } finally { stopFakeWorker(); rmSync(dir, { recursive: true, force: true }); }
@@ -181,7 +182,7 @@ test('刷新只保留待确认消息的身份，不保存正文或附件', async
     expect(storage).not.toContain(secret);
     await page.reload();
     await expect(page.getByTestId('pending-unknown')).toContainText('内容未保存');
-    await expect(page.getByLabel('发送消息')).toHaveValue('');
+    await expectDraft(page.getByLabel('发送消息'), '');
     await expect(page.getByTestId('pending-retry')).toHaveCount(0);
     await page.getByTestId('pending-check').click();
     await expect(page.getByTestId('pending-unknown')).toContainText('记录中暂未看到这条消息，送达结果仍未确认');

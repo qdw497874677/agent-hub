@@ -121,7 +121,7 @@ export function SettingsSurface({ groups, activeHref, title, scope, onNavigate, 
 
   const directory = activeHref === null;
   return createPortal(
-    <div className="fixed inset-0 z-50 flex items-stretch justify-center bg-black/55 sm:p-4 lg:p-6">
+    <div className="fixed inset-0 z-50 flex items-stretch justify-center glass-backdrop sm:p-4 lg:p-6">
       <div
         ref={panelRef}
         role="dialog"

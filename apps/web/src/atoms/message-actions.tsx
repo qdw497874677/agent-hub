@@ -4,19 +4,22 @@ import { ManualCopy } from './copy.tsx';
 import { copyText } from './clipboard.ts';
 import { Icon } from './icons.tsx';
 import { MENU_WIDTH, menuPosition } from './session-actions.ts';
+import { localTime } from '../shell/local-time.ts';
+import { messageClock } from './message-times.ts';
 
 type MessageAction = 'copy' | 'quote' | 'rewind';
 
-function MessageMenu({ anchor, state, rewind, onPick, onClose }: {
+function MessageMenu({ anchor, state, canCopy, canRewind, onPick, onClose }: {
   anchor: { x: number; y: number };
-  rewind: boolean;
   state: 'idle' | 'copied' | 'manual';
+  canCopy: boolean;
+  canRewind: boolean;
   onPick: (id: MessageAction) => void;
   onClose: (refocus: boolean) => void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
   useEffect(() => { menu.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus({ preventScroll: true }); }, []);
-  const position = menuPosition(anchor, rewind ? 3 : 2, { width: window.innerWidth, height: window.innerHeight });
+  const position = menuPosition(anchor, (canCopy ? 2 : 0) + (canRewind ? 1 : 0), { width: window.innerWidth, height: window.innerHeight });
   const onKey = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); onClose(true); return; }
     if (event.key === 'Tab') { onClose(false); return; }
@@ -27,23 +30,44 @@ function MessageMenu({ anchor, state, rewind, onPick, onClose }: {
     const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 : event.key === 'ArrowDown' ? (index + 1) % buttons.length : (index - 1 + buttons.length) % buttons.length;
     buttons[next]?.focus({ preventScroll: true });
   };
-  const itemClass = 'min-h-[44px] px-3 text-left text-meta text-secondary hover:bg-hover hover:text-primary focus-visible:bg-hover focus-visible:outline-2 focus-visible:outline-ring';
+  const itemClass = 'min-h-[44px] px-3 text-left text-meta text-secondary hover:bg-hover hover:text-primary focus-visible:bg-hover focus-visible:outline-2 focus-visible:outline-ring pointer-fine:min-h-9';
   return createPortal(<>
     <div className="fixed inset-0 z-[60]" onPointerDown={() => onClose(false)} onContextMenu={(event) => { event.preventDefault(); onClose(false); }} />
-    <div ref={menu} role="menu" aria-label="消息操作" data-testid="message-actions-menu" onKeyDown={onKey} className="fixed z-[61] flex flex-col rounded-lg border border-border bg-overlay py-1 shadow-overlay" style={{ left: position.left, top: position.top, minWidth: MENU_WIDTH }}>
-      <button type="button" role="menuitem" data-testid="message-copy" data-state={state} className={itemClass} onClick={() => onPick('copy')}>{state === 'copied' ? '已复制' : '复制消息'}</button>
-      <button type="button" role="menuitem" data-testid="message-quote" className={itemClass} onClick={() => onPick('quote')}>引用到输入框</button>
-      {rewind ? <button type="button" role="menuitem" data-testid="msg-rewind" className={itemClass} onClick={() => onPick('rewind')}>从这里重来</button> : null}
+    <div ref={menu} role="menu" aria-label="消息操作" data-testid="message-actions-menu" onKeyDown={onKey} className="pop-in glass-overlay fixed z-[61] flex flex-col rounded-lg border border-border py-1 shadow-overlay" style={{ left: position.left, top: position.top, minWidth: MENU_WIDTH }}>
+      {canCopy ? <>
+        <button type="button" role="menuitem" data-testid="message-copy" data-state={state} className={itemClass} onClick={() => onPick('copy')}>{state === 'copied' ? '已复制' : '复制消息'}</button>
+        <button type="button" role="menuitem" data-testid="message-quote" className={itemClass} onClick={() => onPick('quote')}>引用到输入框</button>
+      </> : null}
+      {canRewind ? <button type="button" role="menuitem" data-testid="msg-rewind" className={itemClass} onClick={() => onPick('rewind')}>从这里重来</button> : null}
     </div>
   </>, document.body);
 }
 
+const iconButton = 'flex size-7 items-center justify-center rounded-md text-tertiary motion-safe:transition-colors motion-safe:duration-[var(--dur-fast)] hover:bg-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-ring active:scale-95';
+
 /**
+ * 消息下方的一行（照 t3code）：时间 + 操作图标。
+ *
+ * 桌面（细指针）：悬停或键盘聚焦到这条消息时淡入；图标是复制、引用到输入框、从这里重来，
+ * 桌面只有图标（「从这里重来」是 msg-rewind），没有第二个菜单。
+ * 触屏：没有悬停，整行常显；只放时间和一个 44px 的「⋯」，动作都在菜单里。
  * 只接收当前消息可见的正文；不从 DOM 或相邻工作过程拼文本。
- * `inline`：作为气泡下面「元信息行」里的一格（用户消息）；默认绝对定位在右上角（助手消息）。
- * `onRewind`：有就把「从这里重来」收进同一处——触屏是同一个「⋯」菜单里的一项，桌面是第三个图标。
  */
-export function MessageActions({ text, onQuote, onRewind = null, inline = false }: { text: string; onQuote: (text: string) => void; onRewind?: (() => void) | null; inline?: boolean }) {
+export function MessageActions({ text, onQuote, at, onRewind, align = 'start', live = false, className = 'w-full' }: {
+  /** 空字符串：没有可复制的正文（只带附件的消息），只出时间和「从这里重来」。 */
+  text: string;
+  onQuote?: ((text: string) => void) | undefined;
+  /** 这条消息的时间（毫秒）；没有就不写。 */
+  at?: number | undefined;
+  /** 用户消息：从这里分叉重来。 */
+  onRewind?: (() => void) | null | undefined;
+  /** 用户消息靠右、助手消息靠左。 */
+  align?: 'start' | 'end';
+  /** 还在流的助手消息：时间先不写（t3 也一样），写完再出。 */
+  live?: boolean;
+  /** 外层宽度：默认占满；用户消息放进 meta 行时只占自身宽度。 */
+  className?: string;
+}) {
   // 复制时冻结正文：流式更新不能替换手动复制框里的选中内容。
   const [copy, setCopy] = useState<{ copied: boolean; manualText: string | null; attempts: number }>({ copied: false, manualText: null, attempts: 0 });
   const [anchor, setAnchor] = useState<{ x: number; y: number } | null>(null);
@@ -88,31 +112,52 @@ export function MessageActions({ text, onQuote, onRewind = null, inline = false 
     setAnchor(null);
     if (refocus) trigger.current?.focus({ preventScroll: true });
   };
+  const canCopy = onQuote !== undefined && text.trim() !== '';
+  const canRewind = typeof onRewind === 'function';
+  const state = copy.copied ? 'copied' : copy.manualText !== null ? 'manual' : 'idle';
+  const reveal = 'pointer-fine:opacity-0 pointer-fine:group-hover/message:opacity-100 pointer-fine:group-focus-within/message:opacity-100 [@media(any-pointer:coarse)]:!opacity-100 motion-safe:transition-opacity motion-safe:duration-200';
+  const time = at !== undefined && !live ? (
+    <time data-testid="message-time" dateTime={new Date(at).toISOString()} title={localTime(at)} className={`shrink-0 px-1 text-meta tabular-nums text-tertiary ${reveal}`}>{messageClock(at)}</time>
+  ) : null;
+  const openMenu = (button: HTMLButtonElement) => {
+    if (anchor) { closeMenu(false); return; }
+    trigger.current = button;
+    const rect = button.getBoundingClientRect();
+    setAnchor({ x: rect.right - 168, y: rect.bottom });
+  };
+  const actions = touch ? (canCopy || canRewind ? (
+    <button type="button" data-testid="message-actions-trigger" aria-label="消息操作" aria-haspopup="menu" aria-expanded={anchor !== null} title="消息操作"
+      onClick={(event) => openMenu(event.currentTarget)}
+      className="flex size-[44px] items-center justify-center rounded-md text-tertiary hover:bg-hover hover:text-primary focus-visible:outline-2 focus-visible:outline-ring">
+      {copy.copied ? <Icon name="check" size={15} /> : <Icon name="more" size={16} />}
+    </button>
+  ) : null) : (
+    <div className="flex items-center gap-0.5">
+      {canCopy ? <>
+        <button ref={copyButton} type="button" data-testid="message-copy" data-state={state} aria-label={copy.copied ? '已复制' : '复制消息'} title={copy.copied ? '已复制' : '复制消息'} onClick={copyMessage} className={iconButton}>
+          {copy.copied ? <Icon name="check" size={14} className="check-draw" /> : <Icon name="copy" size={14} />}
+        </button>
+        <button type="button" data-testid="message-quote" aria-label="引用到输入框" title="引用到输入框" onClick={() => onQuote?.(text)} className={iconButton}>
+          <Icon name="quote" size={14} />
+        </button>
+      </> : null}
+      {canRewind ? (
+        <button type="button" data-testid="msg-rewind" aria-label="从这里重来" title="从这里重来" onClick={() => onRewind?.()} className={iconButton}>
+          <Icon name="undo" size={14} />
+        </button>
+      ) : null}
+    </div>
+  );
   return (
-    <div data-find-skip="" className="contents">
-      <div data-testid="message-actions" data-state={copy.copied ? 'copied' : copy.manualText !== null ? 'manual' : 'idle'} className={`${inline ? 'relative shrink-0' : 'absolute right-0 top-0'} pointer-fine:opacity-0 pointer-fine:group-hover/message:opacity-100 pointer-fine:group-focus-within/message:opacity-100 [@media(any-pointer:coarse)]:!opacity-100 transition-opacity motion-reduce:transition-none`}>
-        {touch ? <button ref={trigger} type="button" data-testid="message-actions-trigger" aria-label="消息操作" aria-haspopup="menu" aria-expanded={anchor !== null} title="消息操作" onClick={(event) => {
-          if (anchor) { closeMenu(false); return; }
-          const rect = event.currentTarget.getBoundingClientRect();
-          setAnchor({ x: rect.right - 168, y: rect.bottom });
-        }} className="flex size-[44px] pointer-fine:size-[28px] [@media(any-pointer:coarse)]:!size-[44px] items-center justify-center rounded-sm text-tertiary hover:bg-card-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-ring">
-          {copy.copied ? <Icon name="check" size={15} /> : <span aria-hidden className="text-lg leading-none">⋯</span>}
-        </button> : <div className="flex">
-          <button ref={copyButton} type="button" data-testid="message-copy" data-state={copy.copied ? 'copied' : copy.manualText !== null ? 'manual' : 'idle'} aria-label={copy.copied ? '已复制' : '复制消息'} title={copy.copied ? '已复制' : '复制消息'} onClick={copyMessage} className="flex size-7 items-center justify-center rounded-sm text-tertiary hover:bg-card-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-ring">
-            {copy.copied ? <Icon name="check" size={15} /> : <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><rect x="8" y="8" width="13" height="13" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></svg>}
-          </button>
-          <button type="button" data-testid="message-quote" aria-label="引用到输入框" title="引用到输入框" onClick={() => onQuote(text)} className="flex size-7 items-center justify-center rounded-sm text-tertiary hover:bg-card-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-ring">
-            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M10 11H5a2 2 0 0 0-2 2v5h6v-5c0-3 1-5 3-6M21 11h-5a2 2 0 0 0-2 2v5h6v-5c0-3 1-5 3-6" /></svg>
-          </button>
-          {onRewind ? <button type="button" data-testid="msg-rewind" aria-label="从这里重来" title="从这里重来" onClick={onRewind} className="flex size-7 items-center justify-center rounded-sm text-tertiary hover:bg-card-raised hover:text-primary focus-visible:outline-2 focus-visible:outline-ring">
-            <svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /></svg>
-          </button> : null}
-        </div>}
+    <div data-find-skip="" className={`flex ${className} min-w-0 flex-col ${align === 'end' ? 'items-end' : 'items-start'}`}>
+      <div data-testid="message-footer" className={`flex min-h-7 items-center gap-1 ${align === 'end' ? 'flex-row' : 'flex-row-reverse justify-end'}`}>
+        {time}
+        <div data-testid="message-actions" data-state={state} className={reveal}>{actions}</div>
       </div>
       {anchor ? <MessageMenu
-        anchor={anchor} rewind={onRewind !== null} state={copy.copied ? 'copied' : copy.manualText !== null ? 'manual' : 'idle'}
+        anchor={anchor} state={state} canCopy={canCopy} canRewind={canRewind}
         onClose={closeMenu}
-        onPick={(id) => { closeMenu(true); if (id === 'copy') copyMessage(); else if (id === 'rewind') onRewind?.(); else onQuote(text); }}
+        onPick={(id) => { closeMenu(id !== 'rewind'); if (id === 'copy') copyMessage(); else if (id === 'quote') onQuote?.(text); else onRewind?.(); }}
       /> : null}
       <span role="status" aria-live="polite" className="sr-only">{copy.copied ? '已复制' : copy.manualText !== null ? '没法写入剪贴板，请手动复制' : ''}</span>
       {copy.manualText !== null ? <div className="w-full min-w-0 max-w-full text-left">
@@ -120,7 +165,7 @@ export function MessageActions({ text, onQuote, onRewind = null, inline = false 
         <button type="button" aria-label="关闭手动复制" data-testid="message-copy-manual-close" className="min-h-[44px] rounded-sm text-meta text-secondary hover:text-primary focus-visible:outline-2 focus-visible:outline-ring" onClick={() => {
           run.current += 1;
           setCopy((prev) => ({ ...prev, manualText: null }));
-          (trigger.current ?? copyButton.current)?.focus({ preventScroll: true });
+          (touch ? trigger.current : copyButton.current)?.focus({ preventScroll: true });
         }}>关闭</button>
       </div> : null}
     </div>
