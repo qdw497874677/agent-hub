@@ -231,7 +231,11 @@ export const rewindApi = {
 export const deliveryApi = {
   list: (sessionId: string) => call<DeliveryDto[]>(`${sq(sessionId)}/deliveries`),
   retry: (sessionId: string, id: string) => post<{ ok: true }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/retry`, {}),
-  cancel: (sessionId: string, id: string) => post<{ ok: true }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/cancel`, {})
+  cancel: (sessionId: string, id: string) => post<{ ok: true }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/cancel`, {}),
+  /** 原位改一条还在排队的消息；已经发出去返回 409。 */
+  edit: (sessionId: string, id: string, text: string) => post<{ ok: true; deliveryId: string; seq: number }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/edit`, { text }),
+  /** 排队队首「中断并发送」：中断正在跑的一轮，收尾后先发这条。 */
+  promote: (sessionId: string, id: string) => post<{ ok: true; interrupted: boolean }>(`${sq(sessionId)}/deliveries/${encodeURIComponent(id)}/promote`, { interrupt: true })
 };
 
 /** 任务来历（ADR 0031 D3）。 */

@@ -8,7 +8,7 @@ import { loginByApi } from './login.ts';
 
 const shots = process.env['E2E_SCREENSHOTS'];
 
-/** 用户气泡：启动中排队 → 送达，气泡位置不动，只有一组消息操作，状态和操作在气泡下面同一行。 */
+/** 用户气泡：启动中排队（在输入框上方的排队区）→ 送达进时间线，只有一组消息操作，操作在气泡下面。 */
 for (const width of [1280, 390]) {
   test.describe(`用户消息元信息行 ${width}px`, () => {
     test.use({ viewport: { width, height: 844 }, hasTouch: width < 600, isMobile: width < 600 });
@@ -55,15 +55,21 @@ for (const width of [1280, 390]) {
           if (actions) expect.soft(actions.y, label).toBeGreaterThanOrEqual(box!.y + box!.height - 1);
         };
 
-        await expect(user.getByTestId('delivery-note')).toContainText('已排队 · 等待运行时就绪');
-        await measure('queued');
+        // 设计 01：排队中的消息在输入框上方的排队区，时间线里不画；送达后才进时间线（只画一次，不会从排队位置跳过去）。
+        const toggle = page.getByTestId('queued-stack-toggle');
+        await expect(toggle).toContainText('排队中 1 条');
+        if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+        await expect(page.getByTestId('queued-item').filter({ hasText: '你好' })).toBeVisible();
+        await expect(page.getByTestId('queued-stack-note')).toContainText('等待运行时就绪');
+        await expect(user).toHaveCount(0);
         if (shots) { mkdirSync(shots, { recursive: true }); await page.screenshot({ path: join(shots, `msg-queued-${width}.png`) }); }
         writeFileSync(`${gate}.go`, 'go\n');
+        await expect(page.getByTestId('queued-item')).toHaveCount(0);
+        await expect(user).toHaveCount(1);
         await expect(user.getByTestId('delivery-note')).toHaveCount(0);
         await measure('delivered');
         if (width >= 600) expect(await user.getByTestId('message-copy').count()).toBe(1);
         if (shots) await page.screenshot({ path: join(shots, `msg-delivered-${width}.png`) });
-        expect.soft(Math.max(...xs) - Math.min(...xs), `气泡右边缘 ${xs.join(',')}`).toBeLessThanOrEqual(0.5);
         // 第二条起带「从这里重来」：触屏收进同一个「⋯」菜单，桌面是同一行第三个图标；不再有单独的第二个入口
         await composer.fill('第二句');
         await page.getByRole('button', { name: /^(发送|排队发送)$/ }).click();

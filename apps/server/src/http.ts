@@ -64,6 +64,8 @@ import {
   renameSessionRequest,
   continueElsewhereRequest,
   pinSessionRequest,
+  editDeliveryRequest,
+  promoteDeliveryRequest,
   settleSessionRequest,
   setSessionMcpRequest,
   sessionMcpView,
@@ -166,6 +168,8 @@ import {
   notFound,
   promptSessionUseCase,
   retryDeliveryNow,
+  editQueuedDelivery,
+  promoteQueuedDelivery,
   cancelDelivery,
   readSessionAttachment,
   saveLayoutUseCase,
@@ -1246,22 +1250,45 @@ export function createApp(options: AppOptions): Hono {
     const rows = await deps.deliveries.recent(c.req.param('sessionId'), 50);
     return c.json(rows.map(({ payload: _payload, ...rest }) => rest));
   });
-  const deliveryAction = (run: typeof retryDeliveryNow) => async (c: Context) => {
+  const deliveryTarget = async (c: Context): Promise<{ ok: true; deliveries: NonNullable<typeof deps.deliveries>; id: string } | { ok: false; response: Response }> => {
     const deliveries = deps.deliveries;
-    if (!deliveries) return fail(c, notFound('没有送达队列'));
+    if (!deliveries) return { ok: false, response: fail(c, notFound('没有送达队列')) };
     const found = await deliveries.byId(c.req.param('deliveryId') ?? '');
-    if (!found || found.sessionId !== c.req.param('sessionId')) return fail(c, notFound('没有这条待送达的消息'));
+    if (!found || found.sessionId !== c.req.param('sessionId')) return { ok: false, response: fail(c, notFound('没有这条待送达的消息')) };
     if (deps.botDirect?.isBound(found.sessionId)) {
       const actor = principalOf(c);
       const session = await deps.sessions.byId(asSessionId(found.sessionId));
       if (!actor || actor.via || actor.user.id !== session?.createdBy)
-        return fail(c, forbidden('不能代其他人操作 Bot 项目会话的消息'));
+        return { ok: false, response: fail(c, forbidden('不能代其他人操作 Bot 项目会话的消息')) };
     }
-    const result = await run({ ...deps, deliveries }, found.id);
+    return { ok: true, deliveries, id: found.id };
+  };
+  const deliveryAction = (run: typeof retryDeliveryNow) => async (c: Context) => {
+    const target = await deliveryTarget(c);
+    if (!target.ok) return target.response;
+    const result = await run({ ...deps, deliveries: target.deliveries }, target.id);
     return result.ok ? c.json({ ok: true }) : fail(c, result.error);
   };
   app.post('/api/sessions/:sessionId/deliveries/:deliveryId/retry', deliveryAction(retryDeliveryNow));
   app.post('/api/sessions/:sessionId/deliveries/:deliveryId/cancel', deliveryAction(cancelDelivery));
+  // 输入框上方的排队消息（设计 01）：原位改、队首中断并发送。
+  app.post('/api/sessions/:sessionId/deliveries/:deliveryId/edit', async (c) => {
+    const input = await body(c, editDeliveryRequest);
+    if (!input.ok) return input.response;
+    const target = await deliveryTarget(c);
+    if (!target.ok) return target.response;
+    const result = await editQueuedDelivery({ ...deps, deliveries: target.deliveries }, target.id, input.value.text);
+    return result.ok ? c.json({ ok: true, ...result.value }) : fail(c, result.error);
+  });
+  app.post('/api/sessions/:sessionId/deliveries/:deliveryId/promote', async (c) => {
+    const input = await body(c, promoteDeliveryRequest);
+    if (!input.ok) return input.response;
+    const target = await deliveryTarget(c);
+    if (!target.ok) return target.response;
+    const result = await promoteQueuedDelivery({ ...deps, deliveries: target.deliveries, interrupt: (id) => interruptSessionUseCase(deps, id) }, target.id);
+    if (result.ok && result.value.interrupted) await recordSessionAction(deps, options.activity, c, subjectOf(c), 'session.interrupt', c.req.param('sessionId'), '中断并发送');
+    return result.ok ? c.json({ ok: true, ...result.value }) : fail(c, result.error);
+  });
 
   // 专注对话里的附件缩略图：只放行这条会话自己的附件目录。
   app.get('/api/sessions/:sessionId/attachment', async (c) => {

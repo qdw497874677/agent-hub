@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { applyBlocks, multipleAuthors, applyFrame, cardBlocks, waitingForReply, catchUp, forkBlockedHint, inheritedBlocks, resolveLive, withFullHistory, subagentStepCount, type LiveMap } from './live-core.ts';
+import { applyBlocks, blocksFromEntries, multipleAuthors, applyFrame, cardBlocks, waitingForReply, catchUp, forkBlockedHint, inheritedBlocks, resolveLive, withFullHistory, subagentStepCount, type LiveMap } from './live-core.ts';
 import { STALL_NOTICE_MARKER } from '@agent-hub/contract/stall';
 
 const base: LiveMap = {
@@ -101,7 +101,7 @@ test('断线补帧：after=lastSeq 的历史被重放，与重连后的实时帧
     { seq: 3, at: 0, event: { kind: 'text', delta: 'B' } },
     { seq: 4, at: 0, event: { kind: 'ended', outcome: 'done' } }
   ]);
-  assert.deepEqual(caught.s1?.blocks.at(-1), { kind: 'text', text: 'AB', seq: 3 });
+  assert.deepEqual(caught.s1?.blocks.at(-1), { kind: 'text', text: 'AB', seq: 3, closed: true });
   assert.equal(caught.s1?.status, 'done');
   assert.equal(caught.s1?.awaiting, false);
   // 实时帧先到的情况：补帧里 ≤ lastSeq 的被跳过
@@ -313,4 +313,14 @@ test('批准卡：request 出卡，resolved 写回同一张卡；不改「正在
   assert.deepEqual(blocks, [{ kind: 'approval', id: 'a', title: 'rm x', expiresAt: 9, resolved: { decision: 'deny', by: 'timeout' }, seq: 1 }]);
   const next = applyFrame(base, { sessionId: 's1', seq: 2, event: { kind: 'approval', phase: 'request', id: 'b', title: 't' }, status: 'running' });
   assert.equal(next['s1']!.awaiting, true);
+});
+
+test('正常结束后下一轮的文字另起一块（排队消息的回答不接进上一轮）', () => {
+  const blocks = blocksFromEntries([
+    { seq: 1, at: 0, event: { kind: 'prompt', text: 'A' } },
+    { seq: 2, at: 0, event: { kind: 'text', delta: '答 A' } },
+    { seq: 3, at: 0, event: { kind: 'ended', outcome: 'done' } },
+    { seq: 4, at: 0, event: { kind: 'text', delta: '答 B' } }
+  ]);
+  assert.deepEqual(blocks.filter((b) => b.kind === 'text').map((b) => [b.seq, b.kind === 'text' ? b.text : '']), [[2, '答 A'], [4, '答 B']]);
 });
