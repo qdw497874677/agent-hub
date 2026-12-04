@@ -1,6 +1,6 @@
 import {
   addMemoryLine, asProjectId, defaultWorkspaceFor, asSessionId, asWorkspaceId, authorizeProject, authorizeSession, authorizeWorker,
-  BOT_AVATAR_COLORS, BOT_PERMISSION_MODES, buildBotPreamble, canStartNewChat, canUpdateSoul, canWriteMemory, conflict,
+  BOT_AVATAR_COLORS, BOT_PERMISSION_MODES, buildBotPreamble, botRulesKey, rulesUpdateText, canStartNewChat, canUpdateSoul, canWriteMemory, conflict,
   createBotUseCase, dayOf, decideAsk, ASK_REFUSAL, DEFAULT_BOT_SETTINGS, effectivePermission, err, forbidden, forgetMemoryLine,
   grantBotUseCase, invalid, isBotDocPath, isUsable, looksSecret, MEMORY_PATH, MEMORY_SEED, newId, notFound, ok, prepareDerivedSession,
   privilegeTierFor, removeBotUseCase, setupNotReady, SOUL_PATH, usableByProject, withPreamble, BOT_DOC_MAX,
@@ -10,7 +10,7 @@ import {
 import { migrateBotsToV2, type SqliteStore } from '@agent-hub/storage-sqlite';
 import { loadActor } from '../role-session.ts';
 import { homedir } from 'node:os';
-import { createBotItemsService, type BotsCore, type PendingRecords } from './items.ts';
+import { createBotItemsService, type BotPrDeps, type BotsCore, type PendingRecords } from './items.ts';
 import { createBotGroupsService, type GroupsCore } from './groups.ts';
 import { createBotAutomationsService, type AutomationsHub } from './automations.ts';
 import { createBotChannelsService, type ChannelReply } from './channels.ts';
@@ -39,7 +39,7 @@ export interface PatchBotInput {
  * Bot v2 服务（ADR 0040）：建 / 改 / 删、SOUL 与记忆、谁能问、Home Chat 受理、投递闸门、bot 工具。
  * 唯一的写入口：Home Chat 不走通用 prompt 路由（botDirect.isBound 会拒）。
  */
-export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDeps, extras: { pending?: PendingRecords; home?: () => string; automationsHub?: () => (AutomationsHub & { sources(): { id: string; label?: string; kinds: readonly string[] }[] }) | null; channelReply?: ChannelReply; log?: (m: string) => void; fake?: { inbound(bindingId: string, event: InboundEvent): Promise<void>; sent(): readonly unknown[] } | null; providers?: Pick<ProviderRepository, 'bySlug' | 'revealKey' | 'addUsage'> | null; fetch?: typeof fetch } = {}) {
+export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDeps, extras: { pending?: PendingRecords; home?: () => string; automationsHub?: () => (AutomationsHub & { sources(): { id: string; label?: string; kinds: readonly string[] }[] }) | null; channelReply?: ChannelReply; log?: (m: string) => void; fake?: { inbound(bindingId: string, event: InboundEvent): Promise<void>; sent(): readonly unknown[] } | null; providers?: Pick<ProviderRepository, 'bySlug' | 'revealKey' | 'addUsage'> | null; fetch?: typeof fetch; prs?: BotPrDeps | null } = {}) {
   const v2 = store.botsV2;
   const now = () => deps.now();
   const actorFor = (userId: string) => loadActor(store.users, store.access, userId, 'bots-v2');
@@ -186,6 +186,22 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
       const w = await v2.putDoc(t.value.profile.botId, MEMORY_PATH, next.body, `bot:${sessionId}`, at, cur?.version ?? null);
       return w.ok ? ok({ path: MEMORY_PATH, version: w.doc.version }) : err(changed());
     },
+    async memoryJournal(sessionId, line, at) {
+      const t = await turnOf(sessionId);
+      if (!t.ok) return t;
+      if (!canWriteMemory(t.value.turn)) return err(forbidden('外部来源的这一轮不能写日志'));
+      if (looksSecret(line)) return err(invalid('看起来像密钥，不能写进日志'));
+      const month = dayOf(at).slice(0, 7);
+      const path = `memory/journal/${month}.md`;
+      for (let i = 0; i < 3; i++) {
+        const cur = await v2.doc(t.value.profile.botId, path);
+        const body = `${(cur?.body ?? `# ${month} 工作日志\n`).replace(/\n*$/, '\n')}- ${dayOf(at)} ${line.trim().replace(/\s+/g, ' ')}\n`;
+        if (body.length > BOT_DOC_MAX) return err(invalid('这个月的日志太长了'));
+        const w = await v2.putDoc(t.value.profile.botId, path, body, `bot:${sessionId}`, at, cur ? cur.version : null);
+        if (w.ok) return ok({ path, version: w.doc.version });
+      }
+      return err(changed());
+    },
     async memoryRead(sessionId, path) {
       const t = await turnOf(sessionId);
       if (!t.ok) return t;
@@ -235,16 +251,30 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
         if (!allowed.ok) return allowed;
         const target: BotChat = chat ?? { id: `chat_${newId()}`, botId: profile.botId, kind: 'home', sessionId: session.id, askerUserId: actor.user.id, origin: null, title: null, archivedAt: null, createdAt: now(), updatedAt: now() };
         const event = { kind: 'prompt' as const, text, promptActor: 'account' as const, clientMessageId: requestId, author: { id: actor.user.id, name: actor.user.displayName } };
-        const deliveryText = session.lastSeq === 0 ? withPreamble(await preambleFor(profile, target, actor.user.displayName), text) : text;
-        const result = v2.admit({ version, chat: target, candidate: chat ? null : session, event, deliveryText, requestId, deliveryId: `dlv_${newId()}`, authorUserId: actor.user.id, now: now() });
+        const ruled = await withRules(target, session.lastSeq === 0 ? withPreamble(await preambleFor(profile, target, actor.user.displayName), text) : text);
+        const result = v2.admit({ version, chat: target, candidate: chat ? null : session, event, deliveryText: ruled.text, requestId, deliveryId: `dlv_${newId()}`, authorUserId: actor.user.id, now: now() });
         if (result.kind === 'changed') return null;
         if (result.kind === 'conflict') return err(reused());
+        if (result.kind === 'accepted' && ruled.key) v2.setRulesKey(target.id, ruled.key, now());
         if (result.kind === 'accepted') deps.stream.publish({ sessionId: session.id, seq: result.receipt.seq as Session['lastSeq'], event: result.event, status: result.status });
         return ok({ chatId: target.id, receipt: result.receipt });
       });
       if (out) return out;
     }
     return err(changed());
+  }
+
+  /**
+   * 规则更新（对齐 Orca rules update）：带 preamble 的首轮记下指纹；续接的会话指纹对不上（规则版本升了 / 改了名 / P7 之前的 chat），
+   * 这一轮前面先补一段「[规则更新 vN]」。返回要记的指纹（空 = 不用记）。
+   */
+  async function withRules(chat: BotChat, deliveryText: string): Promise<{ text: string; key: string }> {
+    const profile = await v2.profile(chat.botId);
+    if (!profile) return { text: deliveryText, key: '' };
+    const key = botRulesKey(profile.displayName, profile.handle);
+    if (deliveryText.includes('<bot-context>')) return { text: deliveryText, key };
+    if (v2.rulesKey(chat.id) === key) return { text: deliveryText, key: '' };
+    return { text: `${rulesUpdateText(profile.displayName, profile.handle, await userName(profile.ownerUserId))}\n\n${deliveryText}`, key };
   }
 
   /** 往已有 chat 里排一条（主人回答 / worker 报告）。和 admit 同一把锁、同一个事务。 */
@@ -258,9 +288,11 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
         const prior = v2.original(chat.sessionId, input.requestId);
         if (prior) return ok({ chatId: chat.id, receipt: prior.receipt, replay: true });
         const event = { kind: 'prompt' as const, text: input.text, promptActor: input.promptActor, clientMessageId: input.requestId, author: input.author };
-        const result = v2.admit({ version, chat: current, candidate: null, event: event as never, deliveryText: input.deliveryText ?? input.text, requestId: input.requestId, deliveryId: `dlv_${newId()}`, authorUserId: input.authorUserId, now: now() });
+        const ruled = await withRules(current, input.deliveryText ?? input.text);
+        const result = v2.admit({ version, chat: current, candidate: null, event: event as never, deliveryText: ruled.text, requestId: input.requestId, deliveryId: `dlv_${newId()}`, authorUserId: input.authorUserId, now: now() });
         if (result.kind === 'changed') return null;
         if (result.kind === 'conflict') return err(reused());
+        if (result.kind === 'accepted' && ruled.key) v2.setRulesKey(current.id, ruled.key, now());
         if (result.kind === 'accepted') deps.stream.publish({ sessionId: chat.sessionId as never, seq: result.receipt.seq as Session['lastSeq'], event: result.event, status: result.status });
         return ok({ chatId: chat.id, receipt: result.receipt });
       });
@@ -302,10 +334,12 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
         }
         const row: BotChat = chat ?? { id: `chat_${newId()}`, botId: profile.botId, kind: target.kind, sessionId: session.id, askerUserId: target.askerUserId, origin: target.origin, title: target.title, archivedAt: null, createdAt: now(), updatedAt: now() };
         const event = { kind: 'prompt' as const, text: input.text, promptActor: input.promptActor, clientMessageId: input.requestId, author: input.author };
-        const deliveryText = session.lastSeq === 0 ? withPreamble(await preambleWith(profile, input.source, false), input.text) : input.text;
+        const ruled = await withRules(row, session.lastSeq === 0 ? withPreamble(await preambleWith(profile, input.source, false), input.text) : input.text);
+        const deliveryText = ruled.text;
         const result = v2.admit({ version, chat: row, candidate: chat ? null : session, event: event as never, deliveryText, requestId: input.requestId, deliveryId: `dlv_${newId()}`, authorUserId: input.authorUserId, now: now() });
         if (result.kind === 'changed') return null;
         if (result.kind === 'conflict') return err(reused());
+        if (result.kind === 'accepted' && ruled.key) v2.setRulesKey(row.id, ruled.key, now());
         if (result.kind === 'accepted') deps.stream.publish({ sessionId: session.id, seq: result.receipt.seq as Session['lastSeq'], event: result.event, status: result.status });
         return ok({ chatId: row.id, receipt: result.receipt });
       });
@@ -323,10 +357,10 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
   }
 
   const core: BotsCore = {
-    turnOf, actorFor, visible: (a, id) => visible(a, id), profilesOf: (teamId) => v2.profilesByTeam(teamId),
+    turnOf, actorFor, visible: (a, id) => visible(a, id), profilesOf: (teamId) => v2.profilesByTeam(teamId), profile: (id) => v2.profile(id),
     chat: (id) => v2.chat(id), chats: (botId) => v2.chats(botId, false), post: postToChat, home: extras.home ?? homedir
   };
-  const itemsSvc = createBotItemsService(deps as unknown as Deps, v2.items, core, extras.pending ?? null);
+  const itemsSvc = createBotItemsService(deps as unknown as Deps, v2.items, core, extras.pending ?? null, extras.prs ?? null);
   tools.item = itemsSvc.toolItem;
   tools.work = itemsSvc.toolWork;
   const groupsCore: GroupsCore = {

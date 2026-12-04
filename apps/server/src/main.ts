@@ -119,6 +119,7 @@ import { createBotConversationService } from './bot-conversation.ts';
 import { createBotWorkService } from './bot-work.ts';
 import { createSqliteBotWork, createSqliteModelFavorites, migrateAutomationsToV2, migrateBotsToV2 } from '@agent-hub/storage-sqlite';
 import { createBotsV2Service, type BotsV2Service } from './bots/service.ts';
+import { createBotGithub } from './bots/github.ts';
 import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG, type BotToolsPort } from '@agent-hub/domain';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
@@ -695,6 +696,7 @@ deps.cleanup = {
 };
 // 提交 / 推送 / PR（ADR 0027 阶段 2）：文字由提炼模型写（D4），PR 走团队 token → gh → 链接（D3）
 const gitHost = createGitHubApi({ base: readEnv('HUB_GITHUB_API') ?? undefined });
+const botGithub = createBotGithub({ base: readEnv('HUB_GITHUB_API') ?? undefined });
 const gitService = createGitWorkflowService({
   projects: deps.projects, tasks: deps.tasks, sessions: deps.sessions, workspaces: deps.workspaces, workspaceGroups: store.workspaceGroups, bots: store.bots, gateway: deps.gateway, access: deps.access, audit: store.audit,
   workLog: store.workLog, git: deps.git,
@@ -1670,7 +1672,10 @@ const botDeps = {
   detach: (actor: Parameters<typeof groupChat.detachAgent>[0], projectId: Parameters<typeof groupChat.detachAgent>[1], name: string) => groupChat.detachAgent(actor, projectId, name)
 };
 if (botsV2Enabled) {
-  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub, channelReply, log, fake: fakeChannelHooks, providers: providerRepo });
+  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub, channelReply, log, fake: fakeChannelHooks, providers: providerRepo,
+    prs: { github: botGithub, tokenOf: (teamId: string) => gitHostTokens.reveal(teamId), byTask: (taskId: string) => pullRequestRepo.byTask(taskId) } });
+  // P7：待办上的 PR 每 2 分钟同步一次（状态 / CI / 评审；合并后自动完成）。
+  schedules.every(60_000, () => void botsV2?.items.syncPrs().catch((error: unknown) => log(`Bot PR 同步失败：${String(error)}`)));
   // P4：一次性提醒到点就跑，跑完的删掉。
   // P6 后台例行：每分钟看一次谁到点（默认都关）。
   schedules.every(60_000, () => void botsV2?.routines.tick().catch((error: unknown) => log(`Bot 后台例行失败：${String(error)}`)));

@@ -34,7 +34,12 @@ export interface BotV2NeedsYou {
   readonly item?: number; readonly choices?: readonly string[]; readonly chatId?: string | null; readonly sessionId?: string; readonly projectId?: string | null;
 }
 export type BotV2ItemStatus = 'planned' | 'working' | 'waiting' | 'needs_you' | 'done' | 'canceled';
+export interface BotV2Pr {
+  readonly repo: string; readonly number: number; readonly url: string; readonly title: string | null; readonly state: 'open' | 'draft' | 'merged' | 'closed';
+  readonly checks: 'passing' | 'failing' | 'pending' | null; readonly review: 'approved' | 'changes_requested' | 'review_required' | null; readonly checkedAt: number | null;
+}
 export interface BotV2Item {
+  readonly prs?: readonly BotV2Pr[]; readonly assignee: string;
   readonly uid: string; readonly number: number; readonly title: string; readonly description: string | null; readonly doneMeans: string | null;
   readonly status: BotV2ItemStatus; readonly waitingOn: string | null; readonly question: string | null; readonly choices: readonly string[];
   readonly chatId: string | null; readonly stale: boolean; readonly snoozedUntil: number | null; readonly createdAt: number; readonly updatedAt: number;
@@ -42,6 +47,7 @@ export interface BotV2Item {
 export interface BotV2ItemDetail extends BotV2Item {
   readonly events: readonly { id: string; kind: string; actor: string; data: Record<string, unknown>; at: number }[];
   readonly links: readonly { kind: string; ref: string }[];
+  readonly prs: readonly BotV2Pr[];
 }
 export interface BotV2Work {
   readonly id: string; readonly projectId: string; readonly taskId: string; readonly sessionId: string; readonly state: string; readonly prUrl: string | null;
@@ -92,7 +98,7 @@ export const botsV2Api = {
   needsYou: () => call<BotV2NeedsYou[]>('/api/v2/needs-you'),
   items: (id: string, status: 'open' | 'all' = 'open') => call<BotV2Item[]>(`${b(id)}/items?status=${status}`),
   item: (id: string, n: number) => call<BotV2ItemDetail>(`${b(id)}/items/${n}`),
-  updateItem: (id: string, n: number, patch: { status?: BotV2ItemStatus; answer?: string; snoozeDays?: number }) =>
+  updateItem: (id: string, n: number, patch: { status?: BotV2ItemStatus; answer?: string; snoozeDays?: number; accept?: boolean }) =>
     call<BotV2ItemDetail>(`${b(id)}/items/${n}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   commentItem: (id: string, n: number, text: string) => post<BotV2ItemDetail>(`${b(id)}/items/${n}/comments`, { text }),
   work: (id: string) => call<BotV2Work[]>(`${b(id)}/work`),

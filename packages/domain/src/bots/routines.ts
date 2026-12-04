@@ -48,7 +48,7 @@ export const isLookAroundOrigin = (origin: string | null | undefined) => origin 
 
 /** 巡视会话能用的 Bot 工具：只读。 */
 export const LOOK_AROUND_BOT_TOOLS: ReadonlySet<string> = new Set([
-  'bot.self', 'bot.memory.read', 'bot.item.list', 'bot.item.show', 'bot.work.list', 'bot.automation.list', 'bot.trigger_options'
+  'bot.self', 'bot.memory.read', 'bot.item.list', 'bot.item.show', 'bot.work.list', 'bot.automation.list', 'bot.trigger_options', 'bot.suggest'
 ]);
 /** 别的 hub 工具：名字最后一段是这些动词的才算只读。 */
 const READ_VERBS: ReadonlySet<string> = new Set(['list', 'show', 'read', 'get', 'search', 'status', 'state', 'view', 'changes', 'diff', 'log', 'peers']);

@@ -1,7 +1,7 @@
 import { capMemory } from './memory-doc.ts';
 
 /** 规则版本：改了规则就 +1，已续接的会话会收到一条「[规则更新 vN]」。 */
-export const BOT_RULES_VERSION = 1;
+export const BOT_RULES_VERSION = 2;
 
 /** 工具名 → 用途：注入给 Bot 的对照表（实际可用的以 tools/list 为准）。 */
 export const BOT_TOOL_GUIDE: readonly (readonly [string, string])[] = [
@@ -14,7 +14,11 @@ export const BOT_TOOL_GUIDE: readonly (readonly [string, string])[] = [
   ['bot.item.add / set / done / cancel / comment / link / list / show', '待办：每个答应下来的事一条；要主人拍板用 set status=needs_you 带 question 和 choices'],
   ['bot.work.start / list / message / stop', '派 worker 干代码活（临时 worktree，完成后开 PR）；先 list 看有没有在跑的，有就 message 追加'],
   ['bot.ask_bot', '问团队里的另一个 Bot（@id），答复会回到这条对话'],
-  ['bot.trigger_options / bot.automation.create|edit|list|pause|resume|remove', '定时或一次性提醒自己做事；建之前先看 trigger_options']
+  ['bot.trigger_options / bot.automation.create|edit|list|pause|resume|remove', '定时、事件或一次性等待；建之前先看 trigger_options'],
+  ['bot.item.reassign', '把待办转给主人（变成「等你」）或团队里主人的另一个 Bot'],
+  ['bot.memory.journal', '已结束的工作记一行日志（memory/journal/<月>.md），不进 MEMORY'],
+  ['bot.work.forget', '从派出去的活里移掉一条（不停 worker）'],
+  ['bot.suggest', '巡视时提一条建议（进待办，标「建议」）']
 ];
 
 export interface PreambleSource {
@@ -45,7 +49,10 @@ export const BOT_RULES: readonly string[] = [
   '不要把密钥、令牌、密码写进 SOUL 或记忆。',
   'SOUL.md 和 MEMORY.md 只能用 bot.soul.update / bot.memory.* 改；直接改家目录里的文件无效。',
   '不需要回复时，整条回复只写 NO_REPLY。',
-  'PR 只在主人明确要求时才 merge。别人代问时，写操作会先走审批。'
+  'PR 只在主人明确要求时才 merge。别人代问时，写操作会先走审批。',
+  '派 worker 开的 PR 会自动挂到待办上并同步 CI / 评审；PR 合并后待办自动完成。收到「[PR 通知]」按规则更新待办。',
+  '工作结束后的流水账写 bot.memory.journal，不写进 MEMORY。',
+  '替别人（不是主人）发到外面的评论和回复，hub 会自动加「由 X 提问」，不用自己写。'
 ];
 
 const SOURCE_TEXT: Record<PreambleSource['kind'], (s: PreambleSource) => string> = {
@@ -79,6 +86,15 @@ export function buildBotPreamble(input: PreambleInput): string {
   ];
   if (input.firstRun) parts.push(`## 首次运行\n${FIRST_RUN_TEXT}`);
   return `<bot-context>\n${parts.join('\n\n')}\n</bot-context>`;
+}
+
+/** 规则指纹：规则版本 + 名字。续接的会话指纹对不上，下一轮先补发规则更新。 */
+export const botRulesKey = (displayName: string, handle: string): string => `v${BOT_RULES_VERSION}|${displayName}|@${handle}`;
+/** 续接会话的规则更新（对齐 Orca「[Orca rules update]」）：只替换名字、工具和规则，SOUL / 记忆不变。 */
+export function rulesUpdateText(displayName: string, handle: string, ownerName: string): string {
+  const tools = BOT_TOOL_GUIDE.map(([name, use]) => `- ${name}：${use}`).join('\n');
+  const rules = BOT_RULES.map((rule, i) => `${i + 1}. ${rule}`).join('\n');
+  return `<bot-rules-update>\n[规则更新 v${BOT_RULES_VERSION}：下面的名字、工具和规则替换之前的，其他都不变。]\n你叫 ${displayName}（@${handle}），以 ${ownerName} 的权限干活。\n\n## 工具\n${tools}\n\n## 规则（v${BOT_RULES_VERSION}）\n${rules}\n</bot-rules-update>`;
 }
 
 /** 首轮投递：preamble + 正文。 */
