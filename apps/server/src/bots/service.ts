@@ -12,9 +12,10 @@ import { loadActor } from '../role-session.ts';
 import { homedir } from 'node:os';
 import { createBotItemsService, type BotsCore, type PendingRecords } from './items.ts';
 import { createBotGroupsService, type GroupsCore } from './groups.ts';
+import { createBotAutomationsService, type AutomationsHub } from './automations.ts';
 
 type R<T> = Result<T, DomainError>;
-type Store = Pick<SqliteStore, 'botsV2' | 'users' | 'access' | 'bots'>;
+type Store = Pick<SqliteStore, 'botsV2' | 'users' | 'access' | 'bots' | 'connectors'>;
 type Inputs = Parameters<typeof prepareDerivedSession>[0] & Pick<Deps, 'queue' | 'stream' | 'bots' | 'memoryGuidance' | 'sessions' | 'access' | 'now' | 'gateway' | 'workspaces' | 'projects' | 'plannedWorktreeGuard'>;
 const REQUEST_ID = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const ADMIT_ATTEMPTS = 4;
@@ -36,7 +37,7 @@ export interface PatchBotInput {
  * Bot v2 服务（ADR 0040）：建 / 改 / 删、SOUL 与记忆、谁能问、Home Chat 受理、投递闸门、bot 工具。
  * 唯一的写入口：Home Chat 不走通用 prompt 路由（botDirect.isBound 会拒）。
  */
-export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDeps, extras: { pending?: PendingRecords; home?: () => string } = {}) {
+export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDeps, extras: { pending?: PendingRecords; home?: () => string; automationsHub?: () => AutomationsHub | null } = {}) {
   const v2 = store.botsV2;
   const now = () => deps.now();
   const actorFor = (userId: string) => loadActor(store.users, store.access, userId, 'bots-v2');
@@ -245,7 +246,7 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
   }
 
   /** 往已有 chat 里排一条（主人回答 / worker 报告）。和 admit 同一把锁、同一个事务。 */
-  async function postToChat(chat: BotChat, input: Parameters<BotsCore['post']>[1]): Promise<R<unknown>> {
+  async function postToChat(chat: BotChat, input: Parameters<BotsCore['post']>[1] & { deliveryText?: string }): Promise<R<unknown>> {
     if (!REQUEST_ID.test(input.requestId)) return err(invalid('requestId 不合法'));
     for (let i = 0; i < ADMIT_ATTEMPTS; i++) {
       const out = await deps.queue.run(chat.sessionId, async (): Promise<R<unknown> | null> => {
@@ -255,7 +256,7 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
         const prior = v2.original(chat.sessionId, input.requestId);
         if (prior) return ok({ chatId: chat.id, receipt: prior.receipt, replay: true });
         const event = { kind: 'prompt' as const, text: input.text, promptActor: input.promptActor, clientMessageId: input.requestId, author: input.author };
-        const result = v2.admit({ version, chat: current, candidate: null, event: event as never, deliveryText: input.text, requestId: input.requestId, deliveryId: `dlv_${newId()}`, authorUserId: input.authorUserId, now: now() });
+        const result = v2.admit({ version, chat: current, candidate: null, event: event as never, deliveryText: input.deliveryText ?? input.text, requestId: input.requestId, deliveryId: `dlv_${newId()}`, authorUserId: input.authorUserId, now: now() });
         if (result.kind === 'changed') return null;
         if (result.kind === 'conflict') return err(reused());
         if (result.kind === 'accepted') deps.stream.publish({ sessionId: chat.sessionId as never, seq: result.receipt.seq as Session['lastSeq'], event: result.event, status: result.status });
@@ -329,11 +330,39 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
   };
   const groupsSvc = createBotGroupsService(deps as unknown as Deps, v2.groups, groupsCore);
   tools.askBot = (args, sessionId) => groupsSvc.askBot(sessionId, args);
+  /** 在家里开一条还没有首轮的 chat：自动化跑之前 ConnectorHub 要先拿到会话。 */
+  async function openChat(profile: BotProfile, target: { kind: BotChat['kind']; origin: string; title: string }): Promise<R<{ chat: BotChat; session: Session }>> {
+    return deps.queue.run(`bots-v2-origin:${profile.botId}:${target.kind}:${target.origin}`, async () => {
+      const existing = await chatByOrigin(profile.botId, target.kind, target.origin);
+      if (existing) { const s = await deps.sessions.byId(asSessionId(existing.sessionId)); if (s) return ok({ chat: existing, session: s }); }
+      const placed = await home(profile);
+      if (!placed.ok) return placed;
+      const owner = await actorFor(profile.ownerUserId);
+      if (!owner) return err(forbidden(ASK_REFUSAL['owner-gone']));
+      const project = await deps.projects.byId(asProjectId(placed.value.projectId));
+      if (!project) return err(conflict('家所在的项目不存在了'));
+      const create = await authorizeProject(deps.access, owner, project, 'session.create');
+      if (!create.ok) return create;
+      const plan = await prepareDerivedSession(deps, { projectId: project.id, workspaceId: placed.value.workspaceId, actor: owner, ref: refOf(profile), botId: profile.botId });
+      if (!plan.ok) return plan;
+      const session = plan.value.session;
+      await deps.sessions.save(session);
+      const chat: BotChat = { id: `chat_${newId()}`, botId: profile.botId, kind: target.kind, sessionId: session.id, askerUserId: null, origin: target.origin, title: target.title, archivedAt: null, createdAt: now(), updatedAt: now() };
+      await v2.saveChat(chat);
+      return ok({ chat, session });
+    });
+  }
+  const automationsSvc = createBotAutomationsService(deps, store.connectors, v2.automations, {
+    ...core, profile: (id) => v2.profile(id), managed: (a, id) => managed(a, id), openChat, chatByOrigin,
+    session: (id) => deps.sessions.byId(asSessionId(id)), preambleWith, withPreamble, postWith: (chat, input) => postToChat(chat, input)
+  }, extras.automationsHub ?? (() => null));
+  tools.automation = (op, args, sessionId) => automationsSvc.tool(op, args, sessionId);
 
   return {
     tools,
     items: itemsSvc,
     groups: groupsSvc,
+    automations: automationsSvc,
     async onEnded(sessionId: string, seq: number, outcome: string, deliveryId?: string) {
       await itemsSvc.onEnded(sessionId, seq, outcome);
       await groupsSvc.onEnded(sessionId, seq, deliveryId);
@@ -431,6 +460,7 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
       if (!removed.ok) return removed;
       await v2.removeProfile(botId);
       itemsSvc.removeBot(botId);
+      await automationsSvc.removeBot(botId);
       return ok({ removed: botId });
     },
     async doc(actor: Principal | null, botId: string, path: string) {

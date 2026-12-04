@@ -13,7 +13,8 @@ export const BOT_TOOL_GUIDE: readonly (readonly [string, string])[] = [
   ['bot.new_chat', '结束当前 Home Chat，开一条新的（只有主人在问时可用）'],
   ['bot.item.add / set / done / cancel / comment / link / list / show', '待办：每个答应下来的事一条；要主人拍板用 set status=needs_you 带 question 和 choices'],
   ['bot.work.start / list / message / stop', '派 worker 干代码活（临时 worktree，完成后开 PR）；先 list 看有没有在跑的，有就 message 追加'],
-  ['bot.ask_bot', '问团队里的另一个 Bot（@id），答复会回到这条对话']
+  ['bot.ask_bot', '问团队里的另一个 Bot（@id），答复会回到这条对话'],
+  ['bot.trigger_options / bot.automation.create|edit|list|pause|resume|remove', '定时或一次性提醒自己做事；建之前先看 trigger_options']
 ];
 
 export interface PreambleSource {

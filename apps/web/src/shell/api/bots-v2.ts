@@ -95,5 +95,17 @@ export const botsV2Api = {
   updateItem: (id: string, n: number, patch: { status?: BotV2ItemStatus; answer?: string; snoozeDays?: number }) =>
     call<BotV2ItemDetail>(`${b(id)}/items/${n}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   commentItem: (id: string, n: number, text: string) => post<BotV2ItemDetail>(`${b(id)}/items/${n}/comments`, { text }),
-  work: (id: string) => call<BotV2Work[]>(`${b(id)}/work`)
+  work: (id: string) => call<BotV2Work[]>(`${b(id)}/work`),
+  automations: (id: string) => call<BotV2Automation[]>(`${b(id)}/automations`),
+  createAutomation: (id: string, input: BotV2AutomationInput) => post<BotV2Automation>(`${b(id)}/automations`, input),
+  patchAutomation: (id: string, aid: string, patch: Partial<BotV2AutomationInput>) => call<BotV2Automation>(`${b(id)}/automations/${encodeURIComponent(aid)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  removeAutomation: (id: string, aid: string) => call<{ removed: string }>(`${b(id)}/automations/${encodeURIComponent(aid)}`, { method: 'DELETE' }),
+  runAutomation: (id: string, aid: string) => post<{ queued: true }>(`${b(id)}/automations/${encodeURIComponent(aid)}/run`, {})
 };
+export type BotV2Trigger = { kind: 'every'; everyMin: number } | { kind: 'once'; at: number };
+export interface BotV2AutomationInput { name: string; prompt: string; trigger: BotV2Trigger; runsIn?: string; resultsTo?: 'chat' | 'none'; enabled?: boolean }
+export interface BotV2Automation {
+  readonly id: string; readonly botId: string; readonly name: string; readonly prompt: string; readonly trigger: BotV2Trigger; readonly runsIn: string; readonly resultsTo: 'chat' | 'none';
+  readonly enabled: boolean; readonly pausedReason: string | null; readonly nextRunAt: number | null; readonly summary: string;
+  readonly runs: readonly { id: string; state: string; reason: string | null; sessionId: string | null; at: number }[];
+}

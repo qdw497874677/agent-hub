@@ -98,3 +98,21 @@ test('群：三种回复方式叫醒谁、hand-off 去重、上限、NO_REPLY', 
   assert.equal(g.botGroupOverLimit({ maxRounds: 2, maxMessages: 10 }, 1, 3), null);
   assert.ok(g.isBotNoReply(' NO_REPLY '));
 });
+
+test('自动化：校验、摘要、在哪跑', async () => {
+  const { automationProblem, describeTrigger, isRunsIn } = await import('./automations.ts');
+  const now = Date.UTC(2026, 11, 4, 8);
+  const base = { name: '早报', prompt: '看看昨天的 PR', trigger: { kind: 'every' as const, everyMin: 60 } };
+  assert.equal(automationProblem(base, now), null);
+  assert.match(automationProblem({ ...base, trigger: { kind: 'every', everyMin: 1 } }, now)!, /最短/);
+  assert.match(automationProblem({ ...base, prompt: ' ' }, now)!, /要写/);
+  assert.match(automationProblem({ ...base, trigger: { kind: 'once', at: now - 3_600_000 } }, now)!, /过了/);
+  assert.equal(automationProblem({ ...base, trigger: { kind: 'once', at: now + 60_000 } }, now), null);
+  assert.match(automationProblem({ ...base, resultsTo: 'thread' as never }, now)!, /结果/);
+  assert.equal(describeTrigger({ kind: 'every', everyMin: 60 }), '每小时');
+  assert.equal(describeTrigger({ kind: 'every', everyMin: 1440 }), '每天');
+  assert.equal(describeTrigger({ kind: 'every', everyMin: 15 }), '每 15 分钟');
+  assert.match(describeTrigger({ kind: 'once', at: now }, 'Asia/Shanghai'), /^一次 · 12\/4 16:00$/);
+  assert.ok(isRunsIn('chat:chat_abc'));
+  assert.equal(isRunsIn('chat:../x'), false);
+});

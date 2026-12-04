@@ -22,7 +22,9 @@ export interface BotToolsPort {
   work?(op: BotWorkOp, args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
   /** 问另一个 Bot（P3）。 */
   askBot?(args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
+  automation?(op: BotAutomationOp, args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
 }
+export type BotAutomationOp = 'create' | 'edit' | 'list' | 'pause' | 'resume' | 'remove' | 'trigger_options';
 export type BotItemOp = 'add' | 'set' | 'done' | 'cancel' | 'comment' | 'link' | 'list' | 'show';
 export type BotWorkOp = 'start' | 'list' | 'message' | 'stop';
 
@@ -53,6 +55,7 @@ export const BOT_TOOLS: readonly ToolDescriptor[] = [
   { name: 'bot.new_chat', version: 1, scope: 'bot', perMinute: 5, description: 'End this Home Chat and start a fresh one that re-reads SOUL and MEMORY. Owner turns only.', inputSchema: obj({}) },
   ...BOT_ITEM_TOOLS(),
   ...BOT_WORK_TOOLS(),
+  ...BOT_AUTOMATION_TOOLS(),
   {
     name: 'bot.ask_bot', version: 1, scope: 'bot', perMinute: 10,
     description: 'Ask another bot in your team (by @handle) a question, or hand work off to it. Its answer comes back to this chat as a "[@handle 回复]" message. The person asking you must be allowed to ask it.',
@@ -122,8 +125,30 @@ export function createBotToolProvider(port: BotToolsPort): ToolProvider {
         default:
           if (name === 'bot.ask_bot') return port.askBot ? port.askBot(args, sessionId, ctx.now) : err(notImplemented('问另一个 Bot'));
           if (name.startsWith('bot.item.')) return port.item ? port.item(name.slice(9) as BotItemOp, args, sessionId, ctx.now) : err(notImplemented('待办'));
+          if (name === 'bot.trigger_options') return port.automation ? port.automation('trigger_options', args, sessionId, ctx.now) : err(notImplemented('自动化'));
+          if (name.startsWith('bot.automation.')) return port.automation ? port.automation(name.slice(15) as BotAutomationOp, args, sessionId, ctx.now) : err(notImplemented('自动化'));
           if (name.startsWith('bot.work.')) return port.work ? port.work(name.slice(9) as BotWorkOp, args, sessionId, ctx.now) : err(notImplemented('派 worker')); return err(invalid(`未知工具 ${name}`));
       }
     }
   };
+}
+
+function BOT_AUTOMATION_TOOLS(): ToolDescriptor[] {
+  const trigger = { type: 'object', properties: { kind: { type: 'string', enum: ['every', 'once'] }, everyMin: { type: 'integer', minimum: 5, maximum: 10080 }, at: { type: 'integer' } }, required: ['kind'], additionalProperties: false };
+  const runsIn = { type: 'string', pattern: '^(new|main|chat:[A-Za-z0-9_-]{1,80})$' };
+  const resultsTo = { type: 'string', enum: ['chat', 'none'] };
+  const id = { type: 'string', minLength: 1, maxLength: 80 };
+  return [
+    { name: 'bot.trigger_options', version: 1, scope: 'bot', perMinute: 30, description: 'List the trigger kinds, where-to-run and where-results-go options. Call this before bot.automation.create.', inputSchema: obj({}) },
+    {
+      name: 'bot.automation.create', version: 1, scope: 'bot', perMinute: 10,
+      description: 'Create an automation: on a schedule (every N minutes) or once at a time, send yourself `prompt`. Call bot.trigger_options first. Runs as your owner; that turn cannot write memory.',
+      inputSchema: obj({ name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo }, ['name', 'prompt', 'trigger'])
+    },
+    { name: 'bot.automation.edit', version: 1, scope: 'bot', perMinute: 10, description: 'Change an automation\'s name, prompt, trigger, runsIn or resultsTo.', inputSchema: obj({ id, name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo }, ['id']) },
+    { name: 'bot.automation.list', version: 1, scope: 'bot', perMinute: 30, description: 'List your automations with their last runs.', inputSchema: obj({}) },
+    { name: 'bot.automation.pause', version: 1, scope: 'bot', perMinute: 10, description: 'Pause an automation.', inputSchema: obj({ id }, ['id']) },
+    { name: 'bot.automation.resume', version: 1, scope: 'bot', perMinute: 10, description: 'Resume a paused automation. Owner turns only.', inputSchema: obj({ id }, ['id']) },
+    { name: 'bot.automation.remove', version: 1, scope: 'bot', perMinute: 10, description: 'Delete an automation.', inputSchema: obj({ id }, ['id']) }
+  ];
 }
