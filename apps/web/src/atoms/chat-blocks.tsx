@@ -69,6 +69,7 @@ import { attachmentUrl } from '../shell/api.ts';
 import {
   toolOpenByDefault,
   type ContrastDisplay,
+  type SendKey,
   type DisplaySettings,
   type ThinkingDisplay,
   type ToolDisplay
@@ -280,6 +281,16 @@ export function DisplaySettingsPanel({ settings, onChange, showTheme = true }: {
         onChange={(thinking) => onChange({ thinking })}
       />
       <Toggle label="紧凑" hint="收紧行距，一屏多看几条" checked={settings.compact} onChange={(compact) => onChange({ compact })} />
+      <Segmented<SendKey>
+        label="发送"
+        hint={settings.sendKey === 'enter' ? 'Shift+↵ 换行' : '↵ 换行'}
+        value={settings.sendKey}
+        options={[
+          ['mod-enter', 'Ctrl/⌘+↵'],
+          ['enter', '↵']
+        ]}
+        onChange={(sendKey) => onChange({ sendKey })}
+      />
       <Segmented<ContrastDisplay>
         label="增强对比"
         hint="提高次要文字与分隔线的对比度"

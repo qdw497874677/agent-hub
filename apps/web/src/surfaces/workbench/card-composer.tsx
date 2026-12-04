@@ -3,6 +3,7 @@ import type { AttachmentInputDto, SessionDto } from '../../shell/api.ts';
 import { useOfflineNotice } from '../../shell/workers.tsx';
 import { ActionDot, OfflineNotice } from '../../atoms/composer-parts.tsx';
 import { composerKeyAction, currentPlatform, sendKeyHint } from '../../atoms/composer-keys.ts';
+import { useDisplaySettings } from '../../atoms/display-preferences.tsx';
 import { coarsePointer } from '../../shell/device.ts';
 import { useWorkbenchDraft } from '../../atoms/workbench-drafts.tsx';
 import { toInput } from '../../atoms/attachments.ts';
@@ -77,6 +78,7 @@ export function CardComposer({
   const running = awaiting;
   const offline = useOfflineNotice(session.workerId);
   const modelSwitch = useModelSwitch(session.id, session.agentId, projectId);
+  const [{ sendKey }] = useDisplaySettings();
   const canSend = (filled || entry.items.length > 0) && !busy && !entry.pending && !modelSwitch.blocked;
 
   async function send(derive = false): Promise<void> {
@@ -124,7 +126,7 @@ export function CardComposer({
           }
           rows={1}
           className="max-h-24 min-h-[20px] w-full resize-none bg-transparent text-sub text-primary outline-none placeholder:text-tertiary"
-          placeholder={running ? '在跑…（■ 停下）' : coarsePointer() ? '说一句…' : `说一句…（${sendKeyHint(currentPlatform())}）`}
+          placeholder={running ? '在跑…（■ 停下）' : coarsePointer() ? '说一句…' : `说一句…（${sendKeyHint(currentPlatform(), sendKey)}）`}
           ref={area}
           defaultValue={initial}
           onChange={(event) => {
@@ -134,7 +136,8 @@ export function CardComposer({
           onKeyDown={(event) => {
             // 卡片上的双击是「打开专注对话」，在输入框里双击只是选词。
             event.stopPropagation();
-            const action = composerKeyAction(event);
+            // 输入法还在组字时的回车是选字，不是发送
+            const action = event.nativeEvent.isComposing || event.keyCode === 229 ? null : composerKeyAction(event, sendKey, coarsePointer());
             if (action === 'send-and-new') {
               event.preventDefault();
               void send(true);

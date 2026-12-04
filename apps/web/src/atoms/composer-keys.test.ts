@@ -37,3 +37,18 @@ test('发送提示按平台写：Mac 是 ⌘↵，其他是 Ctrl+↵', () => {
   assert.equal(sendKeyHint('Win32'), 'Ctrl+↵ 发送');
   assert.equal(sendKeyHint(''), 'Ctrl+↵ 发送');
 });
+
+test('「Enter 发送」：硬件键盘上 Enter 发，Shift/Alt+Enter 换行，触屏回车仍换行', () => {
+  assert.equal(composerKeyAction(event('Enter'), 'enter'), 'send');
+  assert.equal(composerKeyAction(event('Enter', { shift: true }), 'enter'), null);
+  assert.equal(composerKeyAction({ ...event('Enter'), altKey: true }, 'enter'), null);
+  assert.equal(composerKeyAction(event('Enter'), 'enter', true), null);
+  assert.equal(composerKeyAction(event('Enter', { ctrl: true }), 'enter'), 'send');
+  assert.equal(composerKeyAction(event('Enter', { meta: true, shift: true }), 'enter'), 'send-and-new');
+  assert.equal(composerKeyAction(event('Enter'), 'mod-enter'), null);
+});
+
+test('「Enter 发送」时提示写 ↵', () => {
+  assert.equal(sendKeyHint('MacIntel', 'enter'), '↵ 发送');
+  assert.equal(sendKeyHint('Linux x86_64', 'mod-enter'), 'Ctrl+↵ 发送');
+});
