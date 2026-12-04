@@ -29,7 +29,7 @@ function RoutineRow({ bot, r, ready }: { bot: BotV2View; r: BotV2Routine; ready:
   const qc = useQueryClient();
   const refresh = () => void qc.invalidateQueries({ queryKey: [...BOTS_V2_KEY, 'routines', bot.botId] });
   const [focus, setFocus] = useState(r.focus);
-  const set = useMutation({ mutationFn: (patch: { on?: boolean; every?: string; focus?: string }) => botsV2Api.setRoutine(bot.botId, r.kind, patch), onSuccess: refresh });
+  const set = useMutation({ mutationFn: (patch: { on?: boolean; every?: string; focus?: string; weekdaysOnly?: boolean }) => botsV2Api.setRoutine(bot.botId, r.kind, patch), onSuccess: refresh });
   const run = useMutation({ mutationFn: () => botsV2Api.runRoutine(bot.botId, r.kind), onSuccess: () => setTimeout(refresh, 800) });
   const undo = useMutation({ mutationFn: (runId: string) => botsV2Api.undoRoutine(bot.botId, runId), onSuccess: () => { refresh(); void qc.invalidateQueries({ queryKey: [...BOTS_V2_KEY] }); } });
   const error = set.error ?? run.error ?? undo.error;
@@ -39,11 +39,13 @@ function RoutineRow({ bot, r, ready }: { bot: BotV2View; r: BotV2Routine; ready:
       <div className="min-w-0 flex-1">
         <p className="text-sub font-medium text-primary">{r.label}</p>
         <p className="text-meta text-tertiary">{NOTE[r.kind]}</p>
+        <p className="text-meta text-tertiary" data-testid="bot-routine-tz">按 {r.timeZone} 的时间</p>
       </div>
       <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
         <select aria-label="节奏" className={`${INPUT} min-h-[32px] w-auto py-0`} value={r.every} onChange={(e) => set.mutate({ every: e.target.value })}>
           {r.everyOptions.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
         </select>
+        {r.kind === 'look-around' ? <label className="flex items-center gap-1 text-meta text-secondary"><input type="checkbox" data-testid="bot-routine-weekdays" checked={r.weekdaysOnly} onChange={(e) => set.mutate({ weekdaysOnly: e.target.checked })} />只在工作日</label> : null}
         <button type="button" className={SMALL} data-testid="bot-routine-run" disabled={!ready || run.isPending} onClick={() => run.mutate()}>运行</button>
         <button type="button" className={SMALL} data-testid="bot-routine-toggle" disabled={!r.on && !ready} onClick={() => set.mutate({ on: !r.on })}>{r.on ? '关' : '开'}</button>
       </div>

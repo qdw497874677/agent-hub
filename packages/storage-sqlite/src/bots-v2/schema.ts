@@ -61,6 +61,11 @@ CREATE TABLE IF NOT EXISTS bot_chats (
 );
 CREATE INDEX IF NOT EXISTS bot_chats_bot ON bot_chats(bot_id, updated_at);
 CREATE UNIQUE INDEX IF NOT EXISTS bot_chats_home ON bot_chats(bot_id, asker_user_id) WHERE kind='home' AND archived_at IS NULL;
+CREATE TABLE IF NOT EXISTS bot_chat_rules (
+  chat_id TEXT PRIMARY KEY,
+  rules_key TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS bot_chat_receipt (
   session_id TEXT NOT NULL,
   request_id TEXT NOT NULL,

@@ -111,11 +111,21 @@ function CreateBot() {
   const [workdirId, setWorkdirId] = useState('');
   const [runtime, setRuntime] = useState('');
   const [model, setModel] = useState('');
+  const [template, setTemplate] = useState('blank');
+  const templates = useQuery({ queryKey: ['bot-templates'], queryFn: botsV2Api.botTemplates, staleTime: Infinity });
+  const autoNames = useQuery({ queryKey: ['automation-templates'], queryFn: botsV2Api.automationTemplates, staleTime: Infinity });
+  const pick = (id: string) => {
+    setTemplate(id);
+    const tpl = templates.data?.find((x) => x.id === id);
+    if (!tpl || id === 'blank') return;
+    setDisplayName(tpl.displayName); setHandle(tpl.handle); setColor(tpl.color); setPurpose(tpl.purpose);
+  };
+  const chosen = templates.data?.find((x) => x.id === template);
   const project = projectId || projects.data?.[0]?.id || '';
   const agent = runtime || runtimes[0] || '';
   const workdirs = (workspaces.data ?? []).filter((w) => w.workspace.kind === 'long_lived' && w.projects.some((p) => p.id === project));
   const create = useMutation({
-    mutationFn: () => botsV2Api.create({ handle, displayName: displayName.trim(), color, purpose: purpose.trim(), runtime: agent, ...(model.trim() ? { model: model.trim() } : {}), homeProjectId: project, homeWorkdirId: workdirId || null }),
+    mutationFn: () => botsV2Api.create({ handle, displayName: displayName.trim(), color, purpose: purpose.trim(), runtime: agent, ...(model.trim() ? { model: model.trim() } : {}), homeProjectId: project, homeWorkdirId: workdirId || null, ...(template !== 'blank' ? { template } : {}) }),
     onSuccess: async (bot) => { await client.invalidateQueries({ queryKey: [...BOTS_V2_KEY] }); navigate({ page: 'bot', botId: bot.botId }); }
   });
   const handleOk = /^[a-z0-9][a-z0-9_-]{0,39}$/.test(handle);
@@ -123,6 +133,15 @@ function CreateBot() {
     <PageHeader title="新建 Bot" parent={{ label: 'Bot', href: '#/b' }} />
     <main className="min-h-0 flex-1 overflow-y-auto px-3 py-4 lg:px-6">
       <form data-testid="bot-create" className="mx-auto flex max-w-[560px] flex-col gap-4" onSubmit={(e) => { e.preventDefault(); if (handleOk && displayName.trim() && project && agent) create.mutate(); }}>
+        {templates.data?.length ? <div className="flex flex-col gap-2">
+          <span className="text-meta text-secondary">从模板开始</span>
+          <div data-testid="bot-create-templates" className="grid grid-cols-2 gap-2 sm:grid-cols-3" role="radiogroup" aria-label="模板">
+            {templates.data.map((x) => <button key={x.id} type="button" role="radio" aria-checked={template === x.id} data-testid={`bot-template-${x.id}`} onClick={() => pick(x.id)}
+              className={`flex flex-col items-start gap-0.5 rounded-md border px-3 py-2 text-left ${template === x.id ? 'border-fg bg-surface-2' : 'border-border hover:bg-surface-2'}`}>
+              <span className="text-body">{x.name}</span><span className="text-meta text-tertiary">{x.description}</span></button>)}
+          </div>
+          {chosen?.automations.length ? <p data-testid="bot-create-template-autos" className="text-meta text-tertiary">会一起建好（先暂停，去「自动化」里打开）：{chosen.automations.map((a) => autoNames.data?.find((t) => t.id === a)?.name ?? a).join('、')}</p> : null}
+        </div> : null}
         <div className="flex items-center gap-3">
           <BotAvatar name={displayName || '?'} color={color} size={44} />
           <div className="flex flex-wrap gap-1.5" role="radiogroup" aria-label="颜色">
@@ -153,6 +172,7 @@ function CreateBot() {
   </>;
 }
 
+const TIME_ZONES = ['Asia/Shanghai', 'Asia/Tokyo', 'Asia/Singapore', 'Europe/London', 'Europe/Berlin', 'America/New_York', 'America/Los_Angeles', 'UTC'];
 const TAB_LABEL: Record<BotSettingsTab, string> = { basic: '基本', soul: '人设与记忆', askers: '谁能问', home: '家与模型' };
 
 function BotSettings({ bot, tab }: { bot: BotV2View; tab: BotSettingsTab }) {
@@ -187,6 +207,14 @@ function BasicSettings({ bot }: { bot: BotV2View }) {
       className={`size-[28px] rounded-full border-2 ${bot.avatar.color === c ? 'border-fg' : 'border-transparent'}`} style={{ background: AVATAR_BG[c] }} />)}</div></div>
     <p className="text-meta text-tertiary">@{bot.handle} · 主人：{bot.ownerName}</p>
     <label className="flex items-center gap-2 text-sub text-primary"><input type="checkbox" data-testid="bot-paused" checked={bot.paused} disabled={!bot.canManage} onChange={(e) => patch.mutate({ paused: e.target.checked })} />暂停（不接新消息）</label>
+    <label className={LABEL}>时区<select className={INPUT} data-testid="bot-timezone" disabled={!bot.canManage} value={bot.settings.timeZone ?? 'Asia/Shanghai'} onChange={(e) => patch.mutate({ settings: { timeZone: e.target.value } })}>
+      {[...new Set([bot.settings.timeZone ?? 'Asia/Shanghai', ...TIME_ZONES])].map((z) => <option key={z} value={z}>{z}</option>)}</select>
+      <span className="text-tertiary">定时自动化和后台例行按这个时区的钟点跑。</span></label>
+    <label className={LABEL}>待办多久没动算搁置<select className={INPUT} data-testid="bot-stale-days" disabled={!bot.canManage} value={bot.settings.itemsStaleDays === null ? 'never' : String(bot.settings.itemsStaleDays)}
+      onChange={(e) => patch.mutate({ settings: { itemsStaleDays: e.target.value === 'never' ? null : Number(e.target.value) as 3 | 5 | 7 | 14 } })}>
+      {[3, 5, 7, 14].map((d) => <option key={d} value={d}>{d} 天</option>)}<option value="never">从不</option></select></label>
+    <label className="flex items-center gap-2 text-sub text-primary"><input type="checkbox" data-testid="bot-notify-needs-you" checked={bot.settings.notifications.needsYou} disabled={!bot.canManage}
+      onChange={(e) => patch.mutate({ settings: { notifications: { ...bot.settings.notifications, needsYou: e.target.checked } } })} />侧栏显示「等你」数字</label>
     {patch.isError ? <p role="alert" className="text-meta text-rust">{errorText(patch.error)}</p> : null}
     {bot.canManage ? <div className="border-t border-hair pt-4"><button type="button" className={DANGER} onClick={() => { if (window.confirm(`删除 ${bot.displayName}？它的对话会归档，授权一起撤掉。`)) remove.mutate(); }}>删除这个 Bot</button></div> : null}
   </div>;
