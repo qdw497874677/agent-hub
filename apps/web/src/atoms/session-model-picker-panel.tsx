@@ -71,7 +71,7 @@ export function PickerPanel({ current, currentModel, freshness, next, alternativ
       value={null} inputValue={query}
       onInputValueChange={(value, details) => { if (details.reason === 'input-change' || details.reason === 'input-clear') setQuery(value); }}
       highlightItemOnHover={false} itemToStringLabel={(item) => item.row.label} itemToStringValue={(item) => JSON.stringify([item.agent.id, item.row.id])}
-      onValueChange={(item) => { if (!item) return; if (isCurrent(item.agent.id, item.row)) close(); else if (!item.row.unavailable) select(item.row); }}>
+      onValueChange={(item) => { if (!item) return; if (isCurrent(item.agent.id, item.row) && !next) close(); else if (!item.row.unavailable) select(item.row); }}>
       <div className="flex min-h-0 min-w-0 max-h-[min(298px,calc(var(--available-height)-2px))] flex-col" onKeyDownCapture={guardIme}>
         <div className="relative flex min-h-[44px] shrink-0 items-center border-b border-hair px-1">
           <Icon name="search" size={15} className="pointer-events-none absolute left-3 text-secondary" />
