@@ -52,6 +52,7 @@ export function ModelPicker({
   controlledOpen,
   onOpenChange,
   restoreFocusRef,
+  notifyReselect = false,
   placeholder = '默认'
 }: {
   items: readonly ModelItem[];
@@ -83,6 +84,8 @@ export function ModelPicker({
   controlledOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
   restoreFocusRef?: RefObject<HTMLButtonElement | null>;
+  /** 调用方需要区分明确重选与从未选择时才启用。 */
+  notifyReselect?: boolean;
   /** 值为空时按钮上写什么（派生对话框里只能用 hub 模型时写「选择模型…」）。 */
   placeholder?: string;
 }) {
@@ -144,10 +147,10 @@ export function ModelPicker({
                 setOpen(false);
                 if (deferPick) {
                   // 等抽屉卸载并还焦点后再打开确认框，避免两个模态框争焦点。
-                  if (picked !== value) requestAnimationFrame(() => onChange(picked));
+                  if (picked !== value || notifyReselect) requestAnimationFrame(() => onChange(picked));
                 } else {
                   restoreFocus();
-                  if (picked !== value) onChange(picked);
+                  if (picked !== value || notifyReselect) onChange(picked);
                 }
               }}
             />,

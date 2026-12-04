@@ -211,7 +211,8 @@ for (const width of [1280, 390]) {
         await search.press('ArrowDown');
         await expect(row('local/b')).toHaveAttribute('data-highlighted', '');
         await expect(row('local/b')).not.toHaveAttribute('data-current');
-        await expect(row('local/a')).toHaveAttribute('data-current', 'true');
+        await expect(row('local/a')).not.toHaveAttribute('data-current');
+        await expect(row('local/a')).toContainText('最近报告');
         await search.evaluate((input) => {
           input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
           for (const key of ['Enter', 'Escape']) input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, isComposing: true }));
@@ -321,7 +322,8 @@ for (const width of [1280, 390]) {
       await expectDraft(draft, '保留草稿');
       await picker.click();
       await expect(dialog.getByTestId('session-model-current')).toContainText('local/a');
-      await expect(dialog.getByTestId('session-model-status')).toContainText('等待切换回执：local/b');
+      await expect(dialog.getByTestId('session-model-next')).toContainText('等待切换回执：local/b');
+      await expect(row('local/a')).not.toHaveAttribute('data-current');
       await expect(row('local/b')).toBeDisabled();
       await expect.poll(countWholeRows).toBeGreaterThanOrEqual(2);
       await settled(dialog);
@@ -345,7 +347,7 @@ for (const width of [1280, 390]) {
       await expect(notice).toHaveAttribute('data-state', 'saved');
       await expect(notice).toContainText('供下次启动使用');
       await expect(picker).toContainText('b');
-      await expect(page.getByTestId('model-observation')).toContainText('当前运行时报告：local/b；保存的启动模型：local/a');
+      await expect(page.getByTestId('model-observation')).toContainText('最近报告的模型：local/b；保存的启动模型：local/a');
       current = 'local/a';
       revision += 1000;
       await showOptions();
@@ -387,7 +389,8 @@ for (const width of [1280, 390]) {
       await expect(notice).toHaveAttribute('data-state', 'unconfirmed');
       await picker.click();
       await expect(dialog.getByTestId('session-model-current')).toContainText('local/b');
-      await expect(dialog.getByTestId('session-model-status')).toContainText('切换未确认：local/a');
+      await expect(dialog.getByTestId('session-model-next')).toContainText('切换未确认：local/a');
+      await expect(row('local/b')).not.toHaveAttribute('data-current');
       await expect(row('local/a')).toBeDisabled();
       await showSessionAgent(page, 'another-acp');
       await expect(picker.locator(openCodeMark)).toBeVisible();

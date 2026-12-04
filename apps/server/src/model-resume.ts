@@ -152,7 +152,7 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
       const allowed = await authorized(actor, id);
       return allowed.ok ? ok(await state(id)) : allowed;
     },
-    async start(actor: Subject | null, id: string, request: { model: string } | { restore: true } | { verify: true; expectedModel: string }): Promise<Result<State, DomainError>> {
+    async start(actor: Subject | null, id: string, request: { model: string; expectedModel?: string } | { restore: true } | { verify: true; expectedModel: string }): Promise<Result<State, DomainError>> {
       const before = await authorized(actor, id);
       if (!before.ok) return before;
       return withActiveTask(deps, before.value.session.taskId, () => deps.queue.run(asSessionId(id), async () => {
@@ -162,7 +162,9 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
         if (startupBusy(id)) return err(conflict('会话启动准备尚未完成'));
         const restoring = 'restore' in request;
         const verifying = 'verify' in request;
-        if (verifying && request.expectedModel !== session.model) return err(conflict('原模型已改变，请重新确认'));
+        const confirmedSwitch = 'model' in request && request.expectedModel !== undefined;
+        const confirmingAbsent = verifying || confirmedSwitch;
+        if ('expectedModel' in request && request.expectedModel !== undefined && request.expectedModel !== session.model) return err(conflict('原模型已改变，请重新确认'));
         if (!session.workerId || !session.agentSessionRef || !project) return err(unavailable('当前 Worker 不支持安全模型重启'));
         let prior = store.byId(id);
         if (restoring && prior?.state === 'claimed' && !live(prior)) { markUnknown(prior); prior = store.byId(id); }
@@ -177,13 +179,14 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
         const model = restoring ? prior!.originalModel : verifying ? session.model : request.model;
         if (!validModel(model)) return err(invalid('模型无效'));
         if (await hasPendingWork(session.id)) return err(conflict('会话繁忙或送达状态未确认'));
-        const tracked = !verifying && await ready(id, !restoring);
+        const tracked = !confirmingAbsent && await ready(id, !restoring);
         const original = !restoring && !tracked ? await inspectOriginal(session) : undefined;
-        if (!tracked && (verifying ? original?.state !== 'absent' : original?.state !== 'matched')) {
+        if (!tracked && (confirmingAbsent ? original?.state !== 'absent' : original?.state !== 'matched')) {
           return err(unavailable('原会话和模型无法确认，请重新查看状态'));
         }
         if (!restoring && !verifying) {
-          if ((parseHubModel(session.model)?.slug ?? null) === (parseHubModel(model)?.slug ?? null)) return err(invalid('同提供商模型请使用普通选项切换'));
+          if (confirmedSwitch && model === session.model) return err(invalid('目标模型与原模型相同'));
+          if (!confirmedSwitch && (parseHubModel(session.model)?.slug ?? null) === (parseHubModel(model)?.slug ?? null)) return err(invalid('同提供商模型请使用普通选项切换'));
           if (parseHubModel(model)) {
             const allowed = await providers.modelSwitchable(actor, model, project.teamId ?? null);
             if (!allowed.ok) return allowed;
@@ -215,7 +218,7 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
             const reservation = await deps.gateway.prepareModelResume(command, 'reserve');
             if (!reservation.ok) return reservation;
           } catch { return err(unavailable('Worker 无法预留安全模型重启')); }
-        } else if (verifying) return err(unavailable('Worker 不支持安全模型验证'));
+        } else if (confirmingAbsent) return err(unavailable('Worker 不支持安全模型验证'));
         if (expectation) {
           const place = await untrackedLocation(session);
           if (place.state !== 'eligible' || place.connectionId !== connectionId || place.root !== where.root) return err(unavailable('原会话状态无法验证'));
@@ -232,7 +235,7 @@ export function createModelResume(deps: Deps, store: Store, providers: ProviderW
           || (restoring ? !currentPrior || currentPrior.state !== 'unknown' || JSON.stringify(currentPrior) !== JSON.stringify(prior) : !!currentPrior)
           || (expectation ? deps.gateway.sessionStartReadiness?.(session.id, session.workerId).state !== 'untracked' || deps.gateway.sessionModelResumeInspectionConnection?.(session.workerId) !== connectionId || proofValid(id, session.workerId, session.agentSessionRef, session.model)
             : !restoring && !proofValid(id, session.workerId, session.agentSessionRef, session.model))
-          || (verifying && !savedModelMatches(current))) return err(conflict('会话状态已改变'));
+          || (confirmingAbsent && !savedModelMatches(current))) return err(conflict('会话状态已改变'));
         if (!(restoring ? store.restore(input) : store.claim(input))) return err(conflict('模型重启状态已改变'));
         proven.delete(id);
         const previous = active.get(id); if (previous) clearTimeout(previous.timer);

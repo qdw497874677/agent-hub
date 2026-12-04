@@ -9,23 +9,23 @@ import {
   sameDefaults
 } from './agent-defaults.ts';
 
-test('运行时并集：多台机器同名运行时合并模型，去重保序；离线机器也算', () => {
+test('运行时并集：只把明确在线机器的模型当候选，离线和未知状态保留运行时', () => {
   const known = knownRuntimes([
-    { agentModels: [{ agentId: 'opencode', models: ['go-deepseek-v4.1-flash', 'opencode-go/x'] }] },
+    { state: 'online', agentModels: [{ agentId: 'opencode', models: ['go-deepseek-v4.1-flash', 'opencode-go/x'] }] },
     // 离线机器同样会上报 agentModels：没有 state 字段也照算
     { agentModels: [{ agentId: 'codex', models: ['gpt-5.5'] }, { agentId: 'opencode', models: ['opencode-go/x', 'glm-5.3'] }] },
     { agentModels: [{ agentId: 'codex', models: [] }] },
     {}
   ]);
   assert.deepEqual(known, [
-    { runtimeId: 'opencode', models: ['go-deepseek-v4.1-flash', 'opencode-go/x', 'glm-5.3'] },
-    { runtimeId: 'codex', models: ['gpt-5.5'] }
+    { runtimeId: 'opencode', models: ['go-deepseek-v4.1-flash', 'opencode-go/x'] },
+    { runtimeId: 'codex', models: [] }
   ]);
 });
 
 test('运行时并集：空白与重复的 agentId 不产生空行', () => {
   const known = knownRuntimes([
-    { agentModels: [{ agentId: '  ', models: ['m'] }, { agentId: ' pi ', models: [' ', 'pi-default'] }] }
+    { state: 'online', agentModels: [{ agentId: '  ', models: ['m'] }, { agentId: ' pi ', models: [' ', 'pi-default'] }] }
   ]);
   assert.deepEqual(known, [{ runtimeId: 'pi', models: ['pi-default'] }]);
 });

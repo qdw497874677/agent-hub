@@ -53,8 +53,8 @@ const valueOf = (choice: OptionChoiceSpec): readonly OptionValueSpec[] =>
  *
  * - 去重：原生清单里已有的 id 不再追加，hub 自己的重复也跳过；
  * - 当前值不在清单里（老会话 / agent 没报全）时补在最前面，`<select>` 才不会显示空白；
- * - `protocols` 为 `null` / `undefined` = 拿不到协议信息，不过滤（宁可多列）；
- *   空数组 = 这台机器上的 agent 明说不支持 hub 提供商，一个都不加（和派生对话框一致）；
+ * - 只追加本次机器和 Agent 已声明兼容的 Hub 模型。未上报协议不等于支持所有协议；
+ *   历史会话报告的原值仍保留，不据此推断其它模型可用；
  * - 没有 model 选项（或它是开关）时原样返回。
  */
 export function mergeHubModelChoices<T extends OptionSpec>(
@@ -69,9 +69,7 @@ export function mergeHubModelChoices<T extends OptionSpec>(
   const seen = new Set<string>();
   for (const choice of option.choices) for (const value of valueOf(choice)) seen.add(value.value);
 
-  const usable = protocols === null || protocols === undefined
-    ? hub
-    : hub.filter((provider) => protocols.includes(provider.protocol));
+  const usable = hub.filter((provider) => protocols?.includes(provider.protocol));
 
   const added: OptionChoiceSpec[] = [];
   for (const provider of usable) {
