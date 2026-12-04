@@ -1,9 +1,28 @@
 import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { createContext, useContext, useState, type ReactNode } from 'react';
 import { useFileLinks } from './file-links.tsx';
 import { markdownWorkspaceFileTarget } from './workspace-file-target.ts';
 import { useOpenWorkspaceResource } from './workspace-resource-context.ts';
-import { workspaceWebTarget } from './workspace-web-target.ts';
+import { loopbackWebTarget, splitBareLoopbackLinks, workspaceWebTarget } from './workspace-web-target.ts';
+import { useLoopbackService } from './loopback-service-context.ts';
+
+function LoopbackLink({ href, children }: { href: string; children: ReactNode }) {
+  const resolve = useLoopbackService();
+  const [state, setState] = useState<{ message: string; retry: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const target = loopbackWebTarget(href)!;
+  async function open() {
+    if (busy) return;
+    resolve?.cancel();
+    if (!target.valid) { setState({ message: '此回环地址的协议或格式不支持。', retry: false }); return; }
+    if (!target.root) { setState({ message: '当前仅支持打开开发服务根地址，不支持路径、查询或片段。', retry: false }); return; }
+    if (!resolve) { setState({ message: '当前会话没有可确认的机器和工作目录，无法打开开发服务。', retry: false }); return; }
+    setBusy(true); setState(null);
+    try { setState(await resolve.resolve(target.port)); } finally { setBusy(false); }
+  }
+  return <span><button type="button" className="text-link underline break-all text-left" onClick={() => void open()} disabled={busy}>{children}</button>{busy ? <span role="status" className="ml-1 text-meta text-secondary">正在查找开发服务…</span> : state ? <span role="status" className="ml-1 text-meta text-secondary">{state.message}{state.retry ? <button type="button" className="ml-1 min-h-[44px] text-link underline" onClick={() => void open()}>重试</button> : null}</span> : null}</span>;
+}
 
 /**
  * 工作日志正文按 markdown 渲染。安全性：
@@ -41,28 +60,34 @@ const components: Components = {
  */
 export const BUBBLE_MD = 'text-chat text-primary [&>*:first-child]:mt-0 [&>*:last-child]:mb-0';
 
-export function LogMarkdown({ body, className }: { body: string; className?: string }) {
+const MarkdownBodyContext = createContext('');
+
+const Link: NonNullable<Components['a']> = ({ href, children, node }) => {
+  const body = useContext(MarkdownBodyContext);
   const openResource = useOpenWorkspaceResource();
   const fileLinks = useFileLinks();
-  const linkComponents: Components = {
-    ...components,
-    a: ({ href, children, node }) => {
-      const file = href && fileLinks?.openDocument ? markdownWorkspaceFileTarget(href) : null;
-      // GFM can synthesize http:// for bare www text; only explicit URLs qualify.
-      const start = node?.position?.start.offset;
-      const end = node?.position?.end.offset;
-      const explicit = href && start !== undefined && end !== undefined && body.slice(start, end).includes(href);
-      const web = openResource && explicit ? workspaceWebTarget(href, typeof window === 'undefined' ? undefined : window.location.origin) : null;
-      if (file && fileLinks?.openDocument) return <button type="button" className="text-link underline break-all text-left" onClick={() => fileLinks.openDocument?.(file)}>{children}</button>;
-      if (web && openResource) return <><a href={web} target="_blank" rel="noopener noreferrer nofollow" className="text-link underline break-all" onClick={(event) => { if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); openResource({ kind: 'web', source: { kind: 'link', href: web } }); }}>{children}</a><a href={web} target="_blank" rel="noopener noreferrer nofollow" aria-label="在浏览器中打开链接" title="在浏览器中打开" className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center text-link">↗</a></>;
-      return <a href={href} target="_blank" rel="noopener noreferrer nofollow" className="text-link underline break-all">{children}</a>;
-    }
-  };
+  const start = node?.position?.start.offset;
+  const end = node?.position?.end.offset;
+  const raw = start !== undefined && end !== undefined ? body.slice(start, end) : '';
+  const parts = splitBareLoopbackLinks(raw, href);
+  if (parts) return <>{parts.map((part, index) => part.kind === 'link' ? <LoopbackLink key={index} href={part.value}>{part.value}</LoopbackLink> : part.value)}</>;
+  if (loopbackWebTarget(href) && href) return <LoopbackLink href={href}>{children}</LoopbackLink>;
+  const file = href && fileLinks?.openDocument ? markdownWorkspaceFileTarget(href) : null;
+  // GFM can synthesize http:// for bare www text; only explicit URLs qualify.
+  const explicit = href && raw.includes(href);
+  const web = openResource && explicit ? workspaceWebTarget(href, typeof window === 'undefined' ? undefined : window.location.origin) : null;
+  if (file && fileLinks?.openDocument) return <button type="button" className="text-link underline break-all text-left" onClick={() => fileLinks.openDocument?.(file)}>{children}</button>;
+  if (web && openResource) return <><a href={web} target="_blank" rel="noopener noreferrer nofollow" className="text-link underline break-all" onClick={(event) => { if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return; event.preventDefault(); openResource({ kind: 'web', source: { kind: 'link', href: web } }); }}>{children}</a><a href={web} target="_blank" rel="noopener noreferrer nofollow" aria-label="在浏览器中打开链接" title="在浏览器中打开" className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center text-link">↗</a></>;
+  return <a href={href} target="_blank" rel="noopener noreferrer nofollow" className="text-link underline break-all">{children}</a>;
+};
+const linkComponents: Components = { ...components, a: Link };
+
+export function LogMarkdown({ body, className }: { body: string; className?: string }) {
   return (
     <div className={`break-words ${className ?? ''}`} data-testid="log-body">
-      <Markdown remarkPlugins={[remarkGfm]} components={linkComponents} skipHtml>
+      <MarkdownBodyContext.Provider value={body}><Markdown remarkPlugins={[remarkGfm]} components={linkComponents} skipHtml>
         {body}
-      </Markdown>
+      </Markdown></MarkdownBodyContext.Provider>
     </div>
   );
 }
