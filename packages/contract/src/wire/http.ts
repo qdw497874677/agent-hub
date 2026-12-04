@@ -387,6 +387,11 @@ export const renameSessionRequest = z.object({ title: z.string().max(200) });
 
 /** 收起 / 恢复一条会话（docs/design/interaction-borrowing.md §1）。 */
 export const settleSessionRequest = z.object({ settled: z.boolean() });
+/** 改一条还在排队的消息（设计 01）：只换文字，附件沿用；已发出返回 409。 */
+export const editDeliveryRequest = z.object({ text: z.string().max(100_000) });
+/** 排队队首「中断并发送」：显式写明会中断，免得被当成不打断的追加。 */
+export const promoteDeliveryRequest = z.object({ interrupt: z.literal(true) });
+
 /** 常驻 / 取消常驻：一个任务下留一条长期用的会话。 */
 export const pinSessionRequest = z.object({ pinned: z.boolean() });
 

@@ -56,6 +56,8 @@ export function installAccess(app: Hono<any>, deps: AccessDeps, subjectOf: Subje
       if (path.endsWith('/project-tool-grant')) return 'session.read'; // 路由另验真人、归属人和当前项目权限。
       // 删会话本身：DELETE /sessions/:id；其余动作看路径末尾
       if (method === 'DELETE') return 'session.delete';
+      // 「中断并发送」会打断正在跑的回合：和中断同一档权限（设计 01）。
+      if (/\/deliveries\/[^/]+\/promote$/.test(path)) return 'session.interrupt';
       const action = /\/sessions\/[^/]+\/([^/]+)$/.exec(path)?.[1] ?? '';
       if (action === 'interrupt') return 'session.interrupt';
       if (action === 'continue') return 'session.continue';

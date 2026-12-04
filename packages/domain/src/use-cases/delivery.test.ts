@@ -9,7 +9,7 @@ import { createProjectUseCase } from './projects.ts';
 import { createTaskUseCase } from './tasks.ts';
 import { deriveSessionUseCase } from './sessions.ts';
 import { ingestTurnReceipt, ingestWorkerEvent, promptSessionUseCase } from './conversation.ts';
-import { cancelDelivery, attemptDelivery, findDeliveryEnded, pumpDeliveries, reconcileInFlightDelivery, reconcileSendingDeliveries, recoverOrphanedTurns, releaseAfterTurn, releaseAfterTurnResult, requeueRefusedPrompt, resolveOrphanTurnMs, retryDeliveryNow, turnInProgress, ORPHAN_TURN_MS, TURN_STALE_MS, TURN_WAIT_MS } from './delivery.ts';
+import { cancelDelivery, editQueuedDelivery, promoteQueuedDelivery, attemptDelivery, findDeliveryEnded, pumpDeliveries, reconcileInFlightDelivery, reconcileSendingDeliveries, recoverOrphanedTurns, releaseAfterTurn, releaseAfterTurnResult, requeueRefusedPrompt, resolveOrphanTurnMs, retryDeliveryNow, turnInProgress, ORPHAN_TURN_MS, TURN_STALE_MS, TURN_WAIT_MS } from './delivery.ts';
 import { recordEvent } from './sessions.ts';
 import { flagStalledSessions } from './stall.ts';
 import type { SessionStartReadiness, WorkerCommand } from '../ports/node-gateway.ts';
@@ -1466,4 +1466,93 @@ test('派发失败收尾不复用会话队列：串行队列下 attemptDelivery 
   const tail = await w.deps.sessions.tail(w.sid, 20);
   const ended = tail.find((entry) => entry.event.kind === 'ended');
   assert.ok(ended?.event.kind === 'ended' && ended.event.outcome === 'failed' && /未送达：参数不对/.test(ended.event.reason ?? ''));
+});
+
+/** A 在跑，B、C 排在后面：输入框上方那一摞的典型场景。 */
+async function queuedWorld(overrides: Parameters<typeof inMemoryDeps>[0] = {}) {
+  const w = await world(overrides);
+  w.online();
+  assert.ok((await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'A' })).ok);
+  await settle();
+  assert.ok((await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'B' })).ok);
+  assert.ok((await promptSessionUseCase(w.deps, { sessionId: w.sid, text: 'C' })).ok);
+  await settle();
+  const [a, b, c] = await w.deliveries.pendingFor(w.sid);
+  assert.equal(a!.state, 'sending');
+  return { w, a: a!, b: b!, c: c! };
+}
+
+const lastLine = (c: WorkerCommand): string => (c.kind === 'prompt' ? c.text.split('\n').at(-1) ?? '' : '');
+
+test('改排队消息：原位替换，顺序不变，journal 追加新 prompt，旧的记成撤回', async () => {
+  const { w, a, b, c } = await queuedWorld();
+  const edited = await editQueuedDelivery(w.deps, b.id, 'B 改过');
+  assert.ok(edited.ok);
+  assert.notEqual(edited.value.deliveryId, b.id);
+  assert.equal((await w.deliveries.byId(b.id))!.state, 'cancelled');
+  assert.deepEqual((await w.deliveries.pendingFor(w.sid)).map((d) => d.id), [a.id, edited.value.deliveryId, c.id], '还在原来的位置');
+  const events = await w.deps.sessions.eventsAfter(w.sid, 0 as never);
+  const last = events.at(-1)!;
+  assert.equal(last.seq, edited.value.seq);
+  assert.ok(last.event.kind === 'prompt' && last.event.text === 'B 改过');
+  // A 结束后按 A → B' → C 送
+  assert.equal(await releaseAfterTurn(w.deps, w.sid, await endTurn(w)), true);
+  assert.equal(await releaseAfterTurn(w.deps, w.sid, await endTurn(w)), true);
+  assert.deepEqual(w.sent.map(lastLine), ['A', 'B 改过', 'C']);
+});
+
+test('改排队消息：已经被认领 / 送过的返回 409，空消息不行', async () => {
+  const { w, a, b } = await queuedWorld();
+  const empty = await editQueuedDelivery(w.deps, b.id, '  ');
+  assert.equal(!empty.ok && empty.error.code, 'invalid');
+  const inFlight = await editQueuedDelivery(w.deps, a.id, 'x');
+  assert.equal(!inFlight.ok && inFlight.error.code, 'conflict');
+  assert.equal(await releaseAfterTurn(w.deps, w.sid, await endTurn(w)), true);
+  assert.equal((await w.deliveries.byId(b.id))!.state, 'sending');
+  const late = await editQueuedDelivery(w.deps, b.id, 'x');
+  assert.equal(!late.ok && late.error.code, 'conflict');
+  assert.deepEqual(w.sent.map(lastLine), ['A', 'B'], '送出去的还是原文');
+});
+
+test('改排队消息与放行抢同一条：只有一个赢', async () => {
+  for (const editFirst of [true, false]) {
+    const { w, b } = await queuedWorld({ queue: serialQueue() });
+    const ended = await endTurn(w);
+    const [edit, released] = editFirst
+      ? await Promise.all([editQueuedDelivery(w.deps, b.id, 'B2'), releaseAfterTurn(w.deps, w.sid, ended)])
+      : await Promise.all([releaseAfterTurn(w.deps, w.sid, ended).then(async (r) => [await editQueuedDelivery(w.deps, b.id, 'B2'), r] as const)]).then(([pair]) => pair);
+    assert.equal(released, true);
+    await settle();
+    w.tick(10_000);
+    await pumpDeliveries(w.deps);
+    await settle();
+    const second = lastLine(w.sent[1]!);
+    if (edit.ok) assert.equal(second, 'B2');
+    else { assert.equal(edit.error.code, 'conflict'); assert.equal(second, 'B'); }
+    assert.equal(w.sent.length, 2, '只送一次');
+  }
+});
+
+test('中断并发送：只给队首；有回合在跑才中断，空闲时不发中断', async () => {
+  const { w, b, c } = await queuedWorld();
+  const notHead = await promoteQueuedDelivery({ ...w.deps, interrupt: async () => ok(undefined) }, c.id);
+  assert.equal(!notHead.ok && notHead.error.code, 'conflict');
+  const asked: SessionId[] = [];
+  const promoted = await promoteQueuedDelivery({ ...w.deps, interrupt: async (id) => { asked.push(id); return ok(undefined); } }, b.id);
+  assert.ok(promoted.ok && promoted.value.interrupted);
+  assert.deepEqual(asked, [w.sid]);
+  // 回合以 stopped 收尾后，B 成为下一轮
+  assert.equal(await releaseAfterTurn(w.deps, w.sid, await endTurn(w, 'stopped')), true);
+  assert.deepEqual(w.sent.map(lastLine), ['A', 'B']);
+
+  const idle = await world();
+  idle.online();
+  const sent: SessionId[] = [];
+  await recordEvent(idle.deps, { sessionId: idle.sid, event: { kind: 'prompt', text: 'old' } });
+  await recordEvent(idle.deps, { sessionId: idle.sid, event: { kind: 'ended', outcome: 'done' } });
+  const now = 5_000;
+  await idle.deliveries.save({ id: 'dlv_idle', sessionId: idle.sid, seq: 1, kind: 'prompt', payload: { text: 'old', parts: [] }, state: 'queued', attempt: 0, nextAt: now, lastError: null, createdAt: now, updatedAt: now });
+  const quiet = await promoteQueuedDelivery({ ...idle.deps, interrupt: async (id) => { sent.push(id); return ok(undefined); } }, 'dlv_idle');
+  assert.ok(quiet.ok && !quiet.value.interrupted);
+  assert.deepEqual(sent, [], '空闲时不中断');
 });

@@ -135,10 +135,15 @@ for (const width of [1280, 390]) {
         const delivery = (await rows()).find((row) => row.id === deliveryId);
         return `${delivery?.state}/${delivery?.attempt}`;
       }).toBe('queued/0');
-      const note = page.getByRole('log', { name: '会话记录' }).getByTestId('msg-user').filter({ hasText: text }).getByTestId('delivery-note');
-      await expect(note).toHaveAttribute('data-state', 'queued');
-      await expect(note).toContainText('已排队 · 等待机器上线');
-      await expect(note.getByRole('button', { name: '撤回' })).toBeVisible();
+      // 设计 01：排队的消息在输入框上方那一摞里（手机上先展开），原因写在折叠条上，时间线里不画。
+      const toggle = page.getByTestId('queued-stack-toggle');
+      await expect(toggle).toContainText('排队中 1 条');
+      if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+      const item = page.getByTestId('queued-item').filter({ hasText: text });
+      await expect(item).toBeVisible();
+      await expect(page.getByTestId('queued-stack-note')).toContainText('等待机器上线');
+      await expect(item.getByTestId('queued-remove')).toBeVisible();
+      await expect(page.getByRole('log', { name: '会话记录' }).getByTestId('msg-user').filter({ hasText: text })).toHaveCount(0);
     } finally {
       stopFakeWorker();
       if (workerId) await page.request.delete(`/api/workers/${encodeURIComponent(workerId)}`, { headers }).catch(() => undefined);
