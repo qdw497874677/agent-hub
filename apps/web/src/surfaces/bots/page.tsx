@@ -12,6 +12,7 @@ import { BotChat } from './chat.tsx';
 import { BOT_SETTINGS_TABS, type BotSettingsTab } from './manifest.ts';
 import { AVATAR_BG, AVATAR_COLORS, BOTS_V2_KEY, BotAvatar, PERMISSION_LABEL, runtimeLabel, useBotsV2Enabled, useBotsV2List } from './shared.tsx';
 import { BotsSidebarSection } from './sidebar.tsx';
+import { BotItems } from './items.tsx';
 
 const PRIMARY = 'min-h-[40px] rounded-[8px] bg-fg px-3.5 text-sub font-medium text-canvas disabled:opacity-40';
 const LABEL = 'flex flex-col gap-1 text-meta text-secondary';
@@ -20,7 +21,7 @@ function Rail() {
   return <aside className="hidden w-[248px] shrink-0 overflow-y-auto border-r border-hair px-2 py-2 lg:block" aria-label="Bot 列表"><BotsSidebarSection /></aside>;
 }
 
-export function BotPage({ botId, chatId, section, settingsTab }: { botId: string | null; chatId?: string; section?: 'new' | 'settings'; settingsTab?: BotSettingsTab }) {
+export function BotPage({ botId, chatId, section, settingsTab }: { botId: string | null; chatId?: string; section?: 'new' | 'settings' | 'items'; settingsTab?: BotSettingsTab }) {
   const enabled = useBotsV2Enabled();
   const flag = useQuery({ queryKey: ['bots-v2-flag'], enabled: false });
   if (!enabled) {
@@ -58,7 +59,7 @@ function BotIndex() {
   </>;
 }
 
-function BotMain({ botId, chatId, section, settingsTab }: { botId: string; chatId: string | null; section?: 'new' | 'settings'; settingsTab: BotSettingsTab }) {
+function BotMain({ botId, chatId, section, settingsTab }: { botId: string; chatId: string | null; section?: 'new' | 'settings' | 'items'; settingsTab: BotSettingsTab }) {
   const view = useQuery({ queryKey: [...BOTS_V2_KEY, 'bot', botId], queryFn: () => botsV2Api.get(botId), refetchInterval: 10_000 });
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects });
   if (view.isError) return <><PageHeader title="Bot" parent={{ label: 'Bot', href: '#/b' }} /><p role="alert" className="px-5 py-6 text-sub text-rust">{errorText(view.error)}</p></>;
@@ -72,13 +73,14 @@ function BotMain({ botId, chatId, section, settingsTab }: { botId: string; chatI
   </span>;
   const tabs = [
     { id: 'chat', label: '对话', href: formatRoute({ page: 'bot', botId }), testId: 'bot-tab-chat' },
+    ...(bot.isOwner ? [{ id: 'items', label: '待办', href: formatRoute({ page: 'bot', botId, section: 'items' }), testId: 'bot-tab-items' }] : []),
     ...(bot.canManage || bot.isOwner ? [{ id: 'settings', label: '设置', href: formatRoute({ page: 'bot', botId, section: 'settings', settingsTab: 'basic' }), testId: 'bot-tab-settings' }] : [])
   ];
   return <>
-    <PageHeader title={title} parent={{ label: 'Bot', href: '#/b' }} tabs={tabs} activeTab={section === 'settings' ? 'settings' : 'chat'} tabsLabel="Bot 分页" />
+    <PageHeader title={title} parent={{ label: 'Bot', href: '#/b' }} tabs={tabs} activeTab={section === 'settings' ? 'settings' : section === 'items' ? 'items' : 'chat'} tabsLabel="Bot 分页" />
     {!bot.home.ok && section !== 'settings' ? <p role="status" data-testid="bot-home-problem" className="border-b border-hair bg-[#fdf6e9] px-4 py-2 text-meta text-[#8a5a0b]">{bot.home.reason}</p> : null}
     {bot.paused && section !== 'settings' ? <p role="status" className="border-b border-hair bg-panel px-4 py-2 text-meta text-secondary">已暂停：不会接新消息。</p> : null}
-    {section === 'settings' ? <BotSettings bot={bot} tab={settingsTab} /> : <><NeedsYouStrip bot={bot} /><BotChat bot={bot} chatId={chatId} /></>}
+    {section === 'settings' ? <BotSettings bot={bot} tab={settingsTab} /> : section === 'items' ? <BotItems bot={bot} /> : <><NeedsYouStrip bot={bot} /><BotChat bot={bot} chatId={chatId} /></>}
   </>;
 }
 
@@ -86,7 +88,9 @@ function NeedsYouStrip({ bot }: { bot: BotV2View }) {
   const needs = useQuery({ queryKey: [...BOTS_V2_KEY, 'needs-you'], queryFn: botsV2Api.needsYou, enabled: bot.isOwner, refetchInterval: 10_000 });
   const mine = (needs.data ?? []).filter((n) => n.botId === bot.botId);
   if (mine.length === 0) return null;
-  return <a href={formatRoute({ page: 'bot', botId: bot.botId, section: 'settings', settingsTab: 'askers' })} data-testid="bot-needs-strip"
+  const first = mine[0]!;
+  const href = first.kind === 'asker-request' ? formatRoute({ page: 'bot', botId: bot.botId, section: 'settings', settingsTab: 'askers' }) : formatRoute({ page: 'bot', botId: bot.botId, section: 'items' });
+  return <a href={href} data-testid="bot-needs-strip"
     className="mx-3 mt-3 flex items-center gap-2 rounded-[10px] border border-[#efd9b4] bg-[#fdf6e9] px-3 py-2 text-meta text-[#8a5a0b] lg:mx-auto lg:w-full lg:max-w-[720px]">
     <span className="size-2 rounded-full bg-[#d98a1c]" /><span className="min-w-0 flex-1 truncate">等你 {mine.length} · {mine[0]!.title}</span><span className="shrink-0 font-medium">去处理 ›</span></a>;
 }

@@ -25,6 +25,8 @@ const patchBody = z.object({
 const message = z.object({ requestId: z.string().min(1).max(128), text: z.string().min(1).max(32_000) }).strict();
 const asker = z.object({ kind: z.enum(['user', 'channel']), subject: z.string().min(1).max(200), label: z.string().max(80).optional() }).strict();
 const docBody = z.object({ body: z.string().max(64_000) }).strict();
+const itemPatch = z.object({ status: z.enum(['planned', 'working', 'waiting', 'needs_you', 'done', 'canceled']).optional(), answer: z.string().min(1).max(4000).optional(), snoozeDays: z.number().int().min(0).max(30).optional() }).strict();
+const itemComment = z.object({ text: z.string().min(1).max(4000) }).strict();
 
 /** /api/v2/bots*：只在 AGENT_HUB_BOTS_V2=1 时挂（main.ts 决定传不传 service）。 */
 export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, principalOf: PrincipalOf) {
@@ -104,4 +106,20 @@ export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, prin
     if (!parsed.success) return bad(c, '需要 requestId 和消息正文');
     return send(c, await service.send(principalOf(c), c.req.param('id'), parsed.data.requestId, parsed.data.text), 202);
   });
+
+  // P2：待办和派出去的活。
+  const num = (c: any) => Number.parseInt(c.req.param('n'), 10);
+  app.get(`${base}/:id/items`, async (c) => send(c, await service.items.list(principalOf(c), c.req.param('id'), c.req.query('status') ?? 'open')));
+  app.get(`${base}/:id/items/:n`, async (c) => send(c, await service.items.show(principalOf(c), c.req.param('id'), num(c))));
+  app.patch(`${base}/:id/items/:n`, async (c) => {
+    const parsed = itemPatch.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '待办改动不合法');
+    return send(c, await service.items.update(principalOf(c), c.req.param('id'), num(c), parsed.data));
+  });
+  app.post(`${base}/:id/items/:n/comments`, async (c) => {
+    const parsed = itemComment.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '评论为空');
+    return send(c, await service.items.comment(principalOf(c), c.req.param('id'), num(c), parsed.data.text), 201);
+  });
+  app.get(`${base}/:id/work`, async (c) => send(c, await service.items.works(principalOf(c), c.req.param('id'))));
 }

@@ -10,7 +10,9 @@ export const BOT_TOOL_GUIDE: readonly (readonly [string, string])[] = [
   ['bot.memory.add', '记一条长期事实（一行；细节写主题文件）'],
   ['bot.memory.forget', '按原文删一条记忆'],
   ['bot.memory.read', '读 MEMORY.md 或 memory/<主题>.md'],
-  ['bot.new_chat', '结束当前 Home Chat，开一条新的（只有主人在问时可用）']
+  ['bot.new_chat', '结束当前 Home Chat，开一条新的（只有主人在问时可用）'],
+  ['bot.item.add / set / done / cancel / comment / link / list / show', '待办：每个答应下来的事一条；要主人拍板用 set status=needs_you 带 question 和 choices'],
+  ['bot.work.start / list / message / stop', '派 worker 干代码活（临时 worktree，完成后开 PR）；先 list 看有没有在跑的，有就 message 追加']
 ];
 
 export interface PreambleSource {

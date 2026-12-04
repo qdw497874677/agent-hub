@@ -376,6 +376,12 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
         }
         return send({ id: msg.id, result: { stopReason: 'end_turn' } });
       }
+      // please-say:<base64url>：原样说出解码后的文字（Bot v2 worker 报告 e2e 用）。
+      const sayLane = /please-say:([A-Za-z0-9_-]+)/.exec(all);
+      if (sayLane) {
+        say(msg.params.sessionId, Buffer.from(sayLane[1], 'base64url').toString('utf8'));
+        return send({ id: msg.id, result: { stopReason: 'end_turn' } });
+      }
       if (all.includes('please-show-preamble')) {
         const heads = ['## 工具', '## 规则', '## 你是谁', '## SOUL.md', '## MEMORY.md', '## 这次的来源', '## 首次运行'].filter((h) => all.includes(h));
         const soul = /## SOUL\.md\n([\s\S]*?)\n\n## MEMORY\.md/.exec(all)?.[1] ?? '';
