@@ -221,6 +221,68 @@ test('concurrent controller upgrades reserve before async authorization', async 
   } finally { bridge.close(); }
 });
 
+test('async upstream is aborted on client close and late socket is terminated', async () => {
+  const { createServer } = await import('node:http');
+  const { EventEmitter } = await import('node:events');
+  const { WebSocket } = await import('ws');
+  class Upstream extends EventEmitter {
+    readyState: number = WebSocket.OPEN; bufferedAmount = 0; terminated = false;
+    terminate() { this.terminated = true; this.readyState = WebSocket.CLOSED; }
+    resume() { throw new Error('late socket must not resume'); }
+  }
+  const gate = deferred<import('ws').WebSocket>();
+  let signal: AbortSignal | undefined;
+  const port: DevelopmentBrowserPort = { viewerModule: '', available: () => true, start: async () => ({ connect: (input) => { signal = input.signal; return gate.promise; }, close() {} }) };
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  const host = `127.0.0.1:${address.port}`;
+  const bridge = createDevelopmentBrowserBridge({ port, hubPort: address.port, authenticate: async () => actor, directory: { selectOpen: async () => selection } });
+  server.on('upgrade', (req, socket, head) => bridge.attach(req, socket, head));
+  try {
+    const tab = await bridge.create(actor, 'login', 'service'); assert.ok(tab);
+    const client = new WebSocket(`ws://${host}/api/development-services/browser-tabs/${tab.tabId}/stream/ws?threadId=${tab.threadId}&tabId=${tab.tabId}`, { headers: { origin: `http://${host}`, cookie: 'hub_login=login' } });
+    await once(client, 'open');
+    const closed = once(client, 'close'); client.close(); await closed;
+    assert.equal(signal?.aborted, true);
+    const upstream = new Upstream(); gate.resolve(upstream as unknown as import('ws').WebSocket);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(upstream.terminated, true);
+  } finally { bridge.close(); await new Promise<void>((resolve, reject) => server.close((e) => e ? reject(e) : resolve())); }
+});
+
+test('async upstream remains paused until listeners attach and revocation drops a late result', async () => {
+  const { createServer } = await import('node:http');
+  const { EventEmitter } = await import('node:events');
+  const { WebSocket } = await import('ws');
+  class Upstream extends EventEmitter {
+    readyState: number = WebSocket.OPEN; bufferedAmount = 0; terminated = false; resumed = false;
+    terminate() { this.terminated = true; this.readyState = WebSocket.CLOSED; this.emit('close'); }
+    resume() { this.resumed = true; this.emit('message', Buffer.from('initial'), true); }
+  }
+  const gates = [deferred<import('ws').WebSocket>(), deferred<import('ws').WebSocket>()];
+  let count = 0;
+  const port: DevelopmentBrowserPort = { viewerModule: '', available: () => true, start: async () => ({ connect: () => gates[count++]!.promise, close() {} }) };
+  const server = createServer(); await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address(); assert.ok(address && typeof address !== 'string');
+  const host = `127.0.0.1:${address.port}`;
+  let allowed = true;
+  const bridge = createDevelopmentBrowserBridge({ port, hubPort: address.port, authenticate: async () => actor, directory: { selectOpen: async () => allowed ? selection : null } });
+  server.on('upgrade', (req, socket, head) => bridge.attach(req, socket, head));
+  try {
+    const tab = await bridge.create(actor, 'login', 'service'); assert.ok(tab);
+    const connect = () => new WebSocket(`ws://${host}/api/development-services/browser-tabs/${tab.tabId}/stream/ws?threadId=${tab.threadId}&tabId=${tab.tabId}`, { headers: { origin: `http://${host}`, cookie: 'hub_login=login' } });
+    const client = connect(); await once(client, 'open');
+    const message = once(client, 'message'); const upstream = new Upstream(); gates[0]!.resolve(upstream as unknown as import('ws').WebSocket);
+    assert.equal((await message)[0].toString(), 'initial'); assert.equal(upstream.resumed, true);
+    const closed = once(client, 'close'); client.close(); await closed;
+    const second = connect(); await once(second, 'open');
+    allowed = false;
+    const rejected = once(second, 'close'); const late = new Upstream(); gates[1]!.resolve(late as unknown as import('ws').WebSocket);
+    await rejected; assert.equal(late.terminated, true); assert.equal(late.resumed, false);
+  } finally { bridge.close(); await new Promise<void>((resolve, reject) => server.close((e) => e ? reject(e) : resolve())); }
+});
+
 test('real websocket close codes, observer logout and ordered normal input', async () => {
   const { createServer } = await import('node:http');
   const { EventEmitter } = await import('node:events');
