@@ -755,6 +755,16 @@ export function SearchPalette({
 
   useEffect(() => {
     input.current?.focus();
+    // 刚关掉的浮层（比如模型选择器）会在退场动画结束后把焦点还给它的按钮。
+    // 面板刚打开的这一小会儿里，焦点被挪到面板外就拉回搜索框；之后用户自己点别处不再干预。
+    const pull = (event: FocusEvent) => {
+      const box = input.current;
+      const dialog = box?.closest('[role="dialog"]');
+      if (box && dialog && event.target instanceof Node && !dialog.contains(event.target)) box.focus({ preventScroll: true });
+    };
+    document.addEventListener('focusin', pull);
+    const timer = window.setTimeout(() => document.removeEventListener('focusin', pull), 600);
+    return () => { window.clearTimeout(timer); document.removeEventListener('focusin', pull); };
   }, []);
 
   const results = useQuery({
