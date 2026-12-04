@@ -22,6 +22,13 @@ const patchBody = z.object({
   permissionMode: z.enum(['ask', 'accept_edits', 'auto', 'full']).nullable().optional(), paused: z.boolean().optional(), settings: settings.optional(),
   homeProjectId: z.string().min(1).max(100).optional(), homeWorkdirId: z.string().max(100).nullable().optional(), firstRun: z.literal(false).optional()
 }).strict();
+const automationTrigger = z.union([
+  z.object({ kind: z.literal('every'), everyMin: z.number().int() }).strict(),
+  z.object({ kind: z.literal('once'), at: z.number().int() }).strict()
+]);
+const runsIn = z.string().regex(/^(new|main|chat:[A-Za-z0-9_-]{1,80})$/);
+const automationCreate = z.object({ name: z.string().min(1).max(60), prompt: z.string().min(1).max(4000), trigger: automationTrigger, runsIn: runsIn.optional(), resultsTo: z.enum(['chat', 'none']).optional(), enabled: z.boolean().optional() }).strict();
+const automationPatch = z.object({ name: z.string().min(1).max(60).optional(), prompt: z.string().min(1).max(4000).optional(), trigger: automationTrigger.optional(), runsIn: runsIn.optional(), resultsTo: z.enum(['chat', 'none']).optional(), enabled: z.boolean().optional() }).strict();
 const message = z.object({ requestId: z.string().min(1).max(128), text: z.string().min(1).max(32_000) }).strict();
 const asker = z.object({ kind: z.enum(['user', 'channel']), subject: z.string().min(1).max(200), label: z.string().max(80).optional() }).strict();
 const docBody = z.object({ body: z.string().max(64_000) }).strict();
@@ -145,5 +152,18 @@ export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, prin
     if (!parsed.success) return bad(c, '需要 requestId 和帖子正文');
     return send(c, await service.groups.post(principalOf(c), c.req.param('id'), parsed.data.requestId, parsed.data.text), 201);
   });
+  app.get(`${base}/:id/automations`, async (c) => send(c, await service.automations.list(principalOf(c), c.req.param('id'))));
+  app.post(`${base}/:id/automations`, async (c) => {
+    const parsed = automationCreate.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '自动化参数不对');
+    return send(c, await service.automations.createFor(principalOf(c), c.req.param('id'), parsed.data as never), 201);
+  });
+  app.patch(`${base}/:id/automations/:aid`, async (c) => {
+    const parsed = automationPatch.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '自动化参数不对');
+    return send(c, await service.automations.patchFor(principalOf(c), c.req.param('id'), c.req.param('aid'), parsed.data as never));
+  });
+  app.delete(`${base}/:id/automations/:aid`, async (c) => send(c, await service.automations.removeFor(principalOf(c), c.req.param('id'), c.req.param('aid'))));
+  app.post(`${base}/:id/automations/:aid/run`, async (c) => send(c, await service.automations.runFor(principalOf(c), c.req.param('id'), c.req.param('aid')), 202));
   app.get(`${base}/:id/work`, async (c) => send(c, await service.items.works(principalOf(c), c.req.param('id'))));
 }

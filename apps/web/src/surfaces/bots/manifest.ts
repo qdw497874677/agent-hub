@@ -16,6 +16,7 @@ export function parseBotsRoute(parts: readonly string[]): Route | null {
   if (botId === 'new') return { page: 'bot', botId: null, section: 'new' };
   if (parts[2] === 'c' && parts[3]) return { page: 'bot', botId, chatId: parts[3] };
   if (parts[2] === 'items') return { page: 'bot', botId, section: 'items' };
+  if (parts[2] === 'automations') return { page: 'bot', botId, section: 'automations' };
   if (parts[2] === 'settings') return { page: 'bot', botId, section: 'settings', settingsTab: BOT_SETTINGS_TABS.find((t) => t === parts[3]) ?? 'basic' };
   return { page: 'bot', botId };
 }
@@ -27,6 +28,7 @@ export function formatBotsRoute(route: Route): string | null {
   const base = `#/b/${encodeURIComponent(route.botId)}`;
   if (route.chatId) return `${base}/c/${encodeURIComponent(route.chatId)}`;
   if (route.section === 'items') return `${base}/items`;
+  if (route.section === 'automations') return `${base}/automations`;
   if (route.section === 'settings') return `${base}/settings/${route.settingsTab ?? 'basic'}`;
   return base;
 }

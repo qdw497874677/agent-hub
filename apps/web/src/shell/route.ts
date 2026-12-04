@@ -43,7 +43,7 @@ export type Route =
   | { readonly page: 'admin'; readonly tab: AdminTab }
   | { readonly page: 'memory'; readonly scope: string | null }
   | { readonly page: 'bots'; readonly projectId: string | null; readonly memberId?: string; readonly section?: 'settings' | 'new' | 'work' }
-  | { readonly page: 'bot'; readonly botId: string | null; readonly chatId?: string; readonly section?: 'new' | 'settings' | 'items'; readonly settingsTab?: BotSettingsTab }
+  | { readonly page: 'bot'; readonly botId: string | null; readonly chatId?: string; readonly section?: 'new' | 'settings' | 'items' | 'automations'; readonly settingsTab?: BotSettingsTab }
   | { readonly page: 'bot-group'; readonly groupId: string | null }
   | { readonly page: 'messages'; readonly projectId: string | null; readonly groupId: string | null }
   | { readonly page: 'observe'; readonly source: string | null; readonly id: string | null }

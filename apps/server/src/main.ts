@@ -119,7 +119,7 @@ import { createWorkerEnroll } from './worker-enroll.ts';
 import { loadActor } from './role-session.ts';
 import { createBotConversationService } from './bot-conversation.ts';
 import { createBotWorkService } from './bot-work.ts';
-import { createSqliteBotWork, createSqliteModelFavorites, migrateBotsToV2 } from '@agent-hub/storage-sqlite';
+import { createSqliteBotWork, createSqliteModelFavorites, migrateAutomationsToV2, migrateBotsToV2 } from '@agent-hub/storage-sqlite';
 import { createBotsV2Service, type BotsV2Service } from './bots/service.ts';
 import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG, type BotToolsPort } from '@agent-hub/domain';
 import { createNpmResolver } from './components.ts';
@@ -229,6 +229,8 @@ const botsV2Enabled = readEnv(BOTS_V2_FLAG) === '1';
 if (botsV2Enabled) {
   const migrated = migrateBotsToV2(store.db, Date.now());
   if (migrated.profiles > 0 || migrated.backedUp) console.log(`Bot v2 迁移：备份 ${migrated.backedUp ? '已做' : '已存在'}，补了 ${migrated.profiles} 个档案，${migrated.chats} 条旧私聊转成只读历史`);
+  const automations = migrateAutomationsToV2(store.db, Date.now());
+  if (automations.migrated > 0) console.log(`Bot v2 迁移：${automations.migrated} 个旧触发转成 Bot 自动化（已暂停，确认后再启用）`);
 }
 let botsV2: BotsV2Service | null = null;
 const modelResumes = createSqliteModelResumes(store.db);
@@ -594,7 +596,11 @@ const {
   messageBus, groupChat, inbox, releaseDelivery, persistentAgents, botOfSession, subjectOf,
   githubClient, teamTokenOf, githubReposFor, pullRequestRepo, gitHostTokens, feishuReplies, fakeReplies,
   connectorHub, taskProgress, dispatcher, enqueueDispatch
-} = wireConnectors({ deps, store, log, readEnv, secretKey, sessionLane, schedules });
+} = wireConnectors({ deps, store, log, readEnv, secretKey, sessionLane, schedules, botAutomations: {
+  // botsV2 在后面才建：这里延迟取。flag 关时恒为 null，全走旧路径。
+  spawn: async (bindingId) => botsV2 ? botsV2.automations.spawn(bindingId) : null,
+  deliver: async (sessionId, text, author) => botsV2 ? botsV2.automations.deliver(sessionId, text, author) : null
+} });
 const contextService = createContextService({ projects: deps.projects, tasks: deps.tasks, sessions: deps.sessions, workspaces: deps.workspaces, workspaceGroups: store.workspaceGroups, access: deps.access, now: () => Date.now(), contextSettings: store.contextSettings, audit: store.audit, gateway: deps.gateway,
   // 角色层（ADR 0020 §8）：派生出来的角色会话 → 角色；否则群里的成员 → 角色
   roleOf: async (sessionId) => (await store.messages.spawnOf(sessionId as SessionId))?.role ?? (await store.groups.memberOfSession(sessionId as SessionId))?.role ?? null,
@@ -1687,7 +1693,9 @@ const botDeps = {
   detach: (actor: Parameters<typeof groupChat.detachAgent>[0], projectId: Parameters<typeof groupChat.detachAgent>[1], name: string) => groupChat.detachAgent(actor, projectId, name)
 };
 if (botsV2Enabled) {
-  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db) });
+  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub });
+  // P4：一次性提醒到点就跑，跑完的删掉。
+  schedules.every(5_000, () => void botsV2?.automations.onceTick().catch((error: unknown) => log(`Bot 一次性提醒失败：${String(error)}`)));
   // P2：worker 回合结束 → 报告回到派活的 chat。
   const v2 = botsV2;
   hub.stream.subscribe((frame) => {

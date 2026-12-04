@@ -25,7 +25,7 @@ import {
   type Deps,
   type ProjectId,
   type SessionId,
-  type Session,
+  type Session, type Result, type DomainError,
   type Subject,
   type TaskId,
 } from '@agent-hub/domain';
@@ -47,6 +47,11 @@ export interface ConnectorWiringInput {
   readonly secretKey: Buffer;
   readonly sessionLane: ReturnType<typeof createSessionLane>;
   readonly schedules: Schedules;
+  /** Bot v2 自动化（ADR 0040 §9）：带 bot_id 的绑定由 Bot 开会话、经 Bot 受理投递。不是 Bot 的返回 null，走旧路径。 */
+  readonly botAutomations?: {
+    spawn(bindingId: string): Promise<Result<Session, DomainError> | null>;
+    deliver(sessionId: string, text: string, author: { id: string; name: string; via: string }): Promise<Result<unknown, DomainError> | null>;
+  };
 }
 
 export interface ConnectorWiring {
@@ -264,6 +269,8 @@ export function wireConnectors(input: ConnectorWiringInput): ConnectorWiring {
     sources: [...(fakeChannel ? [fakeChannel.source] : []), createTimerSource(), githubSource, ...(feishuSource ? [feishuSource] : [])],
     agentExists: async (projectId, name) => (await messageBus.config(projectId)).roles.some((r) => r.name === name),
     spawn: async ({ bindingId, connector, projectId, agentName, ownerId, title }) => {
+      const bot = await input.botAutomations?.spawn(bindingId);
+      if (bot) return bot;
       const role = (await messageBus.config(projectId)).roles.find((r) => r.name === agentName);
       if (!role) return err(notFound(`bot @${agentName} 已不存在`));
       const actor = await loadActor(store.users, store.access, ownerId, 'agent-connector');
@@ -281,7 +288,7 @@ export function wireConnectors(input: ConnectorWiringInput): ConnectorWiring {
     },
     // 占用判断统一走收件箱：新增通道只要注册一个 InboxSource，不必再维护第二份旗标。
     busy: (sessionId) => inbox.occupied(asSessionId(sessionId)),
-    deliver: (sessionId, text, author) => promptSessionUseCase(deps, { sessionId, text, author }),
+    deliver: async (sessionId, text, author) => (await input.botAutomations?.deliver(sessionId, text, author)) ?? promptSessionUseCase(deps, { sessionId, text, author }),
     // #219 C3：外部消息可以直接以群为目标。落帖走群聊用例（外部作者 + 创建者身份派生会话）。
     outbox: store.outbox,
     groupOf: async (groupId) => {

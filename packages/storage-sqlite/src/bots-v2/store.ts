@@ -10,6 +10,7 @@ import { admittedPrompt } from '../admitted-prompt.ts';
 import { BOTS_V2_SCHEMA } from './schema.ts';
 import { createBotItemsStore } from './items.ts';
 import { createBotGroupsStore } from './groups.ts';
+import { createBotAutomationsStore } from './automations.ts';
 
 type Row = Record<string, unknown>;
 const s = (v: unknown) => (v === null || v === undefined ? null : String(v));
@@ -151,6 +152,8 @@ export function createBotsV2Store(db: DatabaseSync, saveSession: (s: Session) =>
     items: createBotItemsStore(db),
     /** P3：群。 */
     groups: createBotGroupsStore(db),
+    /** P4：自动化（connector_binding 上补的列）。 */
+    automations: createBotAutomationsStore(db),
     db
   };
 }
