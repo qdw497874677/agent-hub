@@ -9,11 +9,12 @@ import { FAKE_AGENT_ID } from './fake-worker.ts';
 import { TEST_EMAIL } from './login.ts';
 import { openDevelopmentServices } from './service-workbench.ts';
 import { draftText, expectDraft } from './composer-draft.ts';
+import { developmentBrowserProxy } from './development-browser-proxy.ts';
 
 type Group = { workspaceId: string | null; services: { id: string | null; port: number; openable: boolean }[] };
 type Detail = { state: string; groups: Group[] };
 
-async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBrowser: false | 'bundled' | 'disabled' | 'missing' = false) {
+async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBrowser: false | 'bundled' | 'disabled' | 'missing' | 'remote' = false) {
   const root = mkdtempSync(join(tmpdir(), 'development-services-'));
   const home = join(root, 'home');
   mkdirSync(home);
@@ -21,15 +22,19 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBro
   const legacyPort = await reservePort();
   let developmentPort = await reservePort();
   while (developmentPort === legacyPort || developmentPort === port) developmentPort = await reservePort();
-  const origin = `http://127.0.0.1:${port}`;
+  const directOrigin = `http://127.0.0.1:${port}`;
+  const remote = embeddedBrowser === 'remote';
+  const proxy = remote ? await developmentBrowserProxy(root, port, await reservePort()) : undefined;
+  const origin = proxy?.origin ?? directOrigin;
   const log = join(root, 'hub.log');
   const account = join(root, 'account');
   const children: ChildProcess[] = [];
-  const hub = spawnHub(process.execPath, ['apps/server/src/main.ts'], { logFile: log, env: {
+  const hubEnv: NodeJS.ProcessEnv = {
     PATH: process.env.PATH, HOME: home, TMPDIR: root, HUB_HOST: '127.0.0.1', HUB_PORT: String(port),
     HUB_PUBLIC_URL: origin, HUB_DATA_DIR: join(root, 'data'), HUB_TEST_ACCOUNT_FILE: account,
-    HUB_SPAWN_WORKER: embeddedBrowser ? '1' : '0', HUB_PREVIEW_PORTS: String(legacyPort), HUB_PREVIEW_AUTO: '0',
-    ...(embeddedBrowser ? {
+    HUB_SPAWN_WORKER: embeddedBrowser && !remote ? '1' : '0', HUB_PREVIEW_PORTS: String(legacyPort), HUB_PREVIEW_AUTO: '0',
+    ...(proxy ? { HUB_DEVELOPMENT_BROWSER_ORIGIN: proxy.origin, HUB_DEVELOPMENT_BROWSER_PROXY_PROOF: proxy.proof } : {}),
+    ...(embeddedBrowser && !remote ? {
       ...(embeddedBrowser === 'missing' ? { HUB_T3_BROWSER_BUILD_DIR: join(root, 'no-such-installation'), HUB_T3_BROWSER_MANIFEST_SHA256: '0'.repeat(64) } : {}),
       ...(embeddedBrowser === 'disabled' ? { HUB_T3_BROWSER: '0' } : {}),
       WORKER_ID: 'fixture-embedded-browser', WORKER_ROOTS: root, WORKER_MODEL_CHECK: '0',
@@ -37,7 +42,9 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBro
       ACP_AGENTS: JSON.stringify([{ id: FAKE_AGENT_ID, label: '假 ACP', command: process.execPath, args: [resolve('packages/adapters/acp/test-fixtures/fake-agent.mjs')], listModelsArgs: [resolve('packages/adapters/acp/test-fixtures/fake-agent.mjs'), '--models'] }]),
     } : {}),
     ...(enabled ? { HUB_DEVELOPMENT_PREVIEW_PORTS: String(developmentPort) } : {})
-  } });
+  };
+  const startHub = () => spawnHub(process.execPath, ['apps/server/src/main.ts'], { logFile: log, env: hubEnv });
+  let hub = startHub();
   const api = async <T>(pathname: string, options: { method?: string; data?: unknown; status?: number } = {}) => {
     const csrf = (await page.context().cookies(origin)).find((cookie) => cookie.name === 'hub_csrf')?.value ?? '';
     const response = await page.request.fetch(`${origin}${pathname}`, { method: options.method ?? 'GET', headers: { origin, 'x-hub-csrf': csrf }, ...(options.data === undefined ? {} : { data: options.data }) });
@@ -47,6 +54,7 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBro
   const cleanup = async () => {
     for (const child of children.reverse()) await stop(child);
     await stop(hub);
+    await proxy?.close();
     if (info.status !== info.expectedStatus) {
       await info.attach('development-services-hub.log', { body: readHubLog(log), contentType: 'text/plain' });
       for (const name of ['worker-a.log', 'worker-b.log']) await info.attach(name, { body: readHubLog(join(root, name)), contentType: 'text/plain' });
@@ -54,11 +62,12 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBro
     rmSync(root, { recursive: true, force: true });
   };
   try {
-    await expect.poll(async () => (await fetch(`${origin}/api/health`).catch(() => null))?.status ?? hub.exitCode).toBe(200);
+    await expect.poll(async () => (await fetch(`${directOrigin}/api/health`).catch(() => null))?.status ?? hub.exitCode).toBe(200);
     await api('/api/auth/login', { method: 'POST', data: { email: TEST_EMAIL, password: readFileSync(account, 'utf8').trim() } });
+    const user = (await api<{ user: { id: string } }>('/api/auth/state')).user;
     async function worker(name: string) {
       const { code } = await api<{ code: string }>('/api/workers/pairing', { method: 'POST', data: {} });
-      const hubUrl = `${origin.replace(/^http/, 'ws')}/worker`;
+      const hubUrl = `${directOrigin.replace(/^http/, 'ws')}/worker`;
       const label = `fixture-${name}`;
       const enrolled = spawnSync(process.execPath, ['apps/worker/src/enroll.ts'], { env: { PATH: e2eWorkerPath(), HUB_URL: hubUrl, HUB_PAIR: code, WORKER_LABEL: label }, encoding: 'utf8' });
       if (enrolled.status !== 0) throw new Error(`enroll ${name}: ${enrolled.stderr || enrolled.stdout}`);
@@ -66,8 +75,10 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBro
       if (!id || !credential) throw new Error(`enroll ${name}: missing id or credential`);
       const state = join(root, `worker-${name}`);
       mkdirSync(state);
+      const workerUrl = proxy ? `${proxy.origin.replace(/^https/, 'wss')}/worker` : hubUrl;
       const child = spawnHub(process.execPath, ['apps/worker/src/main.ts'], { logFile: join(root, `worker-${name}.log`), env: {
-        PATH: e2eWorkerPath(), HOME: state, HUB_URL: hubUrl, HUB_WORKER_CREDENTIAL: credential,
+        PATH: e2eWorkerPath(), HOME: state, HUB_URL: workerUrl, HUB_WORKER_CREDENTIAL: credential,
+        ...(proxy ? { NODE_EXTRA_CA_CERTS: proxy.cert } : {}),
         WORKER_ID: id, WORKER_ORIGIN: 'remote', WORKER_LABEL: label, WORKER_ROOTS: root,
         WORKER_STATE_DIR: state, WORKER_RUNTIMES_DIR: join(state, 'runtimes'), WORKER_MODEL_CHECK: '0',
         ACP_AGENTS: JSON.stringify([{ id: FAKE_AGENT_ID, label: '假 ACP', command: process.execPath, args: [resolve('packages/adapters/acp/test-fixtures/fake-agent.mjs')], listModelsArgs: [resolve('packages/adapters/acp/test-fixtures/fake-agent.mjs'), '--models'] }])
@@ -76,9 +87,22 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBro
       await expect.poll(async () => (await api<Array<{ workerId?: string; id?: string; state: string }>>('/api/workers')).find((w) => (w.workerId ?? w.id) === id)?.state, { message: `worker ${name} online: ${readHubLog(join(root, `worker-${name}.log`))}` }).toBe('online');
       return id;
     }
-    const a = embeddedBrowser ? 'fixture-embedded-browser' : await worker('a');
-    if (embeddedBrowser) await expect.poll(async () => (await api<Array<{ workerId: string; state: string }>>('/api/workers')).find((w) => w.workerId === a)?.state).toBe('online');
+    const a = embeddedBrowser && !remote ? 'fixture-embedded-browser' : await worker('a');
+    if (embeddedBrowser && !remote) await expect.poll(async () => (await api<Array<{ workerId: string; state: string }>>('/api/workers')).find((w) => w.workerId === a)?.state).toBe('online');
     const b = await worker('b');
+    if (remote) {
+      expect(user.id).toBeTruthy();
+      expect(a).not.toBe(b);
+      await stop(hub);
+      hubEnv.HUB_DEVELOPMENT_BROWSER_GRANTS = JSON.stringify([{ userId: user.id, workerId: a }]);
+      hub = startHub();
+      await expect.poll(async () => (await fetch(`${directOrigin}/api/health`).catch(() => null))?.status ?? hub.exitCode).toBe(200);
+      // The trusted browser-login proof is signed with this Hub process's key.
+      await api('/api/auth/login', { method: 'POST', data: { email: TEST_EMAIL, password: readFileSync(account, 'utf8').trim() } });
+      await expect.poll(async () => (await api<Array<{ workerId: string; state: string }>>('/api/workers')).find(w => w.workerId === a)?.state).toBe('online');
+      await expect.poll(async () => (await api<Array<{ workerId: string; state: string }>>('/api/workers')).find(w => w.workerId === b)?.state).toBe('online');
+      expect(proxy!.upgrades('/worker')).toBeGreaterThanOrEqual(2);
+    }
     const project = await api<{ id: string }>('/api/projects', { method: 'POST', status: 201, data: { name: '开发服务测试' } });
     const workspace = async (workerId: string, path: string) => api<{ id: string }>(`/api/projects/${project.id}/workspaces`, { method: 'POST', status: 201, data: { kind: 'long_lived', mode: 'link', workerId, path } });
     const pathA = join(root, 'current');
@@ -99,7 +123,7 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBro
       await expect.poll(async () => (await fetch(`http://127.0.0.1:${listenPort}`).catch(() => null))?.status ?? child.exitCode).toBe(200);
       return { port: listenPort, stop: () => stop(child) };
     }
-    return { root, origin, api, a, b, project, session, current, nested, other, pathA, pathNested, pathB, listener, children, cleanup };
+    return { root, origin, api, a, b, project, session, current, nested, other, pathA, pathNested, pathB, listener, children, proxy, cleanup };
   } catch (error) {
     const logs = `Hub: ${readHubLog(log)}\nWorker a: ${readHubLog(join(root, 'worker-a.log'))}\nWorker b: ${readHubLog(join(root, 'worker-b.log'))}`;
     await cleanup();
@@ -109,18 +133,20 @@ async function fixture(page: Page, info: TestInfo, enabled: boolean, embeddedBro
 
 // No production browser installation or external site is used. The opt-in gate requires
 // the pinned Linux build; if requested but unavailable, absence of a real frame FAILS.
-for (const width of [390, 1280]) {
-  test.describe(`Worker 真实浏览器 ${width}px`, () => {
+for (const mode of ['bundled', 'remote'] as const) for (const width of [390, 1280]) {
+  test.describe(`Worker 真实浏览器 ${mode} ${width}px`, () => {
     test.use({ viewport: { width, height: 844 }, hasTouch: width === 390, isMobile: width === 390 });
+    if (mode === 'remote') test.use({ ignoreHTTPSErrors: true });
     test('从聊天本机链接打开原版画面 → 人工点击 → 开发服务回执 → 返回会话', async ({ page }, info) => {
       test.skip(process.platform !== 'linux' || process.getuid?.() === 0 || !existsSync('/usr/bin/chromium') || !existsSync('/usr/bin/bwrap'), '需要带 Chromium 和 bwrap 的非 root Linux 测试机');
       test.setTimeout(120_000);
-      const world = await fixture(page, info, false, 'bundled');
+      const world = await fixture(page, info, false, mode);
       try {
         const servicePort = await reservePort();
         const mark = join(world.root, 'clicked');
         const typed = join(world.root, 'typed');
-        const html = `<!doctype html><meta name="viewport" content="width=device-width"><style>*{margin:0}button{width:100vw;height:100vh;background:#24885c;color:white;font:24px sans-serif}input{position:absolute;left:10px;bottom:10px}</style>
+        const wrongTarget = join(world.root, 'wrong-target');
+        const html = `<!doctype html><meta name="viewport" content="width=device-width"><style>*{margin:0}button{width:100vw;height:100vh;background:#24885c;color:white;font:24px sans-serif}input{position:absolute;left:10%;top:40%;width:80%;height:20%;box-sizing:border-box;font:24px sans-serif}</style>
           <button>测试服务</button><input hidden aria-label="输入测试" placeholder="输入测试"><script>
           const btn=document.querySelector('button'), field=document.querySelector('input');
           btn.onclick=()=>{if(btn.disabled)return;btn.disabled=true;fetch('/clicked',{method:'POST'});btn.style.background='#814ab5';btn.textContent='已点击';field.hidden=false;field.focus()};
@@ -136,6 +162,17 @@ for (const width of [390, 1280]) {
             }else{res.writeHead(200,{'Content-Type':'text/html;charset=utf-8'});res.end(${JSON.stringify(html)})}
           }).listen(${servicePort},'127.0.0.1');`], { cwd: world.pathA, logFile: join(world.root, 'embedded-service.log') });
         world.children.push(service);
+        const otherPort = await reservePort();
+        if (mode === 'remote') {
+          const otherService = spawnHub(process.execPath, ['-e', `require('node:http').createServer((req,res)=>{require('node:fs').appendFileSync(${JSON.stringify(wrongTarget)}, req.method+' '+req.url+'\\n');res.end('wrong target')}).listen(${otherPort},'127.0.0.1')`], { cwd: world.pathB, logFile: join(world.root, 'other-browser-service.log') });
+          world.children.push(otherService);
+          await expect.poll(async () => (await world.api<Detail>(`/api/development-services/workers/${world.b}`)).groups.find(g => g.workspaceId === world.other.id)?.services.some(s => s.port === otherPort && s.id)).toBe(true);
+          const otherId = (await world.api<Detail>(`/api/development-services/workers/${world.b}`)).groups.find(g => g.workspaceId === world.other.id)!.services.find(s => s.port === otherPort)!.id!;
+          const ungranted = await world.api<{ service: { workerId: string; browserAvailable?: boolean } }>(`/api/development-services/services/${encodeURIComponent(otherId)}`);
+          expect(ungranted.service.workerId).toBe(world.b);
+          expect(ungranted.service.browserAvailable).not.toBe(true);
+          expect(existsSync(wrongTarget)).toBe(false);
+        }
         await page.goto(`${world.origin}/#/p/${world.project.id}/focus/${world.session.id}`);
         const composer = page.getByRole('textbox', { name: '发送消息' });
         const sibling = await world.listener(world.pathNested, '其他工作目录的服务');
@@ -159,6 +196,10 @@ for (const width of [390, 1280]) {
         const selected = (await world.api<Detail>(`/api/development-services/workers/${world.a}`)).groups
           .find((g) => g.workspaceId === world.current.id)?.services.find((s) => s.port === servicePort);
         expect(selected?.id).toBeTruthy();
+        if (mode === 'remote') {
+          const selectedService = await world.api<{ service: { workerId: string; workspaceId: string; openable: boolean } }>(`/api/development-services/services/${encodeURIComponent(selected!.id!)}`);
+          expect(selectedService.service).toMatchObject({ workerId: world.a, workspaceId: world.current.id, openable: false });
+        }
         await expect.poll(async () => (await world.api<{ service: { browserAvailable?: true } }>(
           `/api/development-services/services/${encodeURIComponent(selected!.id!)}`,
         )).service.browserAvailable === true, { timeout: 40_000, message: '真实 Worker 必须为该已登记服务报告浏览器可用' }).toBe(true);
@@ -175,21 +216,56 @@ for (const width of [390, 1280]) {
         const viewer = page.getByTestId('workspace-browser-viewer');
         await expect(viewer.getByRole('status').filter({ hasText: /^页面已连接$/ })).toBeVisible({ timeout: 30_000 });
         const canvas = viewer.locator('canvas').first();
+        const keyboard = viewer.getByRole('textbox', { name: '浏览器页面' });
+        const expectControl = async () => {
+          await expect(viewer.getByRole('status').filter({ hasText: /^你正在控制$/ })).toBeVisible();
+          await expect(keyboard).toBeEnabled();
+        };
         const center = () => canvas.evaluate((c: HTMLCanvasElement) => Array.from(c.getContext('2d')!.getImageData(Math.floor(c.width / 4), Math.floor(c.height / 4), 1, 1).data).slice(0, 3));
         await expect.poll(async () => { const [, green, blue] = await center(); return green! > blue! + 20; }).toBe(true);
         expect(existsSync(mark)).toBe(false);
+        await expectControl();
         if (width === 390) await canvas.tap(); else await canvas.click();
         await expect.poll(() => existsSync(mark) && readFileSync(mark, 'utf8')).toBe('1');
         await expect.poll(async () => { const [, green, blue] = await center(); return blue! > green! + 40; }).toBe(true);
-        if (width === 1280) {
-          const box = await canvas.boundingBox(); expect(box).toBeTruthy();
-          await page.mouse.move(box!.x + box!.width * 0.72, box!.y + box!.height * 0.62, { steps: 24 });
+        const focusField = async () => {
+          // The input occupies the center of the real target page after the
+          // button click. A touch must probe an editable point to focus the
+          // viewer's keyboard bridge; focusing that bridge directly is not a tap.
+          if (width === 390) await canvas.tap(); else await canvas.click();
+          await expect(keyboard).toBeFocused();
+        };
+        if (width === 1280 || mode === 'remote') {
+          await focusField();
           await page.keyboard.type('workbench123', { delay: 35 });
           await page.keyboard.press('Enter');
           await expect.poll(() => existsSync(typed) && readFileSync(typed, 'utf8')).toBe('workbench123\n');
         }
         expect(streamConnections).toBe(1);
         expect(creates).toBe(1);
+        if (mode === 'remote') {
+          expect(existsSync(wrongTarget)).toBe(false);
+          expect(world.proxy!.upgrades('/worker/browser-stream')).toBeGreaterThanOrEqual(1);
+          // Drop only the viewer transport, not the Worker or service. Input
+          // during the outage must never be replayed to this same live page.
+          world.proxy!.disconnectStreams();
+          await expect(viewer.getByRole('status').filter({ hasText: /^正在重新连接，等待新画面…$/ })).toBeVisible();
+          if (width === 390) await canvas.tap({ force: true }); else await canvas.click({ force: true });
+          await page.keyboard.type('must-not-replay');
+          await page.keyboard.press('Enter');
+          world.proxy!.allowStreams();
+          await expect(viewer.getByRole('status').filter({ hasText: /^页面已连接$/ })).toBeVisible({ timeout: 30_000 });
+          // A new acknowledged action fences any queued disconnected input.
+          await expectControl();
+          await focusField();
+          await page.keyboard.type('afterreconnect');
+          await page.keyboard.press('Enter');
+          await expect.poll(() => readFileSync(typed, 'utf8')).toBe('workbench123\nworkbench123afterreconnect\n');
+          expect(readFileSync(mark, 'utf8')).toBe('1');
+          expect(existsSync(wrongTarget)).toBe(false);
+          expect(creates).toBe(1);
+          expect(popups).toBe(0);
+        }
         await page.screenshot({ path: info.outputPath(`real-t3-viewer-${width}.png`) });
         const closed = page.waitForResponse((r) => r.request().method() === 'DELETE' && r.url().includes('/api/development-services/browser-tabs/') && r.status() === 204);
         await viewer.getByRole('button', { name: '返回来源' }).click(); await closed;

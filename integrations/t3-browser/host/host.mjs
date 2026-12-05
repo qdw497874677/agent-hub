@@ -28,6 +28,9 @@ const authenticated = value => {
   return token.length === candidate.length && timingSafeEqual(token, candidate);
 };
 const allowed = new Set(['mouse', 'wheel', 'key', 'text', 'resize', 'viewport', 'takeControl', 'releaseControl', 'selectMenu']);
+const inViewport = (x, y, viewport) => viewport !== null && Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0 && x < viewport.width && y < viewport.height;
+const probeInput = (value, viewport) => inViewport(value.x, value.y, viewport) ? { type: 'probe', x: value.x, y: value.y } : null;
+const probeOutput = (value, viewport) => inViewport(value.x, value.y, viewport) && typeof value.editable === 'boolean' ? { type: 'probe', x: value.x, y: value.y, editable: value.editable } : null;
 const safeInput = value => {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !allowed.has(value.type)) return false;
   // Do not allow browser or system clipboard shortcuts, including Shift+Insert.
@@ -73,6 +76,8 @@ await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       let inFlight = null;
       let pending = null;
       let closed = false;
+      // Accept probes only after receiving the actual browser layout viewport.
+      let viewport = null;
       const ack = frame => { if (frame) Effect.runFork(frame.ack); };
       const write = (data, binary = false) => {
         if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount + Buffer.byteLength(data) + 14 > MAX_BUFFER) { ws.terminate(); return false; }
@@ -87,6 +92,8 @@ await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
         if (message?.type === 'ack') {
           const previous = inFlight; inFlight = null; ack(previous);
           const next = pending; pending = null; if (next) sendFrame(next);
+        } else if (canOperate && message?.type === 'probe') {
+          const probe = probeInput(message, viewport); if (probe) Effect.runFork(viewer.input(probe));
         } else if (canOperate && safeInput(message)) Effect.runFork(viewer.input(message));
       };
       ws.on('message', onMessage);
@@ -97,7 +104,13 @@ await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
         const output = yield* Queue.take(viewer.output);
         if (output._tag === 'frame') { if (inFlight) { ack(pending); pending = output; } else sendFrame(output); }
         else if (output._tag === 'gone' || output._tag === 'reconnect') { ws.close(output._tag === 'gone' ? 1000 : 1012); break; }
-        else if (['viewport', 'control', 'selectMenu', 'selectMenuClosed', 'pointer'].includes(output._tag)) { const { _tag: type, ...data } = output; write(JSON.stringify({ type, ...data })); }
+        else if (output._tag === 'probe') {
+          const probe = probeOutput(output, viewport); if (probe) write(JSON.stringify(probe));
+        }
+        else if (['viewport', 'control', 'selectMenu', 'selectMenuClosed', 'pointer'].includes(output._tag)) {
+          if (output._tag === 'viewport') viewport = Number.isFinite(output.width) && Number.isFinite(output.height) && output.width > 0 && output.height > 0 && output.width <= 7680 && output.height <= 4320 ? { width: output.width, height: output.height } : null;
+          const { _tag: type, ...data } = output; write(JSON.stringify({ type, ...data }));
+        }
       }
     }));
     const fiber = Effect.runFork(run);
