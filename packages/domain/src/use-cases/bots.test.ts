@@ -6,10 +6,14 @@ import type { Principal, User } from '../account.ts';
 import { inMemoryDeps } from '../testing/in-memory.ts';
 import {
   createBotUseCase,
+  botGrantsUseCase,
+  grantBotUseCase,
   getBotUseCase,
   listBotsUseCase,
+  listTeamBotsUseCase,
   loadBotConfig,
   removeBotUseCase,
+  revokeBotUseCase,
   updateBotUseCase
 } from './bots.ts';
 
@@ -43,6 +47,47 @@ async function withProject() {
   await w.deps.projects.save(project.value);
   return { ...w, project: project.value };
 }
+
+test('团队 bot 管理：其他团队的 admin 和集群管理员不能仅凭角色跨团队操作', async (t) => {
+  const { deps, project } = await withProject();
+  const created = await createBotUseCase(deps, alice, project.id, { name: 'qa', agentId: 'pi' });
+  assert.ok(created.ok);
+  const outsider = { ...alice, user: { ...user, teamId: 'other', role: 'admin' } } as unknown as Principal;
+  const operator = { ...outsider, user: { ...outsider.user, clusterAdmin: true } } as Principal;
+  for (const [label, actor] of [['admin', outsider], ['cluster admin', operator]] as const) {
+    const operations = [
+      ['list', () => listTeamBotsUseCase(deps, actor, 'T')],
+      ['get', () => getBotUseCase(deps, actor, created.value.id)],
+      ['grants', () => botGrantsUseCase(deps, actor, created.value.id)],
+      ['update', () => updateBotUseCase(deps, actor, created.value.id, { description: 'unauthorized' })],
+      ['remove', () => removeBotUseCase(deps, actor, created.value.id)]
+    ] as const;
+    for (const [operation, run] of operations) {
+      await t.test(`${label}: ${operation}`, async () => {
+        const result = await run();
+        assert.ok(!result.ok && result.error.code === 'forbidden');
+      });
+    }
+  }
+  assert.equal((await deps.bots.byId(created.value.id))?.description, '');
+  assert.equal((await deps.bots.grantsOf(created.value.id)).length, 1);
+});
+
+test('团队 bot 管理：同团队 admin 和成员仍可列出、读取、编辑和删除', async () => {
+  const { deps, project } = await withProject();
+  const admin = { ...alice, user: { ...user, role: 'admin' } } as Principal;
+  for (const [name, actor] of [['admin-bot', admin], ['member-bot', alice]] as const) {
+    const created = await createBotUseCase(deps, alice, project.id, { name, agentId: 'pi' });
+    assert.ok(created.ok);
+    const list = await listTeamBotsUseCase(deps, actor, 'T');
+    assert.ok(list.ok && list.value.some((bot) => bot.id === created.value.id));
+    assert.ok((await getBotUseCase(deps, actor, created.value.id)).ok);
+    const grants = await botGrantsUseCase(deps, actor, created.value.id);
+    assert.ok(grants.ok && grants.value.length === 1);
+    assert.ok((await updateBotUseCase(deps, actor, created.value.id, { description: 'updated' })).ok);
+    assert.ok((await removeBotUseCase(deps, actor, created.value.id)).ok);
+  }
+});
 
 test('bot 用例：创建、查重、按项目列、按 id 取', async () => {
   const { deps, project } = await withProject();
@@ -231,6 +276,88 @@ test('bots 表为空时回落到旧 roles JSON（只读、不写回）', async (
 
   // 回落是只读的：表里仍然没有
   assert.deepEqual(await deps.bots.listForProject(w.project.id), []);
+});
+
+test('旧 bot 按 id 读取及未授权操作不补写；获准编辑后保留旧项目授权', async () => {
+  const w = await withProject();
+  const role = { name: 'reviewer', description: 'old', ref: { runtime: 'pi', model: '', options: {} }, reuse: 'sticky' as const };
+  const legacy: MessagingConfig = { projectId: w.project.id, roles: [role] as never, limits: {}, updatedAt: 42 };
+  const deps = {
+    ...w.deps,
+    messages: { config: async (projectId: string) => projectId === w.project.id ? legacy : null },
+    policy: { context: async () => ({ hubTeamId: 'T', settings: { membersCanAddMachines: true } }), worker: async () => ({ teamId: 'T' }) }
+  };
+  const id = botIdFrom(`${w.project.id}\0reviewer`);
+  const outsider = { ...alice, user: { ...user, teamId: 'other', role: 'admin' } } as unknown as Principal;
+  assert.ok(!(await getBotUseCase(deps, outsider, id)).ok);
+  assert.ok(!(await botGrantsUseCase(deps, outsider, id)).ok);
+  assert.ok(!(await updateBotUseCase(deps, outsider, id, { description: 'bad' })).ok);
+  assert.ok(!(await removeBotUseCase(deps, outsider, id)).ok);
+  assert.ok(!(await grantBotUseCase(deps, outsider, id, w.project.id)).ok);
+  assert.ok(!(await revokeBotUseCase(deps, outsider, id, w.project.id)).ok);
+  assert.equal(await deps.bots.byId(id), null);
+  assert.deepEqual(await deps.bots.grantsOf(id), []);
+  assert.ok((await getBotUseCase(deps, alice, id)).ok);
+  assert.ok((await botGrantsUseCase(deps, alice, id)).ok);
+  assert.equal(await deps.bots.byId(id), null);
+  assert.deepEqual(await deps.bots.grantsOf(id), []);
+  const edited = await updateBotUseCase(deps, alice, id, { description: 'new' });
+  assert.ok(edited.ok);
+  assert.equal((await deps.bots.byId(id))?.description, 'new');
+  assert.deepEqual((await deps.bots.grantsOf(id)).map((g) => g.projectId), [w.project.id]);
+});
+
+test('撤销只清理确属该项目的授权，不影响跨团队或未授权项目的同名引用', async () => {
+  const w = await withProject();
+  const otherTeam = createProject({ name: 'other team', now: 2, teamId: 'other', createdBy: 'u1' });
+  const ungranted = createProject({ name: 'ungranted', now: 3, teamId: 'T', createdBy: 'u1' });
+  assert.ok(otherTeam.ok && ungranted.ok);
+  await w.deps.projects.save(otherTeam.value);
+  await w.deps.projects.save(ungranted.value);
+  const bot = await createBotUseCase(w.deps, alice, w.project.id, { name: 'qa', agentId: 'pi' });
+  assert.ok(bot.ok);
+  const effects: string[] = [];
+  const deps = {
+    ...w.deps,
+    detach: async () => { effects.push('detach'); },
+    connectors: { bindingsOf: async () => { effects.push('bindingsOf'); return []; }, deleteBinding: async () => { effects.push('deleteBinding'); } },
+    contextSettings: { set: async () => { effects.push('set'); } }
+  };
+  assert.ok(!(await revokeBotUseCase(deps, alice, bot.value.id, otherTeam.value.id)).ok);
+  await revokeBotUseCase(deps, alice, bot.value.id, ungranted.value.id);
+  assert.deepEqual(effects, []);
+  assert.deepEqual((await deps.bots.grantsOf(bot.value.id)).map((g) => g.projectId), [w.project.id]);
+  assert.ok((await revokeBotUseCase(deps, alice, bot.value.id, w.project.id)).ok);
+  assert.deepEqual(effects, ['detach', 'bindingsOf', 'set', 'set']);
+});
+
+test('旧 bot 可授权新项目、撤销旧授权或删除，补写仅发生在获准写操作', async (t) => {
+  for (const operation of ['grant', 'revoke', 'remove'] as const) {
+    await t.test(operation, async () => {
+      const w = await withProject();
+      const role = { name: 'reviewer', description: 'old', ref: { runtime: 'pi', model: '', options: {} }, reuse: 'sticky' as const };
+      const legacy: MessagingConfig = { projectId: w.project.id, roles: [role] as never, limits: {}, updatedAt: 42 };
+      const deps = { ...w.deps, messages: { config: async (projectId: string) => projectId === w.project.id ? legacy : null } };
+      const other = createProject({ name: 'other', now: 2, teamId: 'T', createdBy: 'u1' });
+      assert.ok(other.ok);
+      await deps.projects.save(other.value);
+      const id = botIdFrom(`${w.project.id}\0reviewer`);
+      if (operation === 'grant') {
+        assert.ok((await grantBotUseCase(deps, alice, id, other.value.id)).ok);
+        assert.deepEqual(new Set((await deps.bots.grantsOf(id)).map((g) => g.projectId)), new Set([w.project.id, other.value.id]));
+      } else if (operation === 'revoke') {
+        const detached: string[] = [];
+        assert.ok((await revokeBotUseCase({ ...deps, detach: async (_actor, projectId) => { detached.push(projectId); } }, alice, id, w.project.id)).ok);
+        assert.ok(await deps.bots.byId(id));
+        assert.deepEqual(await deps.bots.grantsOf(id), []);
+        assert.deepEqual(detached, [w.project.id]);
+      } else {
+        assert.ok((await removeBotUseCase(deps, alice, id)).ok);
+        assert.equal(await deps.bots.byId(id), null);
+        assert.deepEqual(await deps.bots.grantsOf(id), []);
+      }
+    });
+  }
 });
 
 test('授权：可授到同团队的另一个项目；撤销后该项目列表不再有它，并把它从那个项目的群里移出', async () => {

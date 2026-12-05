@@ -195,44 +195,43 @@ export async function createBotUseCase(deps: BotsDeps, actor: Principal | null, 
 
 /**
  * 按 id 找 bot。bots 表里没有时，在旧 roles JSON 的回落里按确定的 id 找，
- * 找到就顺手把该项目旧 bot 补写进表（迁移前过渡；正式迁移后走不到这一步）。
+ * 查找保持只读；需要写入的操作在授权后才补写旧项目。
  */
-async function findBot(deps: BotsDeps, id: BotId): Promise<PersistentAgent | null> {
+async function findBot(deps: BotsDeps, id: BotId): Promise<{ bot: PersistentAgent; legacyProjectId?: ProjectId } | null> {
   const direct = await deps.bots.byId(id);
-  if (direct) return direct;
+  if (direct) return { bot: direct };
   for (const project of await deps.projects.list()) {
     const fallback = await legacyBots(deps, project.id);
-    if (!fallback.some((bot) => bot.id === id)) continue;
-    await adoptBots(deps, project.id);
-    const adopted = await deps.bots.byId(id);
-    return adopted ?? fallback.find((bot) => bot.id === id) ?? null;
+    const bot = fallback.find((candidate) => candidate.id === id);
+    if (bot) return { bot, legacyProjectId: project.id };
   }
   return null;
 }
 
 export async function getBotUseCase(deps: BotsDeps, actor: Principal | null, id: BotId): Promise<Result<PersistentAgent, DomainError>> {
-  const current = await findBot(deps, id);
-  if (!current) return err(notFound('没有这个 bot'));
+  const found = await findBot(deps, id);
+  if (!found) return err(notFound('没有这个 bot'));
+  const current = found.bot;
   const allowed = authorizeBot(actor, current);
   if (!allowed.ok) return allowed;
   return ok(current);
 }
 
 /**
- * bot 的团队级操作：同一个团队才能看 / 改 / 删；团队管理员也可以。
+ * bot 的团队级操作：同一个团队才能看 / 改 / 删，团队角色和集群管理员身份都不能跨团队。
  * 授权到项目另有 `project.share` 检查（见 `grantBotUseCase`）。
  */
 export function authorizeBot(actor: Principal | null, bot: PersistentAgent): Result<true, DomainError> {
   if (!actor) return err(forbidden('要以账号身份管理 bot'));
   const teamId = actor.user.teamId ?? '';
   if (teamId !== '' && teamId === bot.teamId) return ok(true);
-  if (actor.user.role === 'admin') return ok(true);
   return err(forbidden('这个 bot 属于别的团队'));
 }
 
 export async function updateBotUseCase(deps: BotsDeps, actor: Principal | null, id: BotId, patch: BotPatch): Promise<Result<PersistentAgent, DomainError>> {
-  const current = await findBot(deps, id);
-  if (!current) return err(notFound('没有这个 bot'));
+  const found = await findBot(deps, id);
+  if (!found) return err(notFound('没有这个 bot'));
+  const current = found.bot;
   const allowed = authorizeBot(actor, current);
   if (!allowed.ok) return allowed;
   if (patch.name !== undefined && patch.name.trim() !== current.name) return err(invalid('bot 的名字建好就不能改'));
@@ -253,9 +252,10 @@ export async function updateBotUseCase(deps: BotsDeps, actor: Principal | null, 
   // 启动选项的可调项只能从「这个 agent 在本团队已授权项目里跑过的会话」学到；
   // 还没授权到任何项目时无从校验，先放过（第一次进项目时再由会话握手校准）。
   const grants = await deps.bots.grantsOf(current.id);
-  const sample = grants[0]?.projectId;
+  const sample = grants[0]?.projectId ?? found.legacyProjectId;
   const specProblem = sample === undefined ? null : await refProblem(deps, sample, definition);
   if (specProblem) return err(invalid(`bot ${current.name} 的${specProblem}`));
+  if (found.legacyProjectId) await adoptBots(deps, found.legacyProjectId);
   const next: PersistentAgent = { ...current, ...definition, updatedAt: deps.now() };
   await deps.bots.save(next);
   return ok(next);
@@ -268,10 +268,12 @@ export async function removeBotUseCase(
   /** 迁移前的老 bot 可能一条授权都没有：由调用方给出它当前所在的项目，收尾才找得到引用。 */
   fallbackProjectId?: ProjectId
 ): Promise<Result<{ removed: true }, DomainError>> {
-  const current = await findBot(deps, id);
-  if (!current) return err(notFound('没有这个 bot'));
+  const found = await findBot(deps, id);
+  if (!found) return err(notFound('没有这个 bot'));
+  const current = found.bot;
   const allowed = authorizeBot(actor, current);
   if (!allowed.ok) return allowed;
+  if (found.legacyProjectId) await adoptBots(deps, found.legacyProjectId);
   const grants = await deps.bots.grantsOf(current.id);
   const projects = grants.length > 0 ? grants.map((grant) => grant.projectId) : fallbackProjectId ? [fallbackProjectId] : [];
   // 仓储同时移除团队 Bot 和授权；保留会话历史，群成员等引用另行收尾。
@@ -292,7 +294,7 @@ export async function removeBotUseCase(
 /** 团队里的全部 bot（管理页用）。 */
 export async function listTeamBotsUseCase(deps: BotsDeps, actor: Principal | null, teamId: string): Promise<Result<readonly PersistentAgent[], DomainError>> {
   if (!actor) return err(forbidden('要以账号身份查看 bot'));
-  if (actor.user.role !== 'admin' && (actor.user.teamId ?? '') !== teamId) return err(forbidden('只能查看本团队的 bot'));
+  if (!actor.user.teamId || actor.user.teamId !== teamId) return err(forbidden('只能查看本团队的 bot'));
   return ok(await deps.bots.listByTeam(teamId));
 }
 
@@ -307,8 +309,9 @@ export async function grantBotUseCase(
   projectId: ProjectId,
   workspaceId: string | null = null
 ): Promise<Result<PersistentAgentGrant, DomainError>> {
-  const bot = await findBot(deps, botId);
-  if (!bot) return err(notFound('没有这个 bot'));
+  const found = await findBot(deps, botId);
+  if (!found) return err(notFound('没有这个 bot'));
+  const bot = found.bot;
   const project = await authorize(deps, actor, projectId, 'project.share');
   if (!project.ok) return project;
   if ((project.value.teamId ?? 'team_legacy') !== bot.teamId) return err(invalid('bot 和项目不在同一个团队'));
@@ -316,6 +319,7 @@ export async function grantBotUseCase(
     const workspace = await deps.workspaces.byId(workspaceId as never);
     if (!workspace || workspace.projectId !== projectId) return err(invalid('这个工作空间不属于该项目'));
   }
+  if (found.legacyProjectId) await adoptBots(deps, found.legacyProjectId);
   const grant: PersistentAgentGrant = {
     botId: bot.id,
     projectId,
@@ -334,10 +338,15 @@ export async function revokeBotUseCase(
   botId: BotId,
   projectId: ProjectId
 ): Promise<Result<true, DomainError>> {
-  const bot = await findBot(deps, botId);
-  if (!bot) return err(notFound('没有这个 bot'));
+  const found = await findBot(deps, botId);
+  if (!found) return err(notFound('没有这个 bot'));
+  const bot = found.bot;
   const project = await authorize(deps, actor, projectId, 'project.share');
   if (!project.ok) return project;
+  if ((project.value.teamId ?? 'team_legacy') !== bot.teamId) return err(invalid('bot 和项目不在同一个团队'));
+  const exists = found.legacyProjectId === projectId || (await deps.bots.grantsOf(bot.id)).some((grant) => grant.projectId === projectId);
+  if (!exists) return ok(true);
+  if (found.legacyProjectId) await adoptBots(deps, found.legacyProjectId);
   await deps.bots.revoke(bot.id, projectId);
   // 撤销授权 = 这个 bot 不再属于该项目：从群里移出、停掉连接器、清掉项目内上下文。
   if (actor) await deps.detach?.(actor, projectId, bot.name);
@@ -351,8 +360,9 @@ export async function revokeBotUseCase(
 }
 
 export async function botGrantsUseCase(deps: BotsDeps, actor: Principal | null, botId: BotId): Promise<Result<readonly PersistentAgentGrant[], DomainError>> {
-  const bot = await findBot(deps, botId);
-  if (!bot) return err(notFound('没有这个 bot'));
+  const found = await findBot(deps, botId);
+  if (!found) return err(notFound('没有这个 bot'));
+  const bot = found.bot;
   const allowed = authorizeBot(actor, bot);
   if (!allowed.ok) return allowed;
   return ok(await deps.bots.grantsOf(bot.id));
