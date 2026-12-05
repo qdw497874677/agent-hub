@@ -25,7 +25,7 @@ import {
   type Deps,
   type ProjectId,
   type SessionId,
-  type Session, type Result, type DomainError,
+  type Session, type Result, type DomainError, type ConnectorBinding, type InboundEvent,
   type Subject,
   type TaskId,
 } from '@agent-hub/domain';
@@ -51,6 +51,8 @@ export interface ConnectorWiringInput {
   readonly botAutomations?: {
     spawn(bindingId: string): Promise<Result<Session, DomainError> | null>;
     deliver(sessionId: string, text: string, author: { id: string; name: string; via: string }): Promise<Result<unknown, DomainError> | null>;
+    /** P5：带 bot_id 的渠道绑定，外部消息由 Bot 接手（判名单、进线程 chat）。 */
+    route?(binding: ConnectorBinding, event: InboundEvent): Promise<boolean>;
   };
 }
 
@@ -74,6 +76,10 @@ export interface ConnectorWiring {
   readonly taskProgress: ReturnType<typeof createTaskProgress>;
   readonly dispatcher: ReturnType<typeof createDispatcher>;
   readonly enqueueDispatch: (request: AgentTaskRequest) => Promise<void>;
+  /** P5：Bot 渠道回复走各渠道的出站队列（fake / feishu）；没接的渠道返回 false。 */
+  readonly channelReply: (connector: string, input: { conversation: string; replyTo: string | null; body: string; outboxId: string }) => Promise<boolean>;
+  /** 假渠道（仅 HUB_FAKE_CHANNEL=1）：测试入口与已发记录。 */
+  readonly fake: { inbound(bindingId: string, event: InboundEvent): Promise<void>; sent(): readonly { targetId: string; body: string; externalMessageId: string }[] } | null;
 }
 
 export function createReleaseDelivery(
@@ -296,6 +302,7 @@ export function wireConnectors(input: ConnectorWiringInput): ConnectorWiring {
       return group ? { id: group.id, projectId: group.projectId } : null;
     },
     principalOf: (userId) => loadActor(store.users, store.access, userId, 'agent-connector-group'),
+    route: async (binding, event) => (await input.botAutomations?.route?.(binding, event)) ?? false,
     postExternal: async ({ groupId, author, text, externalId, actor }) => {
       const posted = await groupChat.postExternal({ groupId, author, text, externalId, actor });
       return posted.ok ? ok({ postId: posted.value.post.id }) : posted;
@@ -451,5 +458,17 @@ export function wireConnectors(input: ConnectorWiringInput): ConnectorWiring {
     })();
   });
 
-  return { messageBus, groupChat, inbox, releaseDelivery, persistentAgents, botOfSession, subjectOf, githubClient, teamTokenOf, githubReposFor, pullRequestRepo, gitHostTokens, feishuReplies, fakeReplies, connectorHub, taskProgress, dispatcher, enqueueDispatch };
+  const channelReply: ConnectorWiring['channelReply'] = async (connector, { conversation, replyTo, body, outboxId }) => {
+    if (connector === 'fake' && fakeOutboxPump) {
+      await fakeOutboxPump.enqueue({ target: { kind: 'external', id: `fake:${conversation}` }, body, author: { kind: 'agent', name: 'bot' }, origin: 'reply', replyToExternalId: replyTo, externalConversationId: conversation } as never);
+      return true;
+    }
+    if (connector === 'feishu' && feishuSink) {
+      await feishuSink.enqueueReply({ chatId: conversation, body, replyToExternalId: replyTo, outboxId });
+      return true;
+    }
+    return false;
+  };
+  const fake: ConnectorWiring['fake'] = fakeOutbound ? { inbound: (bindingId, event) => connectorHub.emit(bindingId, event), sent: () => fakeOutbound.sent() } : null;
+  return { messageBus, groupChat, inbox, releaseDelivery, persistentAgents, botOfSession, subjectOf, githubClient, teamTokenOf, githubReposFor, pullRequestRepo, gitHostTokens, feishuReplies, fakeReplies, connectorHub, taskProgress, dispatcher, enqueueDispatch, channelReply, fake };
 }

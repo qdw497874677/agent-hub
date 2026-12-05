@@ -5,7 +5,7 @@ import {
   grantBotUseCase, invalid, isBotDocPath, isUsable, looksSecret, MEMORY_PATH, MEMORY_SEED, newId, notFound, ok, prepareDerivedSession,
   privilegeTierFor, removeBotUseCase, setupNotReady, SOUL_PATH, usableByProject, withPreamble, BOT_DOC_MAX,
   type BotAsker, type BotAvatarColor, type BotChat, type BotPermissionMode, type BotProfile, type BotSettings, type BotToolsPort,
-  type BotTurn, type PreambleSource, type Deps, type DomainError, type Principal, type Result, type Session, type WorkerCommand, type BotsDeps
+  type BotTurn, type PreambleSource, type InboundEvent, type Deps, type DomainError, type Principal, type Result, type Session, type WorkerCommand, type BotsDeps
 } from '@agent-hub/domain';
 import { migrateBotsToV2, type SqliteStore } from '@agent-hub/storage-sqlite';
 import { loadActor } from '../role-session.ts';
@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { createBotItemsService, type BotsCore, type PendingRecords } from './items.ts';
 import { createBotGroupsService, type GroupsCore } from './groups.ts';
 import { createBotAutomationsService, type AutomationsHub } from './automations.ts';
+import { createBotChannelsService, type ChannelReply } from './channels.ts';
 
 type R<T> = Result<T, DomainError>;
 type Store = Pick<SqliteStore, 'botsV2' | 'users' | 'access' | 'bots' | 'connectors'>;
@@ -37,7 +38,7 @@ export interface PatchBotInput {
  * Bot v2 服务（ADR 0040）：建 / 改 / 删、SOUL 与记忆、谁能问、Home Chat 受理、投递闸门、bot 工具。
  * 唯一的写入口：Home Chat 不走通用 prompt 路由（botDirect.isBound 会拒）。
  */
-export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDeps, extras: { pending?: PendingRecords; home?: () => string; automationsHub?: () => AutomationsHub | null } = {}) {
+export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDeps, extras: { pending?: PendingRecords; home?: () => string; automationsHub?: () => (AutomationsHub & { sources(): { id: string; label?: string; kinds: readonly string[] }[] }) | null; channelReply?: ChannelReply; log?: (m: string) => void; fake?: { inbound(bindingId: string, event: InboundEvent): Promise<void>; sent(): readonly unknown[] } | null } = {}) {
   const v2 = store.botsV2;
   const now = () => deps.now();
   const actorFor = (userId: string) => loadActor(store.users, store.access, userId, 'bots-v2');
@@ -357,15 +358,21 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
     session: (id) => deps.sessions.byId(asSessionId(id)), preambleWith, withPreamble, postWith: (chat, input) => postToChat(chat, input)
   }, extras.automationsHub ?? (() => null));
   tools.automation = (op, args, sessionId) => automationsSvc.tool(op, args, sessionId);
+  const channelsSvc = createBotChannelsService(deps, store.connectors, v2.automations, v2.channels,
+    { ...groupsCore, managed: (a, id) => managed(a, id), chatByOrigin }, extras.automationsHub ?? (() => null), extras.channelReply ?? null, extras.log);
 
   return {
     tools,
     items: itemsSvc,
     groups: groupsSvc,
     automations: automationsSvc,
+    channels: channelsSvc,
+    /** 只在 HUB_FAKE_CHANNEL=1 时有：E2E 的假渠道入站与已发记录。 */
+    testFake: extras.fake ?? null,
     async onEnded(sessionId: string, seq: number, outcome: string, deliveryId?: string) {
       await itemsSvc.onEnded(sessionId, seq, outcome);
       await groupsSvc.onEnded(sessionId, seq, deliveryId);
+      await channelsSvc.onEnded(sessionId, seq, deliveryId);
     },
     async list(actor: Principal | null) {
       if (!actor || actor.via) return err(forbidden('要以账号身份使用 Bot'));
@@ -461,6 +468,7 @@ export function createBotsV2Service(deps: Inputs, store: Store, botDeps: BotsDep
       await v2.removeProfile(botId);
       itemsSvc.removeBot(botId);
       await automationsSvc.removeBot(botId);
+      channelsSvc.removeBot(botId);
       return ok({ removed: botId });
     },
     async doc(actor: Principal | null, botId: string, path: string) {

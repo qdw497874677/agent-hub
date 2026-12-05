@@ -22,20 +22,30 @@ const required: Record<string, string[]> = {
   agent_spawns: ['session_id'], session_provenance: ['session_id','actor_kind','actor_id','via','backfilled'],
   workspace_delegation: ['execution_session_id','account_id','coordinator_session_id','project_id','task_id']
 };
+// Bot v2 tables are optional on older databases, but a present incomplete table
+// must never be treated as if it contained no exclusion evidence.
+const optionalExclusions: Record<string, string[]> = {
+  bot_chats: ['session_id'], bot_work: ['session_id', 'task_id']
+};
 const schemaCache = new WeakMap<DatabaseSync, { version: number; ready: boolean }>();
 function schemaReady(db: DatabaseSync): boolean {
   const version = Number(db.prepare('PRAGMA main.schema_version').get()!.schema_version);
   const cached = schemaCache.get(db);
   if (cached?.version === version) return cached.ready;
-  const ready = Object.entries(required).every(([table, columns]) => {
+  const hasColumns = (table: string, columns: string[]) => {
     const actual = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map(r => r.name));
     return columns.every(c => actual.has(c));
-  });
+  };
+  const ready = Object.entries(required).every(([table, columns]) => hasColumns(table, columns)) &&
+    Object.entries(optionalExclusions).every(([table, columns]) => {
+      const object = db.prepare('SELECT type FROM sqlite_master WHERE name=? COLLATE NOCASE').get(table);
+      return !object || (object.type === 'table' && hasColumns(table, columns));
+    });
   schemaCache.set(db, { version, ready });
   return ready;
 }
 function tableExists(db: DatabaseSync, name: string): boolean {
-  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=? COLLATE NOCASE").get(name);
 }
 type Evidence = { projectId: string; ownerId: string; provenance: 'human-prompt' | 'coordinator' | 'human-delegation' };
 function evidence(db: DatabaseSync, id: string, indexed = false): Evidence | null {
@@ -53,11 +63,16 @@ function evidence(db: DatabaseSync, id: string, indexed = false): Evidence | nul
     'SELECT 1 FROM agent_task_request WHERE session_id=?', 'SELECT 1 FROM agent_spawns WHERE session_id=?',
     'SELECT 1 FROM task_dispatch WHERE session_id=?'
   ];
+  if (!indexed) {
+    if (tableExists(db, 'bot_chats')) excluded.push('SELECT 1 FROM bot_chats WHERE session_id=?');
+    if (tableExists(db, 'bot_work')) excluded.push('SELECT 1 FROM bot_work WHERE session_id=?');
+  }
   for (const sql of excluded) if (db.prepare(sql).get(id)) return null;
   if (s.task_id !== null) {
     if (typeof s.task_id !== 'string') return null;
     if (indexed ? db.prepare('SELECT 1 FROM temp.legacy_thread_excluded_task WHERE id=?').get(s.task_id)
-      : db.prepare('SELECT 1 FROM agent_task_request WHERE task_id=? UNION ALL SELECT 1 FROM task_dispatch WHERE task_id=?').get(s.task_id, s.task_id)) return null;
+      : db.prepare('SELECT 1 FROM agent_task_request WHERE task_id=? UNION ALL SELECT 1 FROM task_dispatch WHERE task_id=?').get(s.task_id, s.task_id) ||
+        (tableExists(db, 'bot_work') && db.prepare('SELECT 1 FROM bot_work WHERE task_id=?').get(s.task_id))) return null;
     const t = db.prepare('SELECT project_id FROM tasks WHERE id=?').get(s.task_id);
     if (!t || typeof t.project_id !== 'string' || !t.project_id || !db.prepare('SELECT 1 FROM projects WHERE id=? AND deleted_at IS NULL').get(t.project_id)) return null;
     if (s.origin_project_id !== null && s.origin_project_id !== t.project_id) return null;
@@ -170,6 +185,10 @@ export function migrateLegacyThreads(db: DatabaseSync, options: { apply: boolean
     INSERT OR IGNORE INTO legacy_thread_delegated SELECT session_id FROM agent_task_request WHERE session_id IS NOT NULL;
     INSERT OR IGNORE INTO legacy_thread_delegated SELECT s.id FROM sessions s JOIN legacy_thread_excluded_task t ON t.id=s.task_id;`);
   try {
+  if (tableExists(db, 'bot_chats')) db.exec('INSERT OR IGNORE INTO temp.legacy_thread_excluded SELECT session_id FROM bot_chats WHERE session_id IS NOT NULL');
+  if (tableExists(db, 'bot_work')) db.exec(`
+    INSERT OR IGNORE INTO temp.legacy_thread_excluded SELECT session_id FROM bot_work WHERE session_id IS NOT NULL;
+    INSERT OR IGNORE INTO temp.legacy_thread_excluded_task SELECT task_id FROM bot_work WHERE task_id IS NOT NULL;`);
   if (hasAlias) result.skipped.orphanAliases = Number(db.prepare('SELECT count(*) n FROM legacy_thread_alias a LEFT JOIN sessions s ON s.id=a.session_id WHERE s.id IS NULL').get()!.n);
   if (hasCursor && hasAlias) {
     const orphans = `FROM legacy_thread_cursor c LEFT JOIN journal j ON j.session_id=c.session_id AND j.seq=c.seq LEFT JOIN legacy_thread_alias a ON a.session_id=c.session_id WHERE j.session_id IS NULL OR a.session_id IS NULL`;

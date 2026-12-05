@@ -67,21 +67,24 @@ export function createBotAutomationsService(deps: { now(): number }, connectors:
       runs: runs.map((r) => ({ id: r.id, state: r.state, reason: r.reason, sessionId: r.sessionId, at: r.createdAt }))
     };
   }
+  // 同一张 connector_binding 里也有 P5 的渠道绑定（同样带 bot_id）；自动化只认定时器两种。
+  const isAutomation = (b: ConnectorBinding) => b.connector === 'timer' || b.connector === BOT_ONCE_CONNECTOR;
   const summary = (a: BotAutomation) => ({ ...a, summary: `${describeTrigger(a.trigger)} · ${RUNS_IN_LABEL(a.runsIn)}` });
 
   async function listOf(botId: string) {
     const out: ReturnType<typeof summary>[] = [];
     for (const id of store.idsOf(botId)) {
       const b = await connectors.binding(id);
-      const v = b ? await view(b) : null;
+      const v = b && isAutomation(b) ? await view(b) : null;
       if (v) out.push(summary(v));
     }
     return out;
   }
+  async function countOf(botId: string) { let n = 0; for (const id of store.idsOf(botId)) { const b = await connectors.binding(id); if (b && isAutomation(b)) n++; } return n; }
   async function owned(botId: string, id: string): Promise<R<ConnectorBinding>> {
     const b = await connectors.binding(id);
     const cols = b ? store.cols(id) : null;
-    if (!b || !cols || cols.botId !== botId) return err(notFound('没有这个自动化'));
+    if (!b || !cols || cols.botId !== botId || !isAutomation(b)) return err(notFound('没有这个自动化'));
     return ok(b);
   }
   async function runsInOk(profile: BotProfile, runsIn: AutomationRunsIn | undefined): Promise<R<void>> {
@@ -97,7 +100,7 @@ export function createBotAutomationsService(deps: { now(): number }, connectors:
     if (problem) return err(invalid(problem));
     const placed = await runsInOk(profile, input.runsIn);
     if (!placed.ok) return placed;
-    if (store.idsOf(profile.botId).length >= 50) return err(conflict('一个 Bot 最多 50 个自动化'));
+    if (await countOf(profile.botId) >= 50) return err(conflict('一个 Bot 最多 50 个自动化'));
     const t = input.trigger!;
     const at = now();
     const enabled = paused === null && input.enabled !== false;

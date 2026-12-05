@@ -12,7 +12,7 @@
 _Avoid_: 任务单、Ticket、Issue、Job
 
 **Thread（真人对话）**：
-用户在同一地址持续谈论的一个话题。按 [ADR 0040](docs/adr/0040-human-thread-and-execution.md) 逐步引入；不同话题可以使用同一份代码，同一话题也可以依次交给不同 Agent。私人草稿不是 Thread；只有首条消息被 Hub 受理才创建正式对话。不是 Codex 原生 thread 或群聊 `GroupThread`。
+用户在同一地址持续谈论的一个话题。按 [ADR 0041](docs/adr/0041-human-thread-and-execution.md) 逐步引入；不同话题可以使用同一份代码，同一话题也可以依次交给不同 Agent。私人草稿不是 Thread；只有首条消息被 Hub 受理才创建正式对话。不是 Codex 原生 thread 或群聊 `GroupThread`。
 
 **Session**（旧工作台的会话；在 Thread 模型中是执行段的载体）：
 一次持续的对话，承载消息、工具调用、审批、停止与产出。

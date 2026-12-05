@@ -1,4 +1,4 @@
-# ADR 0040：真人对话的身份与 Agent 执行分开
+# ADR 0041：真人对话的身份与 Agent 执行分开
 
 - 状态：设计已接受；实现分阶段验收，不代表已切换旧写入口。
 - 补充：[ADR 0037](0037-workbench-and-bot.md)。完整交互、权限和迁移约束见[定稿](../design/thread-first-workbench.md)。

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { openSqliteStore } from './store.ts';
-import { migrateLegacyThreads, lookupLegacyThread } from './thread-migration.ts';
+import { migrateLegacyThreads, lookupLegacyThread, lookupLegacyThreadById } from './thread-migration.ts';
 
 const root = tmpdir();
 function fixture() {
@@ -204,5 +204,78 @@ test('positively attributed workspace delegation is an independent read-only ali
     db.exec("UPDATE sessions SET bot_id=NULL WHERE id='execution'");
     db.exec("UPDATE workspace_delegation SET account_id='other' WHERE id='d'");
     assert.equal(lookupLegacyThread(db, 'execution'), null);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('bot v2 chat and work references exclude new aliases, including archived chats and work tasks', () => {
+  for (const marker of ['chat', 'archived-chat', 'work-session', 'work-task']) {
+    const { dir, db } = fixture();
+    try {
+      // Synthetic v2 evidence only: no bot store or external data is needed.
+      db.exec(`DROP TABLE IF EXISTS bot_chats; DROP TABLE IF EXISTS bot_work;
+        CREATE TABLE bot_chats(session_id TEXT, archived_at INTEGER);
+        CREATE TABLE bot_work(session_id TEXT, task_id TEXT);`);
+      if (marker === 'chat' || marker === 'archived-chat') {
+        db.prepare('INSERT INTO bot_chats VALUES (?,?)').run('human', marker === 'chat' ? null : 1);
+      } else if (marker === 'work-session') {
+        db.exec("INSERT INTO bot_work VALUES ('human','unrelated')");
+      } else {
+        db.exec("INSERT INTO bot_work VALUES ('unrelated','t')");
+      }
+      const check = migrateLegacyThreads(db, { apply: false });
+      assert.equal(check.aliasesAdded, 1, marker);
+      const applied = migrateLegacyThreads(db, { apply: true });
+      assert.equal(applied.aliasesAdded, 1, marker);
+      assert.equal(lookupLegacyThread(db, 'human'), null, marker);
+      assert.notEqual(lookupLegacyThread(db, 'coordinator'), null, marker);
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('bot v2 evidence added after alias creation blocks both lookup directions and migration', () => {
+  for (const marker of ['chat', 'archived-chat', 'work-session', 'work-task']) {
+    const { dir, db } = fixture();
+    try {
+      db.exec(`DROP TABLE IF EXISTS bot_chats; DROP TABLE IF EXISTS bot_work;
+        CREATE TABLE bot_chats(session_id TEXT, archived_at INTEGER);
+        CREATE TABLE bot_work(session_id TEXT, task_id TEXT);`);
+      migrateLegacyThreads(db, { apply: true });
+      const alias = lookupLegacyThread(db, 'human')!;
+      assert.ok(alias, marker);
+      if (marker === 'chat' || marker === 'archived-chat') {
+        db.prepare('INSERT INTO bot_chats VALUES (?,?)').run('human', marker === 'chat' ? null : 1);
+      } else if (marker === 'work-session') {
+        db.exec("INSERT INTO bot_work VALUES ('human','unrelated')");
+      } else {
+        db.exec("INSERT INTO bot_work VALUES ('unrelated','t')");
+      }
+      assert.equal(lookupLegacyThread(db, 'human'), null, marker);
+      assert.equal(lookupLegacyThreadById(db, alias.threadId), null, marker);
+      assert.equal(migrateLegacyThreads(db, { apply: false }).skipped.drift, 1, marker);
+      assert.equal(migrateLegacyThreads(db, { apply: true }).skipped.drift, 1, marker);
+    } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
+test('optional bot v2 schema is backward compatible and malformed present tables fail closed', () => {
+  const { dir, db } = fixture();
+  try {
+    db.exec('DROP TABLE IF EXISTS bot_chats; DROP TABLE IF EXISTS bot_work');
+    assert.equal(migrateLegacyThreads(db, { apply: true }).aliasesAdded, 2);
+    const alias = lookupLegacyThread(db, 'human')!;
+    assert.ok(alias);
+    for (const [table, ddl] of [
+      ['bot_chats', 'CREATE TABLE bot_chats(id TEXT)'],
+      ['bot_work', 'CREATE TABLE bot_work(session_id TEXT)'],
+      ['bot_chats', 'CREATE VIEW bot_chats AS SELECT id AS session_id FROM sessions']
+    ] as const) {
+      db.exec(ddl);
+      assert.equal(lookupLegacyThread(db, 'human'), null, table);
+      assert.equal(lookupLegacyThreadById(db, alias.threadId), null, table);
+      assert.equal(migrateLegacyThreads(db, { apply: false }).skipped.missingSchema, 1, table);
+      assert.equal(migrateLegacyThreads(db, { apply: true }).skipped.missingSchema, 1, table);
+      db.exec(`DROP ${ddl.startsWith('CREATE VIEW') ? 'VIEW' : 'TABLE'} ${table}`);
+      assert.notEqual(lookupLegacyThread(db, 'human'), null, table);
+    }
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });

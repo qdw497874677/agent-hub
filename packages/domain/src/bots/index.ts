@@ -6,3 +6,4 @@ export * from './ports.ts';
 export * from './items.ts';
 export * from './groups.ts';
 export * from './automations.ts';
+export * from './channels.ts';

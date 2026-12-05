@@ -133,6 +133,7 @@ import { threadHistoryPolicy } from './thread-history-policy.ts';
 import { lookupLegacyThread, lookupLegacyThreadById, readLegacyThreadPage } from '@agent-hub/storage-sqlite';
 import { createLegacyThreadView } from './legacy-thread-view.ts';
 import { createBotsV2Service, type BotsV2Service } from './bots/service.ts';
+import { createBotChatGuard } from './bot-chat-guard.ts';
 import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG, type BotToolsPort } from '@agent-hub/domain';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
@@ -319,6 +320,7 @@ const workdirSafetyRequired = workdirIngress !== null || workdirTerminalsEnabled
 // for machines with durable shells at boot even after those shells are drained.
 const workdirHeldWorkersAtBoot = new Set(store.workdirTerminals.listNonEnded().map((row) => row.workerId));
 
+const botChatGuard = createBotChatGuard(store.botsV2, () => botsV2);
 const deps: Deps = {
   threadWriter: {
     isBound: id => !!store.threadLaunch.bySession(id),
@@ -341,9 +343,9 @@ const deps: Deps = {
     }
   },
   botDirect: {
-    isBound: id => !!store.botConversations.bySession(id) || !!botsV2?.isBound(id),
+    isBound: id => !!store.botConversations.bySession(id) || botChatGuard.isBound(id),
     async allowDelivery(id,deliveryId) {
-      if (botsV2?.isBound(id)) return botsV2.check(id,deliveryId);
+      if (botChatGuard.isBound(id)) return botChatGuard.allowDelivery(id,deliveryId);
       const binding = store.botConversations.bySession(id);
       if (!binding) return ok(undefined);
       const allowed = await botConversations.check(binding,deliveryId);
@@ -498,10 +500,9 @@ const deps: Deps = {
       }
       // Last check after all awaited preparation. In particular, a revocation while
       // taking a checkpoint must prevent the queued frame from leaving the Hub.
-      if ((effective.kind === 'start_session' || effective.kind === 'prompt') && botsV2?.isBound(effective.sessionId)) {
-        if (effective.kind === 'start_session' ? !(await botsV2.matchesStart(effective.sessionId,effective)) : !effective.deliveryId) return err(unavailable('Bot 会话的家或回执不匹配'));
-        const allowed = await botsV2.check(effective.sessionId,effective.kind === 'prompt' ? effective.deliveryId : undefined);
-        if (!allowed.ok) return err({...unavailable(`Bot 会话未发送：${allowed.error.message}`),...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
+      if ((effective.kind === 'start_session' || effective.kind === 'prompt') && botChatGuard.isBound(effective.sessionId)) {
+        const allowed = await botChatGuard.checkCommand(effective);
+        if (!allowed.ok) return allowed;
       }
       if (effective.kind === 'start_session' || effective.kind === 'prompt') {
         const binding = store.botConversations.bySession(effective.sessionId);
@@ -656,11 +657,12 @@ const sessionLane = createSessionLane();
 const {
   messageBus, groupChat, inbox, releaseDelivery, persistentAgents, botOfSession, subjectOf,
   githubClient, teamTokenOf, githubReposFor, pullRequestRepo, gitHostTokens, feishuReplies, fakeReplies,
-  connectorHub, taskProgress, dispatcher, enqueueDispatch
+  connectorHub, taskProgress, dispatcher, enqueueDispatch, channelReply, fake: fakeChannelHooks
 } = wireConnectors({ deps, store, log, readEnv, secretKey, sessionLane, schedules, botAutomations: {
   // botsV2 在后面才建：这里延迟取。flag 关时恒为 null，全走旧路径。
   spawn: async (bindingId) => botsV2 ? botsV2.automations.spawn(bindingId) : null,
-  deliver: async (sessionId, text, author) => botsV2 ? botsV2.automations.deliver(sessionId, text, author) : null
+  deliver: async (sessionId, text, author) => botsV2 ? botsV2.automations.deliver(sessionId, text, author) : null,
+  route: async (binding, event) => botsV2 ? botsV2.channels.inbound(binding, event) : false
 } });
 const contextService = createContextService({ projects: deps.projects, tasks: deps.tasks, sessions: deps.sessions, workspaces: deps.workspaces, workspaceGroups: store.workspaceGroups, access: deps.access, now: () => Date.now(), contextSettings: store.contextSettings, audit: store.audit, gateway: deps.gateway,
   // 角色层（ADR 0020 §8）：派生出来的角色会话 → 角色；否则群里的成员 → 角色
@@ -1793,7 +1795,7 @@ const botDeps = {
   detach: (actor: Parameters<typeof groupChat.detachAgent>[0], projectId: Parameters<typeof groupChat.detachAgent>[1], name: string) => groupChat.detachAgent(actor, projectId, name)
 };
 if (botsV2Enabled) {
-  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub });
+  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub, channelReply, log, fake: fakeChannelHooks });
   // P4：一次性提醒到点就跑，跑完的删掉。
   schedules.every(5_000, () => void botsV2?.automations.onceTick().catch((error: unknown) => log(`Bot 一次性提醒失败：${String(error)}`)));
   // P2：worker 回合结束 → 报告回到派活的 chat。
