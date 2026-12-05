@@ -21,7 +21,7 @@ export function ThreadDetailsButton({ control, compact = false }: { control: Det
     aria-controls={control.open ? control.id : undefined} onPointerDown={e => e.stopPropagation()} onClick={control.toggle}
     className={`thread-details-trigger flex min-h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-sm px-2 text-sub hover:bg-hover focus-visible:outline-ring ${control.open ? 'bg-card text-primary' : 'text-secondary'}`}>
     <svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4">
-      <rect x="2" y="3" width="16" height="14" rx="2" /><path d="M12 3v14M14 7h2M14 10h2" />
+      <path strokeLinecap="round" d="M4 5h.01M8 5h8M4 10h.01M8 10h8M4 15h.01M8 15h8" strokeWidth="2" />
     </svg>
     {!compact && <span>对话详情</span>}
   </button>;

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { openFirst } from './thread-turns.ts';
 
 /** The recipient of an approval and the name on a prompt come from the
  * accepted turn, never from the Thread's current steward or binding owner. */
@@ -28,6 +29,14 @@ export function createThreadAuthorship(db: DatabaseSync) {
     JOIN journal j ON j.session_id=t.session_id AND j.seq=t.seq AND j.type='prompt'
     LIMIT 2`);
   function get(thread:string,binding:string,session:string,seq:number) {
+    const first=openFirst(db,thread);
+    if(first && first.bindingId===binding && first.sessionId===session && first.seq===seq) {
+      if(first.authorKind!=='human')return null;
+      const user=db.prepare('SELECT display_name FROM users WHERE id=?').get(first.accountId);
+      const b=db.prepare('SELECT project_id FROM human_thread_bindings WHERE id=? AND thread_id=? AND session_id=?').get(binding,thread,session);
+      return user&&b?{id:first.accountId,name:String(user.display_name),projectId:String(b.project_id),seq,deliveryId:first.deliveryId,turnId:first.turnId}:null;
+    }
+    if(!first && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_thread_open_records'").get() && db.prepare('SELECT 1 FROM human_thread_open_records WHERE thread_id=?').get(thread))return null;
     const rows=statement.all({thread,binding,session,seq});
     if(rows.length!==1)return null;
     const row=rows[0]!;

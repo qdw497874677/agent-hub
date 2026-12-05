@@ -76,6 +76,25 @@ export function createThreadLaunchService(deps: Inputs, store: Pick<SqliteStore,
   return {
     placement,
     teamPlacement,
+    async resolveOpenModel(workerId:string,agentId:string):Promise<Result<string,DomainError>> {
+      const worker=(await deps.gateway.status()).find(w=>w.workerId===workerId && w.state==='online');
+      const advertised=worker?.agentModels?.find(a=>a.agentId===agentId && a.readiness?.state==='ready');
+      const model=advertised?.defaultModel ?? (advertised?.models.length===1?advertised.models[0]:undefined);
+      return model?ok(model):err(conflict('指定 Agent 没有可确认的默认模型'));
+    },
+    /** Prepare only; caller must atomically persist and independently fence authority. */
+    async prepareOpen(actor:Principal,body:Body) {
+      if (actor.via || !deps.access || Object.keys(body.options).length || body.attachmentIds.length) return err(denied());
+      const placed=await placement(actor,body);
+      if (!placed.ok) return placed;
+      const plan=await prepareDerivedSession(deps,{projectId:body.projectId,workspaceId:body.workspaceId,workerId:body.workerId,agentId:body.agentId,model:body.model,options:body.options,actor,...(placed.value.protocol?{hubProtocol:placed.value.protocol}:{})});
+      if (!plan.ok) return plan;
+      const session=plan.value.session;
+      if (session.workerId!==body.workerId || session.workspaceId!==body.workspaceId || session.agentId!==body.agentId || session.model!==body.model || JSON.stringify(Object.entries(session.options).sort())!==JSON.stringify(Object.entries(body.options).sort())) return err(conflict('实际执行选择与指定值不一致'));
+      const allowed=await authorizeSession(deps.access,actor,placed.value.project,session,'session.prompt');
+      if (!allowed.ok) return allowed;
+      return ok({session,root:placed.value.root});
+    },
     validReport(binding:Binding,session:Session) {
       const {model,...options}=session.options;
       return session.taskId===null&&!session.botId&&!session.groupId&&session.originProjectId===binding.projectId&&session.workspaceId===binding.workspaceId&&session.workerId===binding.workerId&&session.agentId===binding.agentId&&session.model===binding.model&&(model===undefined||model===binding.model)&&Object.entries(binding.options).every(([key,value])=>options[key]===value)&&Object.entries(options).every(([key,value])=>Object.hasOwn(binding.options,key)||safeReportedDefault(binding.agentId,key,value));

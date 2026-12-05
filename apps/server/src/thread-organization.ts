@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { asProjectId, asSessionId, authorizeProject, authorizeSession, conflict, err, forbidden, invalid, ok, type Deps, type Principal } from '@agent-hub/domain';
+import { asProjectId, asSessionId, authorizeProject, authorizeSession, conflict, err, forbidden, invalid, ok, type Deps, type Principal, type DomainError, type Result } from '@agent-hub/domain';
+import type { EmptyThreadDto } from '@agent-hub/contract';
 import type { SqliteStore, createSqliteThreadTurns } from '@agent-hub/storage-sqlite';
 import { loadActor } from './role-session.ts';
 
@@ -8,14 +9,14 @@ type Cursor={pinned:boolean;updatedAt:number;threadId:string};
 export type OrganizationStore={
   get(accountId:string,threadId:string):OrganizationValue;
   canonical(threadId:string,sessionId:string,projectId:string):boolean;
-  candidates(accountId:string,projectId:string,archived:boolean,after:Cursor|null):{threadId:string;sessionId:string;updatedAt:number;pinned:number}[];
+  candidates(accountId:string,projectId:string,archived:boolean,after:Cursor|null):{threadId:string;sessionId:string|null;updatedAt:number;pinned:number}[];
   put(accountId:string,threadId:string,value:{title:string|null;pinned:boolean;archived:boolean},now:number,fence:()=>boolean):OrganizationValue|null;
 };
 const validId=(id:string)=>/^[a-zA-Z0-9_.:-]{1,128}$/.test(id);
 const denied=()=>forbidden('无权访问此线程');
 const changed=()=>conflict('线程或授权已变化，请重试');
 
-export function createThreadOrganizationService(deps:Pick<Deps,'access'|'projects'|'sessions'|'now'>, store:Pick<SqliteStore,'users'|'access'|'threadLaunch'>, records:ReturnType<typeof createSqliteThreadTurns>, organization:OrganizationStore) {
+export function createThreadOrganizationService(deps:Pick<Deps,'access'|'projects'|'sessions'|'now'>, store:Pick<SqliteStore,'users'|'access'|'threadLaunch'>, records:ReturnType<typeof createSqliteThreadTurns>, organization:OrganizationStore, getEmpty?:(principal:Principal|null,threadId:string)=>Promise<Result<{thread:EmptyThreadDto},DomainError>>) {
   const key=randomBytes(32);
   function encode(projectId:string,archived:boolean,after:Cursor) {
     const iv=randomBytes(12), cipher=createCipheriv('aes-256-gcm',key,iv);
@@ -39,6 +40,12 @@ export function createThreadOrganizationService(deps:Pick<Deps,'access'|'project
   async function read(p:Principal|null,threadId:string) {
     if(!validId(threadId))return err(invalid('线程 ID 不合法'));
     const version=store.threadLaunch.version(),actor=await actorFor(p),binding=records.byThread(threadId);
+    if(actor && records.isEmpty(threadId) && getEmpty) {
+      const empty=await getEmpty(p,threadId);
+      if(!empty.ok||empty.value.thread.threadId!==threadId||empty.value.thread.state!=='empty')return err(denied());
+      const expires=expiry(actor),fence=()=>store.threadLaunch.version()===version&&deps.now()<expires&&records.isEmpty(threadId);
+      return fence()?ok({accountId:actor.user.id,fence}):err(changed());
+    }
     if(!actor||!binding||!deps.access||!organization.canonical(threadId,binding.sessionId,binding.projectId))return err(denied());
     const project=await authorizeProject(deps.access,actor,await deps.projects.byId(asProjectId(binding.projectId)),'session.read');
     if(!project.ok)return err(denied());
@@ -69,6 +76,11 @@ export function createThreadOrganizationService(deps:Pick<Deps,'access'|'project
       const candidates=organization.candidates(actor.user.id,projectId,archived,after),batch=candidates.slice(0,100);
       const threads:(OrganizationValue & {projectId:string;threadUpdatedAt:number;canonicalTitle:string})[]=[];
       for(const candidate of batch) {
+        if(candidate.sessionId===null) {
+          const empty=await getEmpty?.(p,candidate.threadId);
+          if(empty?.ok && empty.value.thread.threadId===candidate.threadId && empty.value.thread.projectId===projectId && empty.value.thread.state==='empty')threads.push({...organization.get(actor.user.id,candidate.threadId),projectId,threadUpdatedAt:candidate.updatedAt,canonicalTitle:empty.value.thread.title??'新线程'});
+          continue;
+        }
         const session=await deps.sessions.byId(asSessionId(candidate.sessionId));
         if(!session||session.originProjectId!==projectId||!(await authorizeSession(deps.access,actor,project.value,session,'session.read')).ok)continue;
         threads.push({...organization.get(actor.user.id,candidate.threadId),projectId,threadUpdatedAt:candidate.updatedAt,canonicalTitle:records.title(candidate.threadId,candidate.sessionId)});

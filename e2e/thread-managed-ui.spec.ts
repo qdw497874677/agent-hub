@@ -28,6 +28,7 @@ for (const width of [1280, 390]) {
         const session = await sessionResponse.json() as { id: string };
         const id = `mock-thread-${width}`;
         const real = { thread: { threadId: id, projectId: project.id, sessionId: session.id, agentId: 'opencode', model: 'fake/m2', canSend: true } };
+        let canSend = true;
         await page.route(`**/api/sessions/${session.id}`, async route => {
           const response = await route.fetch();
           const data = await response.json();
@@ -53,7 +54,7 @@ for (const width of [1280, 390]) {
           const url = new URL(route.request().url());
           if (url.pathname !== `/api/threads/${id}`) managedHeaders.push(route.request().headers()['x-hub-expected-account'] ?? '');
           if (forbid) return route.fulfill({ status: 403, json: {} });
-          if (url.pathname === `/api/threads/${id}`) return route.fulfill({ json: { thread: { ...real.thread, managed: true, bindingId: 'binding-a' } } });
+          if (url.pathname === `/api/threads/${id}`) return route.fulfill({ json: { thread: { ...real.thread, canSend, managed: true, bindingId: 'binding-a' } } });
           if (url.pathname.includes('/steer/receipts/')) return route.fulfill({ json: { receipt: steerReceipt } });
           if (url.pathname.endsWith('/steer') && route.request().method() === 'GET') return route.fulfill({ json: steerAvailable ? { available: true, turnId: 'live-turn', agentId: 'opencode', model: 'fake/m2' } : { available: false } });
           if (url.pathname.endsWith('/steer') && route.request().method() === 'POST') { steerWrites.push(route.request().postDataJSON()); if (blockSteer) return route.abort(); return route.fulfill({ status: 202, json: { receipt: steerReceipt } }); }
@@ -74,6 +75,32 @@ for (const width of [1280, 390]) {
         await expect(page.getByText('来自 A 的历史，继续')).toBeVisible();
         await expect(page.getByText('来自 B 的历史')).toBeVisible();
         await expect(page.getByRole('heading', { name: '回复 · other · model-b' })).toBeVisible();
+        const input = page.getByLabel('继续对话');
+        await input.fill('/new');
+        const commandMenu = page.getByRole('listbox', { name: '命令' });
+        await expect(commandMenu).toContainText('Hub');
+        await input.dispatchEvent('compositionstart');
+        await input.dispatchEvent('keydown', { key: 'Enter', isComposing: true, keyCode: 229 });
+        await input.dispatchEvent('compositionend');
+        await expect(page).toHaveURL(new RegExp(id));
+        expect(received).toHaveLength(0);
+        await input.fill('');
+        const history = page.locator('article').filter({ hasText: '来自 A 的历史，继续' });
+        const historyCopy = history.getByTestId('message-copy');
+        const historyQuote = history.getByTestId('message-quote');
+        await expect(historyCopy).toHaveCount(1);
+        await expect(historyQuote).toHaveCount(1);
+        if (width === 390) {
+          for (const button of [historyCopy, historyQuote]) {
+            const box = await button.boundingBox();
+            expect(box!.width).toBeGreaterThanOrEqual(44);
+            expect(box!.height).toBeGreaterThanOrEqual(44);
+          }
+        }
+        await historyQuote.click();
+        await expect(input).toHaveValue(/> 来自 A 的历史，继续/);
+        expect(received).toHaveLength(0);
+        await input.fill('');
         const approvalCard = page.locator('article').filter({ hasText: '原始审批' });
         await expect(approvalCard.getByRole('button', { name: '允许' })).toBeVisible();
         const expired = page.locator('article').filter({ hasText: '已过期审批' });
@@ -188,6 +215,16 @@ for (const width of [1280, 390]) {
         await expect(page.getByLabel('继续对话')).toHaveValue('不应丢失的草稿');
         await expect(page).toHaveURL(new RegExp(`#/threads/${id}$`));
         await expect(page.getByText('来自 A 的历史，继续')).toBeVisible();
+        canSend = false;
+        await page.reload();
+        const readOnlyHistory = page.locator('article').filter({ hasText: '来自 A 的历史，继续' });
+        await expect(page.getByText('此对话为只读。')).toBeVisible();
+        await expect(readOnlyHistory.getByTestId('message-copy')).toHaveCount(1);
+        await expect(readOnlyHistory.getByTestId('message-quote')).toHaveCount(0);
+        await expect(readOnlyHistory.getByTestId('msg-rewind')).toHaveCount(0);
+        await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }));
+        await readOnlyHistory.getByTestId('message-copy').click();
+        await expect(readOnlyHistory.getByTestId('message-copy-manual-text')).toHaveValue('来自 A 的历史，继续');
       } finally { rmSync(dir, { recursive: true, force: true }); }
     });
   });

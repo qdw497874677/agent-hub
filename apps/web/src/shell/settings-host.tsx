@@ -15,6 +15,7 @@ import { ThemeSwitch } from './theme-switch.tsx';
 import { TokenSettings } from './tokens-dialog.tsx';
 import { useRoute } from './use-route.ts';
 import { ManagementPanel } from '../ui/management.tsx';
+import { ThreadToolSettings } from '../surfaces/workbench/thread-tool-settings.tsx';
 
 const PROJECT_ITEMS: { section: ProjectSettingsSection; label: string }[] = [
   { section: 'general', label: '项目信息' },
@@ -54,6 +55,7 @@ export function SettingsHost({ route, projectId }: { route: SettingsRoute; proje
         { label: '账号资料与密码', href: settingsHref({ scope: 'personal', section: 'account' }) },
         { label: '登录设备', href: settingsHref({ scope: 'personal', section: 'devices' }) },
         { label: '访问令牌', href: settingsHref({ scope: 'personal', section: 'tokens' }) },
+        { label: '对话工具', href: settingsHref({ scope: 'personal', section: 'thread-tools' }) },
         { label: '外部接入（MCP）', href: '#/access', external: true }
       ] : []),
       { label: '主题', href: settingsHref({ scope: 'personal', section: 'theme' }) },
@@ -105,6 +107,7 @@ export function SettingsHost({ route, projectId }: { route: SettingsRoute; proje
     if (target.section === 'theme') content = <><Notice>仅在当前浏览器生效。</Notice><ManagementPanel><div className="p-3 md:p-4"><ThemeSwitch /></div></ManagementPanel></>;
     else if (target.section === 'display') content = <><Notice>仅在此浏览器的当前账号下生效。</Notice><DisplaySettingsPanel settings={display} onChange={changeDisplay} showTheme={false} /></>;
     else if (!account) content = <Notice>登录后可查看此设置。</Notice>;
+    else if (target.section === 'thread-tools') content = <ThreadToolSettings key={account.id} accountId={account.id} />;
     else if (target.section === 'account') content = <ProfileSettings />;
     else if (target.section === 'devices') content = <DeviceSettings />;
     else content = <TokenSettings me={account} />;

@@ -1,6 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { LogMarkdown } from '../../atoms/log-markdown.tsx';
 import { formatTurnDuration } from '../../atoms/turn-duration.ts';
+import { MessageActions } from '../../atoms/message-actions.tsx';
+import { CommandsInput } from '../../atoms/commands-input.tsx';
+import type { ComposerCommandHost } from '../../atoms/commands-host.ts';
 
 /** Values displayed here must come from the Thread's authorized choices. */
 export interface ManagedChoice { agentId: string; model: string; label: string; historyAvailable: boolean; historyApproved?: boolean }
@@ -32,7 +35,7 @@ function ManagedActiveTurn({ startedAt }: { startedAt: number }) {
 }
 
 /** Event origin is never inferred from the currently selected draft recipient. */
-export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loading, error, onMore, onRetry, approval, timing, completedEvent }: {
+export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loading, error, onMore, onRetry, approval, timing, completedEvent, onQuote }: {
   events: readonly ManagedEvent[];
   sourceLabel: (event: ManagedEvent) => string | null;
   accountId: string;
@@ -45,6 +48,7 @@ export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loadi
   timing?: ManagedTurnTiming;
   /** Only pass a cursor when it is proven to be the ended event for this exact turn. */
   completedEvent?: { turnId: string; cursor: number };
+  onQuote?: (text: string) => void;
 }) {
   const groups: ManagedEvent[] = [];
   let boundary = false;
@@ -77,10 +81,11 @@ export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loadi
       }
       if (kind === 'turn-not-sent') return <p key={item.cursor} role="status" className="text-meta text-secondary">{authorLabel}的排队消息未发送。{event.reason === 'author-or-environment-unavailable' ? '参与资格或执行环境已变化。' : null}</p>;
       if (kind === 'tool_call' || kind === 'tool_result') return <details key={item.cursor} className="text-meta text-secondary"><summary className="cursor-pointer">{labels[kind]}{typeof event.name === 'string' ? ` · ${event.name}` : ''}</summary>{details.slice(1).map((value, i) => <pre key={i} className="whitespace-pre-wrap break-words">{value}</pre>)}</details>;
-      return <article key={item.cursor} className="rounded-md border border-hair bg-panel px-4 py-3">
+      return <article key={item.cursor} className="group/message rounded-md border border-hair bg-panel px-4 py-3">
         <h2 className="text-meta text-tertiary">{kind === 'prompt' ? authorLabel : labels[kind] ?? '记录'}{origin && kind !== 'prompt' ? ` · ${origin}` : ''}</h2>
         {details.map((value, i) => kind === 'text' ? <LogMarkdown key={i} body={value} className="mt-1 break-words text-chat text-primary" /> : <p key={i} className="mt-1 whitespace-pre-wrap break-words text-sub text-primary">{value}</p>)}
         {kind === 'approval' ? approval?.(item) : null}
+        {kind === 'prompt' || kind === 'text' ? <MessageActions text={details.join('\n')} onQuote={onQuote} at={item.at} /> : null}
       </article>;
     })}
     {timing?.active ? <ManagedActiveTurn key={timing.active.turnId} startedAt={timing.active.startedAt} /> : null}
@@ -92,7 +97,7 @@ export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loadi
 }
 
 /** The owner supplies frozen send/retry handlers; this component never sends on selection. */
-export function ManagedComposer({ choices, selected, onSelect, text, onText, disabled, sendBlocked, busy, pending, status, disclosure, onSend, onCheck, mode, steerAvailable, onMode, recoverable, onRecover }: {
+export function ManagedComposer({ choices, selected, onSelect, text, onText, disabled, sendBlocked, busy, pending, status, disclosure, onSend, onCheck, mode, steerAvailable, onMode, recoverable, onRecover, commandHost = {}, onCommandError }: {
   choices: readonly ManagedChoice[];
   selected: string;
   onSelect: (value: string) => void;
@@ -111,6 +116,8 @@ export function ManagedComposer({ choices, selected, onSelect, text, onText, dis
   onMode: (mode: 'queue' | 'steer') => void;
   recoverable: boolean;
   onRecover: () => void;
+  commandHost?: ComposerCommandHost;
+  onCommandError: (error: string) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const timer = useRef<number | null>(null);
@@ -127,7 +134,7 @@ export function ManagedComposer({ choices, selected, onSelect, text, onText, dis
         </select>
       </div>
       <label className="sr-only" htmlFor="managed-message">继续对话</label>
-      <textarea id="managed-message" maxLength={32000} className="min-h-20 w-full resize-y bg-transparent text-body text-primary outline-none" placeholder="继续这段对话…" value={text} disabled={disabled || busy || pending} onChange={event => onText(event.target.value)} />
+      <CommandsInput id="managed-message" text={text} disabled={disabled || busy || pending} onText={onText} host={commandHost} onError={onCommandError} />
       {disclosure}
       <div className="flex flex-wrap items-center justify-between gap-2"><p role="status" className="text-meta text-secondary">{status}</p><div className="flex gap-2">
         {pending ? <><button type="button" className="min-h-11 px-3 text-sub text-link underline" disabled={busy} onClick={onCheck}>核对结果</button>{recoverable ? <button type="button" className="min-h-11 px-3 text-sub text-link underline" disabled={busy} onClick={onRecover}>取回原文</button> : null}</> : <>

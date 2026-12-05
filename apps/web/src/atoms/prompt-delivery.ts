@@ -102,14 +102,16 @@ export interface StackDelivery {
 export function queuedStack(
   deliveries: Iterable<StackDelivery>,
   blocks: readonly { readonly kind: string; readonly seq: number; readonly text?: unknown; readonly attachments?: unknown }[],
-  reason?: 'offline' | 'starting' | 'blocked'
+  reason?: 'offline' | 'starting' | 'blocked',
+  endedSeqs?: Readonly<Record<string, number>>
 ): { readonly items: readonly { id: string; seq: number; text: string; attachments: number }[]; readonly hidden: ReadonlySet<number> } {
   const hidden = new Set<number>();
   const queued: StackDelivery[] = [];
   const all = [...deliveries];
   for (const d of all) {
     if (d.attempt !== 0) continue;
-    const blocked = reason !== undefined || all.some((other) => other.seq < d.seq && HELD_STATES.has(other.state));
+    const blocked = reason !== undefined || all.some((other) => other.seq < d.seq && HELD_STATES.has(other.state)
+      && !(other.state === 'sending' && endedSeqs?.[other.id] !== undefined));
     if (d.state === 'queued' && blocked) { queued.push(d); hidden.add(d.seq); }
     if (d.state === 'cancelled') hidden.add(d.seq);
   }

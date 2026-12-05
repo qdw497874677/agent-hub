@@ -16,6 +16,28 @@ function value<T>(r:Result<T,DomainError>):T { assert.ok(r.ok,JSON.stringify(r))
 const alice:Principal={user:{id:asUserId('alice'),displayName:'Alice',email:'alice@example.test',role:'owner',passwordHash:null,emailVerifiedAt:1,disabledAt:null,deletedAt:null,createdAt:1,teamId:asTeamId('team'),clusterAdmin:true},loginId:asLoginId('alice')};
 const bob:Principal={...alice,user:{...alice.user,id:asUserId('bob'),displayName:'Bob',email:'bob@example.test',clusterAdmin:false,role:'member'},loginId:asLoginId('bob')};
 
+test('explicit empty GET and children require their own ACL and never expose hidden children',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'thread-empty-')),store=openSqliteStore(join(dir,'hub.db'));
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  await store.users.save(alice.user);
+  const project=value(createProject({name:'p',now:1,teamId:'team',createdBy:alice.user.id}));await store.projects.save(project);
+  const opens=store.threadLaunch.open,records=createSqliteThreadTurns(store.db);
+  const base={accountId:'alice',actorScope:'human',source:{kind:'session' as const,id:'src'},sourceSessionId:'src',sourceThreadId:null,projectId:project.id,workspaceId:'ws',workerId:'w',root:'/root',agentId:'fake',model:'m',semanticHash:'hash',now:10,fence:()=>true};
+  assert.equal(opens.createEmpty({...base,requestKey:'root',threadId:'root',position:'topLevel'}).kind,'accepted');
+  for(const id of ['visible','hidden'])assert.equal(opens.createEmpty({...base,requestKey:id,threadId:id,position:'child',source:{kind:'thread',id:'root'},sourceThreadId:'root',title:id}).kind,'accepted');
+  const mem=inMemoryDeps(), access=createAccessPolicy({users:store.users,settings:store.settings,enrollment:store.enrollment,gateway:mem.deps.gateway});
+  const deps={...mem.deps,projects:store.projects,sessions:store.sessions,workspaces:store.workspaces,tasks:store.tasks,access,queue:createSessionQueue(),now:Date.now};
+  const launch=createThreadLaunchService(deps,store,async()=>ok(null));
+  const getEmpty=async(p:Principal|null,id:string)=>p?.user.id==='alice' && id!=='hidden' ? ok({thread:{threadId:id,projectId:project.id,state:'empty' as const,agentId:'fake',model:'m',canSend:false,title:id}}) : {ok:false as const,error:{code:'forbidden' as const,message:'denied'}};
+  const turns=createThreadTurnsService(deps,store,launch,records,getEmpty),app=new Hono();
+  installThreadTurnsRoutes(app,turns,()=>alice,undefined,getEmpty);
+  const root=await app.request('/api/threads/root');assert.equal(root.status,200);assert.equal((await root.json() as {thread:{state:string}}).thread.state,'empty');
+  const children=await app.request('/api/threads/root/children');assert.deepEqual(await children.json(),{children:[{threadId:'visible',title:'visible',state:'empty'}]});
+  assert.deepEqual(value(await turns.list(alice,project.id)).threads.map(x=>x.threadId),['root']);
+  assert.equal((await app.request('/api/threads/hidden')).status,403);
+  assert.notEqual((await app.request('/api/threads/missing')).status,200);
+});
+
 test('turn admission is atomic, idempotent, private and FIFO across connections and restart',async t=>{
   const dir=mkdtempSync(join(tmpdir(),'thread-turns-')),path=join(dir,'hub.db');
   const store=openSqliteStore(path); t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
@@ -38,6 +60,22 @@ test('turn admission is atomic, idempotent, private and FIFO across connections 
   const thread=first.threadId;
   const listed=value(await a.turns.list(alice,project.id));
   assert.deepEqual(listed.threads.map(x=>[x.threadId,x.projectId,x.title]),[[thread,project.id,'first']]);
+  // Exercise the actual open transaction followed by normal canonical writes and receipts.
+  const prepared=value(await a.launch.prepareOpen(alice,body));
+  const open=store.threadLaunch.open;
+  const creation={accountId:'alice',actorScope:'human',requestKey:'open-key',source:{kind:'session' as const,id:first.sessionId},sourceSessionId:first.sessionId,sourceThreadId:null,threadId:'opened-thread',projectId:project.id,workspaceId:ws.id,workerId:'w1',root:prepared.root,agentId:'fake',model:'m1',position:'child' as const,semanticHash:'hash',now:Date.now(),fence:()=>true};
+  // A child must name a real parent Thread; the source is the existing canonical thread.
+  const child={...creation,source:{kind:'thread' as const,id:thread},sourceThreadId:thread};
+  const admitted=open.createWithFirst(child,{threadId:child.threadId,accountId:'alice',bindingId:'opened-binding',session:prepared.session,turnId:'opened-turn',deliveryId:'opened-delivery',messageId:'opened-first',text:'opened first',author:{kind:'human',id:'alice'},event:{kind:'prompt',text:'opened first',promptActor:'account',clientMessageId:'opened-first',author:{id:'alice',name:'Alice'}},now:Date.now(),fence:()=>true});
+  assert.equal(admitted.kind,'accepted');
+  assert.equal(value(await a.turns.get(alice,child.threadId)).thread.sessionId,prepared.session.id);
+  assert.equal(value(await a.turns.receipt(alice,child.threadId,'opened-first')).receipt?.deliveryId,'opened-delivery');
+  assert.equal(value(await a.turns.send(alice,child.threadId,{messageId:'opened-first',text:'opened first'})).receipt.deliveryId,'opened-delivery');
+  const continued=value(await a.turns.send(alice,child.threadId,{messageId:'next',text:'next'})).receipt;
+  assert.equal(value(await a.turns.receipt(alice,child.threadId,'next')).receipt?.deliveryId,continued.deliveryId);
+  assert.deepEqual(value(await a.turns.send(alice,child.threadId,{messageId:'next',text:'next'})).receipt,continued);
+  assert.equal((await a.turns.send(alice,child.threadId,{messageId:'next',text:'different'})).ok,false);
+  assert.deepEqual(value(await a.turns.list(alice,project.id)).threads.map(x=>x.threadId),[thread]);
   // More than one binding is not a canonical thread; neither reads nor lists may choose one arbitrarily.
   const cloned=await store.sessions.byId(asSessionId(first.sessionId));
   assert.ok(cloned);
@@ -145,9 +183,9 @@ test('turn admission is atomic, idempotent, private and FIFO across connections 
   assert.equal(await turnInProgress({sessions:store.sessions,deliveries:store.deliveries,now:Date.now},asSessionId(first.sessionId)),false);
   store.db.exec("CREATE TRIGGER fail_turn_receipt BEFORE INSERT ON human_thread_turn_receipts BEGIN SELECT RAISE(ABORT, 'test rollback'); END");
   await assert.rejects(a.turns.send(alice,thread,{messageId:'rollback',text:'no commit'}),/test rollback/);
-  assert.equal(Number(store.db.prepare('SELECT COUNT(*) n FROM human_thread_turns').get()!.n),4);
+  assert.equal(Number(store.db.prepare('SELECT COUNT(*) n FROM human_thread_turns WHERE thread_id=?').get(thread)!.n),4);
   store.db.exec('DROP TRIGGER fail_turn_receipt');
-  assert.equal(a.frames.length+b.frames.length,4); assert.deepEqual(a.dispatched,[]); assert.deepEqual(b.dispatched,[]);
+  assert.equal(a.frames.length+b.frames.length,5); assert.deepEqual(a.dispatched,[]); assert.deepEqual(b.dispatched,[]);
   const reopened=openSqliteStore(path); try { const c=runtime(reopened); assert.deepEqual(value(await c.turns.receipt(alice,thread,'one')).receipt,one); assert.deepEqual(value(await c.turns.send(alice,thread,{messageId:'one',text:'one'})).receipt,one); } finally { reopened.close(); }
   const app=new Hono(); installThreadTurnsRoutes(app,a.turns,c=>c.req.raw.headers.has('x-private-test') ? null : alice);
   const spoof=await app.request(`/api/threads/${thread}/turns`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({messageId:'spoof',text:'x',author:{id:'bob'}})});
@@ -167,5 +205,5 @@ test('turn admission is atomic, idempotent, private and FIFO across connections 
   assert.equal((await a.turns.receipt(alice,thread,'one')).ok,false);
   assert.equal((await a.turns.send(alice,thread,{messageId:'revoked',text:'x'})).ok,false);
   assert.equal((await a.turns.list(alice,project.id)).ok,false);
-  assert.equal(Number(store.db.prepare('SELECT COUNT(*) n FROM human_thread_turns').get()!.n),5);
+  assert.equal(Number(store.db.prepare('SELECT COUNT(*) n FROM human_thread_turns WHERE thread_id=?').get(thread)!.n),5);
 });

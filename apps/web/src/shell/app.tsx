@@ -62,6 +62,8 @@ import { LegacyThreadPage } from '../surfaces/workbench/legacy-thread.tsx';
 import { threadRequest } from '../surfaces/workbench/thread-draft-storage.ts';
 import { Icon } from '../atoms/icons.tsx';
 import { forgetWorkbenchLocation, readWorkbenchLocation, rememberWorkbenchLocation, type ProjectLocation } from './workbench-location.ts';
+import type { EmptyThreadDto } from '@agent-hub/contract';
+import { EmptyThread, EmptyThreadDraftNotice } from '../surfaces/workbench/empty-thread.tsx';
 
 /** 运营后台与工作台互不相干：分开渲染，各自的数据各自拉。 */
 export function App() {
@@ -167,27 +169,35 @@ function ThreadPage({ threadId, ...workbench }: Omit<WorkbenchPageProps, 'route'
   const openedThread = useRef(false);
   const thread = useQuery({ queryKey: ['thread', account?.id, threadId], queryFn: async ({ signal }) => {
     if (!account?.id) throw new Error('请先登录');
-    const response = await threadRequest<{ thread: ThreadIdentity }>(`/api/threads/${encodeURIComponent(threadId)}`, { signal, headers:{'X-Hub-Expected-Account':account.id} });
+    const response = await threadRequest<{ thread: ThreadIdentity | EmptyThreadDto }>(`/api/threads/${encodeURIComponent(threadId)}`, { signal, headers:{'X-Hub-Expected-Account':account.id} });
     // The Thread API intentionally returns 403 for absent bindings too. The
     // legacy endpoint performs its own independent owner/Session ACL check.
     if (response.status === 403 || response.status === 404) { if (openedThread.current) throw new Error('不可用'); return null; }
-    if (response.status !== 200 || response.data.thread?.threadId !== threadId || !response.data.thread.projectId || !response.data.thread.sessionId) throw new Error('不可用');
-    return response.data.thread;
+    const item = response.data.thread;
+    if (response.status !== 200 || item?.threadId !== threadId || !item.projectId) throw new Error('不可用');
+    if ('state' in item && item.state === 'empty') {
+      if (typeof item.canSend !== 'boolean' || !item.agentId || !item.model) throw new Error('不可用');
+      return item;
+    }
+    if (!('sessionId' in item) || !item.sessionId) throw new Error('不可用');
+    return item as ThreadIdentity;
   }, retry: false, refetchInterval: 4000, refetchOnWindowFocus: 'always' });
   if (thread.isError) return <div role="alert" className="p-6 text-sub text-secondary">对话不存在或无权访问。</div>;
   if (thread.isPending) return <div role="status" className="p-6 text-sub text-secondary">正在读取对话…</div>;
   if (thread.data === null) return <LegacyThreadPage key={`${account?.id}:${threadId}`} threadId={threadId} />;
   if (!thread.data) return null;
   openedThread.current = true;
-  if (thread.data.collaborative === true && thread.data.managed === true) return <StandaloneThreadDetails
+  if ('state' in thread.data && thread.data.state === 'empty') return <EmptyThread thread={thread.data} accountId={account!.id} onAccepted={() => void thread.refetch()} />;
+  if (!('sessionId' in thread.data)) return <div role="alert" className="p-6 text-sub text-secondary">对话不存在或无权访问。</div>;
+  if (thread.data.collaborative === true && thread.data.managed === true) return <div className="flex h-full min-h-0 flex-col"><EmptyThreadDraftNotice accountId={account!.id} threadId={threadId} /><div className="min-h-0 flex-1"><StandaloneThreadDetails
     identity={JSON.stringify([account?.id, threadId, thread.data.sessionId, thread.data.bindingId])}
     header={<><a href="#/" className="flex min-h-11 items-center text-sub text-link">返回首页</a><h1 className="text-body font-medium">团队对话</h1></>}
-    details={account && <ThreadDetailsBody subject={{ kind: 'thread', id: threadId }} accountId={account.id}
+    details={account && <ThreadDetailsBody subject={{ kind: 'thread', id: threadId }} accountId={account.id} knownTitle="团队对话"
       sessionId={thread.data.sessionId} bindingId={thread.data.bindingId}/>}>
     <ManagedThreadChat thread={thread.data}/>
-  </StandaloneThreadDetails>;
+  </StandaloneThreadDetails></div></div>;
   if (!anchorSession.current) anchorSession.current = thread.data.sessionId;
-  return <Workspace {...workbench} thread={thread.data} route={{ page: 'project', projectId: thread.data.projectId, view: 'focus', sessionId: thread.data.managed ? anchorSession.current : thread.data.sessionId }} />;
+  return <div className="flex h-full min-h-0 flex-col"><EmptyThreadDraftNotice accountId={account!.id} threadId={threadId} /><div className="min-h-0 flex-1"><Workspace {...workbench} thread={thread.data} route={{ page: 'project', projectId: thread.data.projectId, view: 'focus', sessionId: thread.data.managed ? anchorSession.current : thread.data.sessionId }} /></div></div>;
 }
 
 function RedirectToMachines() {

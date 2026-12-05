@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { asProjectId, asSessionId, authorizeProject, authorizeSession, conflict, err, forbidden, invalid, ok, type Deps, type Principal } from '@agent-hub/domain';
+import { asProjectId, asSessionId, authorizeProject, authorizeSession, conflict, err, forbidden, invalid, ok, type Deps, type Principal, type DomainError, type Result } from '@agent-hub/domain';
+import type { EmptyThreadDto } from '@agent-hub/contract';
 import type { SqliteStore, createSqliteThreadTurns } from '@agent-hub/storage-sqlite';
 import type { ThreadLaunchService } from './thread-launch.ts';
 import { loadActor } from './role-session.ts';
@@ -10,7 +11,7 @@ const validId=(id:string)=>/^[a-zA-Z0-9_.:-]{1,128}$/.test(id);
 const denied=()=>forbidden('无权访问此线程');
 const changed=()=>conflict('线程或授权已变化，请重试');
 
-export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'sessions'|'queue'|'stream'|'now'>,store:Pick<SqliteStore,'users'|'access'|'threadLaunch'>,launch:ThreadLaunchService,records:Records) {
+export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'sessions'|'queue'|'stream'|'now'>,store:Pick<SqliteStore,'users'|'access'|'threadLaunch'>,launch:ThreadLaunchService,records:Records,getEmpty?:(principal:Principal|null,threadId:string)=>Promise<Result<{thread:EmptyThreadDto},DomainError>>) {
   // The opaque cursor may advance across unreadable candidates; do not expose their IDs or timestamps.
   const cursorKey=randomBytes(32);
   function encodeCursor(projectId:string,after:{updatedAt:number;threadId:string}) {
@@ -50,6 +51,7 @@ export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'ses
     return result;
   }
   return {
+    isEmpty:records.isEmpty,
     async list(principal:Principal|null,projectId:string,cursor?:string) {
       if (!validId(projectId)) return err(invalid('项目 ID 不合法'));
       const after=cursor===undefined ? null : decodeCursor(projectId,cursor);
@@ -63,6 +65,12 @@ export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'ses
       const candidates=records.candidates(projectId,after), batch=candidates.slice(0,100);
       const threads:{threadId:string;projectId:string;title:string;updatedAt:number}[]=[];
       for (const candidate of batch) {
+        if(candidate.sessionId===null) {
+          if(!getEmpty)continue;
+          const empty=await getEmpty(principal,candidate.threadId);
+          if(empty.ok && empty.value.thread.threadId===candidate.threadId && empty.value.thread.state==='empty' && empty.value.thread.projectId===projectId)threads.push({threadId:candidate.threadId,projectId,title:empty.value.thread.title??'新线程',updatedAt:candidate.updatedAt});
+          continue;
+        }
         const session=await deps.sessions.byId(asSessionId(candidate.sessionId));
         if (!session || session.originProjectId!==projectId) continue;
         if (!(await authorizeSession(deps.access,actor,project.value,session,'session.read')).ok) continue;
@@ -80,6 +88,25 @@ export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'ses
       const check=actor.user.id===b.accountId ? await launch.check(b) : null;
       if (version!==store.threadLaunch.version() || deps.now()>=expires) return err(changed());
       return ok({thread:{threadId:b.threadId,projectId:b.projectId,sessionId:b.sessionId,agentId:b.agentId,model:b.model,canSend:!!check?.ok && check.value()}});
+    },
+    async children(principal:Principal|null,threadId:string) {
+      if(!validId(threadId))return err(invalid('线程 ID 不合法'));
+      const version=store.threadLaunch.version();
+      const visible=async(id:string):Promise<{threadId:string;title:string;state:'empty'|'active'}|null>=>{
+        if(records.isEmpty(id)) {
+          const result=await getEmpty?.(principal,id);
+          return result?.ok&&result.value.thread.threadId===id&&result.value.thread.state==='empty'?{threadId:id,title:result.value.thread.title??'新线程',state:'empty'}:null;
+        }
+        const result=await read(principal,id);
+        return result.ok?{threadId:id,title:records.title(id,result.value.binding.sessionId),state:'active'}:null;
+      };
+      if(!await visible(threadId))return err(denied());
+      const children:{threadId:string;title:string;state:'empty'|'active'}[]=[];
+      for(const id of records.children(threadId)) {const item=await visible(id);if(item)children.push(item);}
+      if(version!==store.threadLaunch.version() || !await visible(threadId))return err(changed());
+      for(const child of children)if(!await visible(child.threadId))return err(changed());
+      if(version!==store.threadLaunch.version())return err(changed());
+      return ok({children});
     },
     async receipt(principal:Principal|null,threadId:string,messageId:string) {
       if (!validId(threadId)||!validId(messageId)) return err(invalid('ID 不合法'));

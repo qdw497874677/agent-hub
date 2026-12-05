@@ -566,7 +566,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     state: 'starting' | 'ready' | 'failed'; reason?: 'runtime' | 'configuration';
     modelResume?: { ref: string; model: string; proven: boolean };
     teamThreadEnvironmentDigest?: string;
-    receiptDispatch?: { deliveryId: string; dispatchAttemptId: string };
+    receiptDispatch?: { deliveryId: string; dispatchAttemptId: string; started: boolean };
     deliveries: Map<string, number>; seen: Uint8Array;
   }>();
   const optionRequests = new Map<string, { requestId: string; optionId: string; socket: WebSocket; workerId: string; start: unknown; consumed: boolean }>();
@@ -720,6 +720,14 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     if (!entry?.turnReceipts || !canInvoke(entry.capabilities, 'sessions')) return false;
     const readiness = sessionStartReadiness(sessionId, workerId);
     return readiness.state === 'ready' && readiness.startAttemptId === startAttemptId;
+  }
+  function isTurnDispatchActive(input:{sessionId:SessionId;workerId:string;startAttemptId:string;dispatchAttemptId:string;deliveryId:string}):boolean {
+    const entry=online(input.workerId), start=starts.get(input.sessionId), dispatch=start?.receiptDispatch;
+    return !!entry?.turnStarted && !!entry.socket && entry.socket.readyState===WebSocket.OPEN && !!start && start.socket===entry.socket && start.workerId===input.workerId && start.attemptId===input.startAttemptId && placement.get(input.sessionId)===input.workerId && supportsTurnReceipt(input.sessionId,input.workerId,input.startAttemptId) && !!dispatch?.started && dispatch.deliveryId===input.deliveryId && dispatch.dispatchAttemptId===input.dispatchAttemptId;
+  }
+  function supportsWorkerTurnStarted(workerId:string):boolean {
+    const entry=online(workerId);
+    return !!entry?.turnStarted && !!entry.socket && entry.socket.readyState===WebSocket.OPEN && canInvoke(entry.capabilities,'sessions');
   }
   function supportsTeamThreadEnvironment(environment: import('@agent-hub/domain').TeamThreadEnvironment, workspaceRoot: string): boolean {
     const entry = online(environment.workerId);
@@ -903,6 +911,11 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       }
     }
     // A send exception is ambiguous: never mark it as provably unsent.
+    // Invalidate the prior delivery even if sending its successor is ambiguous.
+    if (command.kind === 'prompt' && command.deliveryId && command.dispatchAttemptId) {
+      const start = starts.get(command.sessionId);
+      if (start) delete start.receiptDispatch;
+    }
     try {
       entry.socket.send(JSON.stringify(command));
     } catch {
@@ -911,7 +924,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     if (newProof) newProof.deliveries.set(newProof.deliveryId, 1);
     if (command.kind === 'prompt' && command.deliveryId && command.dispatchAttemptId) {
       const start = starts.get(command.sessionId);
-      if (start) start.receiptDispatch = { deliveryId: command.deliveryId, dispatchAttemptId: command.dispatchAttemptId };
+      if (start) start.receiptDispatch = { deliveryId: command.deliveryId, dispatchAttemptId: command.dispatchAttemptId, started:false };
     }
     if (command.kind === 'start_session') {
       entry.branchAttempts.delete(command.sessionId);
@@ -1665,8 +1678,10 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         if (!entry.turnStarted || !canInvoke(entry.capabilities, 'sessions')) return;
         const { sessionId, startAttemptId, dispatchAttemptId, deliveryId, startedAt } = frame;
         const sender = entry;
+        const start=starts.get(sessionId), dispatch=start?.receiptDispatch;
         void hooks.onTurnStarted?.(sender.workerId, sessionId as SessionId, startAttemptId, dispatchAttemptId, deliveryId, startedAt).then(committed => {
           if (!committed || sender.socket !== socket || registry.get(sender.workerId) !== sender || socket.readyState !== WebSocket.OPEN) return;
+          if (start && starts.get(sessionId)===start && start.socket===socket && start.workerId===sender.workerId && start.attemptId===startAttemptId && placement.get(sessionId)===sender.workerId && dispatch && start.receiptDispatch===dispatch && dispatch.deliveryId===deliveryId && dispatch.dispatchAttemptId===dispatchAttemptId && supportsTurnReceipt(sessionId as SessionId,sender.workerId,startAttemptId)) dispatch.started=true;
           socket.send(JSON.stringify({ kind: 'turn_started_ack_v1', sessionId, startAttemptId, dispatchAttemptId, deliveryId } satisfies ServerToWorker));
         }).catch(() => hooks.onLog?.('回合开始回执未确认；Worker 保留原回执'));
         return;
@@ -1674,6 +1689,10 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       if (frame.type === 'turn_receipt_v1') {
         if (!entry.turnReceipts || !canInvoke(entry.capabilities, 'sessions') || isUnknownOutcomeEnded(frame.event)) return;
         const { sessionId, startAttemptId, dispatchAttemptId, event } = frame;
+        // End arrival immediately fences a delayed started commit. A stale end
+        // cannot clear a newer dispatch or a different runtime generation.
+        const current=starts.get(sessionId);
+        if(current?.socket===socket && current.workerId===entry.workerId && current.attemptId===startAttemptId && current.receiptDispatch?.deliveryId===event.deliveryId && current.receiptDispatch.dispatchAttemptId===dispatchAttemptId) delete current.receiptDispatch;
         // After reconnect this socket need not host any runtime. Authority comes from the
         // original durable claim, not hello.sessions, idle, or the current start.
         // The session queue may be waiting for an RPC reply on this socket. Schedule the
@@ -1682,8 +1701,6 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         void hooks.onTurnReceipt?.(sender.workerId, sessionId as SessionId, startAttemptId, dispatchAttemptId, event, entry.turnStarted ? frame.endedAt : undefined).then((committed) => {
           if (!committed || sender.socket !== socket || registry.get(sender.workerId) !== sender || socket.readyState !== WebSocket.OPEN) return;
           socket.send(JSON.stringify({ kind: 'turn_receipt_ack_v1', sessionId, startAttemptId, dispatchAttemptId, deliveryId: event.deliveryId } satisfies ServerToWorker));
-          const start = starts.get(sessionId);
-          if (start?.attemptId === startAttemptId && start.receiptDispatch?.dispatchAttemptId === dispatchAttemptId) delete start.receiptDispatch;
         }).catch(() => hooks.onLog?.('回合回执未确认；Worker 保留原回执'));
         return;
       }
@@ -1855,9 +1872,13 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           if (!entry.turnReceipts || !start || start.socket !== socket || start.workerId !== from || start.attemptId !== frame.startAttemptId ||
               placement.get(frame.sessionId) !== from || start.receiptDispatch?.deliveryId !== frame.deliveryId ||
               start.receiptDispatch.dispatchAttemptId !== frame.dispatchAttemptId) return;
+          // A refusal is incompatible with current execution, even while its
+          // durable handler is pending. Replace the object to fence a late start.
+          start.receiptDispatch = {...start.receiptDispatch, started:false};
+          const refusedDispatch = start.receiptDispatch;
           const sender = entry;
           void hooks.onTurnReceiptRefused?.(from, frame.sessionId as SessionId, frame.deliveryId, frame.startAttemptId, frame.dispatchAttemptId).then((refused) => {
-            if (!refused || starts.get(frame.sessionId) !== start || start.receiptDispatch?.dispatchAttemptId !== frame.dispatchAttemptId) return;
+            if (!refused || starts.get(frame.sessionId) !== start || start.receiptDispatch !== refusedDispatch) return;
             delete start.receiptDispatch;
             start.state = 'failed';
             start.reason = 'runtime';
@@ -2152,6 +2173,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     acceptModelResume,
     sessionStartReadiness,
     supportsTurnReceipt,
+    isTurnDispatchActive,
+    supportsWorkerTurnStarted,
     supportsTeamThreadEnvironment,
     supportsTeamThreadGeneration,
     supportsTurnModel,

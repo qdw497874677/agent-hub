@@ -4,8 +4,11 @@ import type { SettingsDto } from '../api.ts';
 import { at, errorText, useAdminAction } from './shared.tsx';
 import { ManagementSection as Section, ManagementPanel as Panel, ManagementStatus as Empty, managementRow } from '../../ui/management.tsx';
 import { WorkdirTerminalSettings } from './workdir-terminal-settings.tsx';
+import { ThreadToolSettings } from '../../surfaces/workbench/thread-tool-settings.tsx';
+import { useAccount } from '../account-context.ts';
 
 export function Overview() {
+  const account = useAccount();
   const overview = useQuery({ queryKey: ['admin', 'overview'], queryFn: adminApi.overview, refetchInterval: 15_000 });
   const data = overview.data;
   const stats: [string, string][] = data
@@ -74,6 +77,7 @@ export function Overview() {
         </Panel> : null}
       </Section>
       <PlatformSettings />
+      {account?.clusterAdmin && <ThreadToolSettings key={account.id} accountId={account.id} admin />}
       <WorkdirTerminalSettings />
     </>
   );

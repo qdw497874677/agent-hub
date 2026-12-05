@@ -133,6 +133,14 @@ import { parseTeamThreadEnvironments, findTeamThreadEnvironment, teamThreadStart
 import { createThreadTurnsService } from './thread-turns.ts';
 import { createThreadAutomationService } from './thread-automation.ts';
 import { createThreadAutomationSourceAuthority } from './thread-automation-authority.ts';
+import { createThreadOpenService, createThreadOpenDispatchGate } from './thread-open.ts';
+import { createThreadOpenForkBridge } from './thread-open-fork.ts';
+import { createForkWindowEvidence } from './thread-fork-model-window.ts';
+import { createThreadOpenSourcePolicies } from './thread-open-authority.ts';
+import { createThreadOpenAgentAuthority } from './thread-open-agent-authority.ts';
+import { createThreadOpenRuntimeProof } from './thread-open-runtime-proof.ts';
+import { createSqliteThreadToolPolicy, createThreadOpenAgentEvidence } from '@agent-hub/storage-sqlite';
+import { createThreadToolProvider } from './thread-tool-mcp.ts';
 import { createSqliteThreadAutomation } from '@agent-hub/storage-sqlite';
 import { createThreadDispatchService, type ThreadDispatchAdapters } from './thread-dispatch.ts';
 import { createThreadEventsService } from './thread-events.ts';
@@ -349,8 +357,7 @@ const deps: Deps = {
     async allowDelivery(id, deliveryId) {
       const binding = store.threadLaunch.bySession(id);
       if (!binding) return err(unavailable('无法核实对话执行段'));
-      const result = store.threadDispatch.managed(binding.threadId)
-        ? await threadDispatch.check(binding, deliveryId) : await threadLaunch.check(binding, deliveryId);
+      const result = await authorizeBoundDelivery(binding, deliveryId);
       if (!result.ok) return result;
       const automated=await threadAutomation.checkDelivery(binding.threadId,deliveryId);
       return result.value() && automated.ok && automated.value() ? ok(undefined) : err(unavailable('对话授权已变化'));
@@ -549,6 +556,7 @@ const deps: Deps = {
           scopes: projectSessionGrant.toolScopes,
           extraScopes: async (input) => [
             ...(botsV2?.isBound(input.session.id) ? [BOT_TOOL_SCOPE] : []),
+            ...await threadAgentAuthority.extraScopes(input.session, input.actor),
             ...await workspaceDelegateScopes(input),
             ...await projectSessionGrant.projectExtraScopes(input)
           ]
@@ -610,7 +618,7 @@ const deps: Deps = {
           return err({...unavailable('消息与已受理内容不一致，未发送'), deliveryDeferred:true as const});
         }
         const managed = store.threadDispatch.managed(threadBinding.threadId);
-        const allowed = managed ? await threadDispatch.check(threadBinding, delivery.id) : await threadLaunch.check(threadBinding, delivery.id);
+        const allowed = await authorizeBoundDelivery(threadBinding, delivery.id);
         if (!allowed.ok || !allowed.value()) return err({...unavailable('对话的权限或落点已变化，消息未发送'), ...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
         const automationAllowed=await threadAutomation.checkDelivery(threadBinding.threadId,delivery.id);
         if(!automationAllowed.ok||!automationAllowed.value()||!allowed.value())return err({...unavailable('自动化授权已变化，消息未发送'),...(effective.kind==='prompt'?{deliveryDeferred:true as const}:{})});
@@ -893,7 +901,36 @@ const threadDispatch = createThreadDispatchService(deps, store, threadLaunch, st
 schedules.every(1_000, () => { void threadDispatch.reconcile().catch(() => log('对话队首未推进，已保留原消息')); });
 const threadTurnRows = createSqliteThreadTurns(store.db);
 const threadOrganizationRows = createSqliteThreadOrganization(store.db);
-const threadTurns = createThreadTurnsService(deps, store, threadLaunch, threadTurnRows);
+const threadToolPolicy = createSqliteThreadToolPolicy(store.db);
+const threadOpenPrincipal = (id: string) => loadActor(store.users, store.access, id, 'thread-open');
+const threadAgentAuthority = createThreadOpenAgentAuthority({
+  evidence: createThreadOpenAgentEvidence(store.db), policy: threadToolPolicy, now: deps.now,
+  supportsStarted: worker => serverGateway?.gateway.supportsWorkerTurnStarted?.(worker) === true,
+  loadPrincipal: threadOpenPrincipal, checkBinding: threadLaunch.check,
+  currentDispatch: createThreadOpenRuntimeProof({
+    isTurnDispatchActive: tuple => serverGateway?.gateway.isTurnDispatchActive?.(tuple) === true
+  })
+});
+const threadSources = createThreadOpenSourcePolicies(deps, store, threadLaunch, {
+  turns: threadTurnRows, organization: threadOrganizationRows, shared: collaborationRows.enrolled
+});
+const threadOpenPolicies = { ...threadSources, attestAgent: threadAgentAuthority.attestAgent };
+const forkWindowEvidence = createForkWindowEvidence(store.sessions, () => serverGateway?.gateway);
+const threadFork = createThreadOpenForkBridge(store, deps, {
+  ...threadOpenPolicies, targetWindow: async (worker, agent, model, source) =>
+    await threadTargetWindow(worker, agent, model) ?? await forkWindowEvidence.read(worker, agent, model, source),
+  historyPolicy: threadHistoryPolicy(readEnv('HUB_THREAD_HISTORY_RECIPIENTS') ?? undefined)
+});
+const threadOpen = createThreadOpenService(store.threadLaunch.open, threadOpenPolicies, deps.now, threadLaunch, deps.stream, threadFork);
+const threadOpenGate = createThreadOpenDispatchGate(store, threadOpenPolicies, threadOpenPrincipal, threadLaunch, threadFork);
+async function authorizeBoundDelivery(binding: NonNullable<ReturnType<typeof store.threadLaunch.bySession>>, deliveryId: string) {
+  const explicit = await threadOpenGate(binding, deliveryId);
+  if (explicit.kind === 'denied') return err(unavailable('对话创建来源、授权或执行段已变化'));
+  if (explicit.kind === 'allowed') return ok(explicit.fence);
+  return store.threadDispatch.managed(binding.threadId)
+    ? threadDispatch.check(binding, deliveryId) : threadLaunch.check(binding, deliveryId);
+}
+const threadTurns = createThreadTurnsService(deps, store, threadLaunch, threadTurnRows, threadSources.getEmpty);
 const threadAutomationRecords = createSqliteThreadAutomation(store.db);
 const automationAuthorityInput = {
   deps, store, records: store.threadDispatch,
@@ -1266,6 +1303,7 @@ const assetDeps: AssetReviewDeps = {
 toolGateway = wireTools({
   deps, store, readEnv, messageBus, groupChat, botOfSession, contextService, filesService, gitService, memoryService,
   projectScriptRunner: threadProjectScripts.runChecks,
+  threadTools: createThreadToolProvider({ ...threadAgentAuthority, open: threadOpen.open, receipt: threadOpen.receipt }),
   providerWiring, githubClient, teamTokenOf, githubReposFor, subjectOf, enqueueDispatch,
   workspaceReportTools: workspaceReport.provider,
   ...(hubCredentials ? { projectRepositoryTools: createProjectRepoReadTool({
@@ -1308,12 +1346,14 @@ toolGateway = wireTools({
     }),
     scopes: { read: projectToolScope('project:read'), write: projectToolScope('asset:write') }
   }),
-  projectSessionScopeCap: botsV2Enabled
-    ? async (session, actor) => {
-      const cap = await projectSessionGrant.toolScopeCap(session, actor);
-      return cap && botsV2?.isBound(session.id) ? [...cap, BOT_TOOL_SCOPE] : cap;
-    }
-    : projectSessionGrant.toolScopeCap,
+  projectSessionScopeCap: async (session, actor) => {
+    const cap = await projectSessionGrant.toolScopeCap(session, actor);
+    const approved = await threadAgentAuthority.extraScopes(session, actor);
+    // The legacy cap owns its old scopes; only the Thread policy can contribute
+    // its separate optional scope, and never if legacy admission failed closed.
+    return cap === null ? await threadAgentAuthority.scopeCap(session, actor)
+      : cap.length === 0 ? [] : [...cap, ...(botsV2Enabled && botsV2?.isBound(session.id) ? [BOT_TOOL_SCOPE] : []), ...approved];
+  },
   ...(botsV2Enabled ? { toolGuard: async (sessionId: string, tool: string) => (botsV2 ? botsV2.toolGuard(sessionId, tool) : null), askedByFooter: async (sessionId: string) => (botsV2 ? botsV2.askedByFooter(sessionId) : null) } : {}),
   // 懒转发：botsV2 在工具装配之后才建；每次调用时再取，后续阶段加的工具方法也自动跟上。
   ...(botsV2Enabled ? { botTools: createBotToolProvider(new Proxy({} as BotToolsPort, {
@@ -1557,6 +1597,10 @@ serverGateway = createServerGateway({
   onSessionStartChanged(workerId, sessionId, sessionStart) {
     // This hook is emitted only after gateway acceptance on the exact socket/start.
     // Startup is not a completed turn: wake a queued head without releasing in-flight work.
+    if (sessionStart?.ready && sessionStart.isCurrent()) {
+      forkWindowEvidence.observe(workerId, sessionId, sessionStart.attemptId, sessionStart.connectionId,
+        sessionStart.ready.agentSessionRef, sessionStart.ready.options);
+    }
     fromWorker(workerId, sessionId, async () => {
       if (await deps.queue.run(sessionId, () => modelResume.changed(workerId, sessionId, sessionStart))) return;
       const handoff = await handoffRecord(deps, sessionId);
@@ -1966,6 +2010,7 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
   turnStarts,
   threadDrafts: createSqliteThreadDrafts(store.db),
   humanThreads: {
+    open: threadOpen, getEmpty: threadSources.getEmpty, forkConsent: threadFork, toolPolicy: threadToolPolicy,
     collaboration:threadCollaboration,
     details: createThreadDetailsService(deps, store, {
       current: threadTurnRows.byThread, canonical: threadOrganizationRows.canonical, shared: collaborationAuthority.enrolled, grant:collaborationAuthority.access,
@@ -1981,7 +2026,7 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
       },
     }),
     scripts: threadProjectScripts,
-    organization: createThreadOrganizationService(deps,store,threadTurnRows,threadOrganizationRows),
+    organization: createThreadOrganizationService(deps,store,threadTurnRows,threadOrganizationRows,threadSources.getEmpty),
     steer: createThreadSteerService(deps,store,threadLaunch,createSqliteThreadSteer(store.db),deps.gateway,collaborationAuthority),
     launch: threadLaunch,
     turns: threadTurns,

@@ -213,6 +213,9 @@ import { installModelFavoritesRoutes } from './model-favorites-routes.ts';
 import { installThreadDraftRoutes } from './thread-draft-routes.ts';
 import { installThreadLaunchRoutes } from './thread-launch-routes.ts';
 import { installThreadTurnsRoutes } from './thread-turns-routes.ts';
+import { installThreadOpenRoutes } from './thread-open-routes.ts';
+import { installThreadForkConsentRoutes } from './thread-fork-consent-routes.ts';
+import { installThreadToolPolicyRoutes } from './thread-tool-policy-routes.ts';
 import { installLegacyThreadViewRoutes } from './legacy-thread-view-routes.ts';
 import { installThreadEventsRoutes } from './thread-events-routes.ts';
 import { installThreadApprovalRoutes } from './thread-approval-routes.ts';
@@ -328,6 +331,10 @@ export interface AppOptions {
   readonly modelFavorites?: Parameters<typeof installModelFavoritesRoutes>[1];
   readonly threadDrafts?: Parameters<typeof installThreadDraftRoutes>[1];
   readonly humanThreads?: {
+    readonly open?: Parameters<typeof installThreadOpenRoutes>[1];
+    readonly forkConsent?: Parameters<typeof installThreadForkConsentRoutes>[1];
+    readonly getEmpty?: Parameters<typeof installThreadTurnsRoutes>[4];
+    readonly toolPolicy?: Parameters<typeof installThreadToolPolicyRoutes>[1];
     readonly details?: Parameters<typeof installThreadDetailsRoutes>[1];
     readonly timing?: Parameters<typeof installThreadTurnTimingRoutes>[1];
     readonly automation?: Parameters<typeof installThreadAutomationRoutes>[1];
@@ -513,6 +520,9 @@ export function createApp(options: AppOptions): Hono {
     if (options.humanThreads?.details) installThreadDetailsRoutes(app, options.humanThreads.details, principalOf);
     if (options.humanThreads?.timing) installThreadTurnTimingRoutes(app, options.humanThreads.timing, principalOf);
     if (options.humanThreads?.automation) installThreadAutomationRoutes(app, options.humanThreads.automation, principalOf);
+    if (options.humanThreads?.open) installThreadOpenRoutes(app, options.humanThreads.open, principalOf);
+    if (options.humanThreads?.forkConsent) installThreadForkConsentRoutes(app, options.humanThreads.forkConsent, principalOf);
+    if (options.humanThreads?.toolPolicy) installThreadToolPolicyRoutes(app, options.humanThreads.toolPolicy, principalOf);
     installAccess(app, deps, subjectOf);
     installDevelopmentServicesRoutes(app, options.developmentServices, principalOf);
     options.installDevelopmentBrowser?.(app);
@@ -560,7 +570,7 @@ export function createApp(options: AppOptions): Hono {
       installThreadOrganizationRoutes(app, options.humanThreads.organization, principalOf);
       installThreadSteerRoutes(app, options.humanThreads.steer, principalOf);
       installThreadLaunchRoutes(app, options.humanThreads.launch, principalOf);
-      installThreadTurnsRoutes(app, options.humanThreads.turns, principalOf, options.humanThreads.dispatch);
+      installThreadTurnsRoutes(app, options.humanThreads.turns, principalOf, options.humanThreads.dispatch, options.humanThreads.getEmpty);
       installThreadEventsRoutes(app, options.humanThreads.events, principalOf);
       installThreadApprovalRoutes(app, options.humanThreads.approvals, principalOf);
       installLegacyThreadViewRoutes(app, options.humanThreads.legacy, principalOf);

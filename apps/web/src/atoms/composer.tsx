@@ -3,6 +3,7 @@ import type { AttachmentInputDto, CapabilityDto, ModelSelection, SessionDto } fr
 import { api } from '../shell/api.ts';
 import { checkAdd, filterCommands, formatBytes, mentionDraft, toInput, triggerAt, type SlashCommand } from './attachments.ts';
 import { readDraft } from './commands.ts';
+import type { ComposerCommand } from './commands-host.ts';
 import { ComposerEditor, type ComposerEditorHandle } from './composer-editor.tsx';
 import { OptionControls, OptionFeedbackNotice } from './options.tsx';
 import { useSessionOptions } from './session-options.tsx';
@@ -219,14 +220,15 @@ export function Composer({
     };
   }, [mentionQuery, projectId]);
 
-  const options: readonly { key: string; label: string; hint: string; pick: () => void }[] =
+  const options: readonly { key: string; label: string; hint: string; disabled?: boolean; pick: () => void }[] =
     trigger === null
       ? []
       : trigger.kind === '/'
         ? filterCommands(commands, trigger.query).map((command) => ({
-            key: command.name,
+            key: `${(command as ComposerCommand).source ?? '运行时'}:${command.name}`,
             label: `/${command.name}`,
-            hint: command.hint,
+            hint: `${(command as ComposerCommand).source ?? '运行时'} · ${command.hint}`,
+            disabled: (command as ComposerCommand).disabled,
             pick: () => runCommand(command)
           }))
         : denied
@@ -300,15 +302,16 @@ export function Composer({
   }
 
   function runCommand(command: SlashCommand): void {
+    if ((command as ComposerCommand).disabled) return;
     if (command.insert !== undefined) {
       replaceTrigger(command.insert);
       area.current?.focus();
       return;
     }
-    replaceTrigger('');
-    command.run().then(
-      () => setNotice(null),
-      (failure: unknown) => setNotice((failure as Error).message)
+    const original = area.current?.text();
+    Promise.resolve().then(() => command.run()).then(
+      () => { if (area.current?.text() === original) replaceTrigger(''); setNotice(null); },
+      (failure: unknown) => { setTrigger(null); setNotice((failure as Error).message); }
     );
   }
 
@@ -408,6 +411,7 @@ export function Composer({
 
   /** 编辑器里按下的键：发送 / 发送并新建 / 命令面板导航。返回 true 表示吃掉了这一下。 */
   function onEditorKey(event: KeyboardEvent): boolean {
+    if (event.isComposing || event.keyCode === 229 || area.current?.composing()) return false;
     const action = composerKeyAction(event, sendKey, coarsePointer());
     // 发送并新建排在命令面板前面：这是明确要发消息的手势，不该被弹出列表吃掉
     if (action === 'send-and-new') {
@@ -479,7 +483,9 @@ export function Composer({
             <li key={option.key} role="option" aria-selected={index === active} className="px-1">
               <button
                 type="button"
-                className={`flex min-h-11 w-full items-center gap-2 rounded-control px-2 py-2.5 text-left text-sub md:min-h-0 md:py-1.5 ${
+                disabled={option.disabled}
+                aria-disabled={option.disabled}
+                className={`flex min-h-11 w-full items-center gap-2 rounded-control px-2 py-2.5 text-left text-sub disabled:opacity-50 md:min-h-0 md:py-1.5 ${
                   index === active ? 'bg-selected text-primary' : 'text-secondary hover:bg-hover'
                 }`}
                 onMouseDown={(event) => event.preventDefault()}

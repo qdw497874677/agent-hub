@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { applyEvent, type Session, type SessionEvent } from '@agent-hub/domain';
 import { inTransaction } from './tx.ts';
 import { initializeThreadDraftSchema } from './thread-drafts.ts';
+import { createSqliteThreadOpen } from './thread-open.ts';
 
 export interface LaunchBody {
   text: string; projectId: string; workspaceId: string; workerId: string; agentId: string; model: string;
@@ -50,6 +51,7 @@ export function createThreadLaunch(db: DatabaseSync, saveSession: (session: Sess
     return { receipt: {threadId:String(row.thread_id),bindingId:String(row.binding_id),turnId:String(row.turn_id),sessionId:String(row.session_id),deliveryId:String(row.delivery_id),draftId:String(row.draft_id),commandId:String(row.command_id),revision:Number(row.revision)}, semanticHash:String(row.semantic_hash), projectId:String(row.project_id) };
   }
   return {
+    open: createSqliteThreadOpen(db,saveSession),
     version, original, matchesBody: (semanticHash:string, body:LaunchBody) => semanticHash === digest(body),
     bySession(id: string): LaunchBinding | undefined {
       const row=db.prepare(`SELECT thread_id AS threadId,id AS bindingId,session_id AS sessionId,account_id AS accountId,project_id AS projectId,

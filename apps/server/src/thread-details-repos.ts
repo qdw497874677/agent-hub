@@ -1,5 +1,5 @@
 import type { ThreadDetailsRepo } from '@agent-hub/contract';
-import { asWorkspaceId, sameRepoUrl, type GitWorkflowService, type Project, type Session, type Subject, type WorkspaceFilesService, type WorkspaceRepository } from '@agent-hub/domain';
+import { asWorkspaceId, sameRepoUrl, type FilesContextMember, type GitWorkflowService, type Project, type Session, type Subject, type WorkspaceFilesService, type WorkspaceRepository } from '@agent-hub/domain';
 
 /** Caller has authorized the current session and project; services recheck file access. */
 export async function projectThreadDetailsRepos(input: {
@@ -7,18 +7,20 @@ export async function projectThreadDetailsRepos(input: {
   files: Pick<WorkspaceFilesService, 'context' | 'changes' | 'compareBranch'>;
   git: Pick<GitWorkflowService, 'state'>;
   workspaces: Pick<WorkspaceRepository, 'byId'>;
+  selected?: { member: FilesContextMember; grouped: boolean };
 }): Promise<ThreadDetailsRepo[] | undefined> {
   const { subject, session, project, files, git, workspaces } = input;
-  const context = await files.context(subject, session.id);
-  if (!context.ok) return undefined;
-  const members = context.value.group?.members ?? (session.workspaceId ? [{ workspaceId: session.workspaceId, name: '', state: 'ready' as const }] : []);
+  const context = input.selected ? undefined : await files.context(subject, session.id);
+  if (context && !context.ok) return undefined;
+  const group = context?.ok ? context.value.group : undefined;
+  const members = input.selected ? [input.selected.member] : group?.members ?? (session.workspaceId ? [{ workspaceId: session.workspaceId, name: '', state: 'ready' as const }] : []);
   return Promise.all(members.map(async (member): Promise<ThreadDetailsRepo> => {
     const workspace = await workspaces.byId(asWorkspaceId(member.workspaceId));
     const matching = workspace?.repoUrl ? project.repos.filter((r) => sameRepoUrl(r.url, workspace.repoUrl!)) : [];
     const repo = matching.length === 1 && (!('repoId' in member) || !member.repoId || member.repoId === matching[0]!.id) ? matching[0] : undefined;
     const result: ThreadDetailsRepo = { workspaceId: member.workspaceId, name: member.name || repo?.name || '工作区', ...(repo ? { repoId: repo.id } : {}), state: member.state };
     if (member.state !== 'ready') return result;
-    const selector = context.value.group ? member.workspaceId : undefined;
+    const selector = (input.selected?.grouped ?? !!group) ? member.workspaceId : undefined;
     const state = await git.state(subject, session.id, selector);
     if (!state.ok) return { ...result, state: 'unavailable' };
     if (!state.value.isGit) return { ...result, state: 'not-git' };

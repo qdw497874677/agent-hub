@@ -10,7 +10,7 @@ export { PopoverContent } from '../ui/popover.tsx';
 
 const FOCUS = 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring';
 
-export function PickerPanel({ current, currentModel, draftModel, freshness, next, alternatives, catalogNotice, search, close, select }: Pick<SessionModelPickerProps, 'current' | 'currentModel' | 'draftModel' | 'freshness' | 'next' | 'alternatives' | 'catalogNotice'> & {
+export function PickerPanel({ current, currentModel, startupModel, draftModel, freshness, next, alternatives, catalogNotice, search, close, select }: Pick<SessionModelPickerProps, 'current' | 'currentModel' | 'startupModel' | 'draftModel' | 'freshness' | 'next' | 'alternatives' | 'catalogNotice'> & {
   search: RefObject<HTMLInputElement | null>;
   close: () => void;
   select: (row: SessionModelRow) => void;
@@ -82,6 +82,12 @@ export function PickerPanel({ current, currentModel, draftModel, freshness, next
             onBlur={() => { composing.current = false; }} />
           {query ? <button type="button" onClick={clear} aria-label="清空搜索" title="清空搜索"
             className={`grid size-[44px] shrink-0 place-items-center rounded-control text-secondary hover:bg-hover ${FOCUS}`}><Icon name="x" size={15} /></button> : null}
+        </div>
+        <div data-testid="session-model-sources" className="shrink-0 border-b border-hair px-2 py-1 text-meta text-secondary [overflow-wrap:anywhere]">
+          {draftModel ? <div>本次选择：{draftModel}</div> : null}
+          {currentModel ? <div>{freshness.model ? '运行时报告' : '最近报告，当前未确认'}：{currentModel}</div> : null}
+          {startupModel ? <div>启动设置：{startupModel}</div> : null}
+          {!draftModel && !currentModel && !startupModel ? '模型来源尚未报告' : null}
         </div>
         <div className={`flex shrink-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 border-b border-hair px-2 py-1 text-meta ${notice?.warning ? 'bg-warning-bg' : ''}`}>
           <span className="min-w-0 truncate font-medium text-primary" title={browsingFavorites ? '收藏模型' : scope.label}>{browsingFavorites ? '收藏模型' : scope.label}

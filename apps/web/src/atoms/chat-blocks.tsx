@@ -1045,8 +1045,8 @@ export function ChatBlock({
     // 排队中的消息还不能引用，但这一行照样占着高度：状态切换时气泡和下面那一行都不动。
     const quotable = onQuoteMessage !== undefined && provenance.kind === 'ordinary' && block.text.trim() !== '';
     const canQuote = quotable && !queued;
-    const actions = canQuote || onRewind ? (
-      <MessageActions key={sessionId} text={canQuote ? block.text : ''} onQuote={canQuote ? onQuoteMessage : undefined} onRewind={onRewind} at={messageTime(sessionId, block.seq)} align="end" className="min-w-0 max-w-full" />
+    const actions = (provenance.kind === 'ordinary' && block.text.trim()) || onRewind ? (
+      <MessageActions key={sessionId} text={provenance.kind === 'ordinary' ? block.text : ''} onQuote={canQuote ? onQuoteMessage : undefined} onRewind={onRewind} at={messageTime(sessionId, block.seq)} align="end" className="min-w-0 max-w-full" />
     ) : null;
     return (
       <div className="group/message flex min-w-0 flex-col items-end gap-1.5" data-testid="msg-user">
@@ -1119,7 +1119,7 @@ export function ChatBlock({
   }
   if (block.kind === 'thinking') return <ThinkingBlock text={block.text} settings={settings} live={last && running && !stale} />;
   if (block.kind === 'text') {
-    const actions = onQuoteMessage && block.text.trim() ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} at={messageTime(sessionId, block.seq)} live={last && running && !stale} /> : null;
+    const actions = block.text.trim() ? <MessageActions key={sessionId} text={block.text} onQuote={onQuoteMessage} at={messageTime(sessionId, block.seq)} live={last && running && !stale} /> : null;
     return (
       <div data-testid="msg-assistant" className="group/message relative flex min-w-0 flex-col gap-0.5">
         <LogMarkdown body={block.text} className="text-chat text-primary/90" />

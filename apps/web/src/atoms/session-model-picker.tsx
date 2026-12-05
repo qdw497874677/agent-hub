@@ -194,7 +194,6 @@ export function SessionModelPicker({ current, currentModel, startupModel, draftM
       onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
       <span className="flex shrink-0"><SessionAgentMark agentId={current.id} size={14} /></span>
       <span className={`min-w-0 flex-1 truncate ${loadFailed ? 'text-warning' : ''}`}>{loadFailed ? '未载入' : short}</span>
-      {!draftModel && !freshness.model && title ? <span className="shrink-0 text-tertiary">{currentModel ? '上次' : '启动设置'}</span> : null}
       {pending ? <span title="正在切换" className="shrink-0 text-warning"><Icon name="activity" size={13} /></span> : null}
       {loadFailed ? <Icon name="warning" size={12} className="shrink-0 text-warning" />
         : loading ? <Icon name="activity" size={12} className="shrink-0 text-secondary" />
@@ -211,7 +210,7 @@ export function SessionModelPicker({ current, currentModel, startupModel, draftM
         finalFocus={() => anchorVisible.current && visible(trigger.current) ? true : fallbackFocus(origin.current)}
         className="grid w-[min(410px,calc(100vw-16px),var(--available-width))] grid-cols-[50px_minmax(0,1fr)] overflow-hidden"
         onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
-        <Body key={current.id} current={current} currentModel={currentModel} draftModel={draftModel} freshness={freshness} next={next}
+        <Body key={current.id} current={current} currentModel={currentModel} startupModel={startupModel} draftModel={draftModel} freshness={freshness} next={next}
           alternatives={alternatives} catalogNotice={catalogNotice} search={search}
           close={() => setOpen(false)} select={(row) => {
             if (selection.current) return;

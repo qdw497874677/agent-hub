@@ -7,10 +7,19 @@ import { admittedPrompt } from './admitted-prompt.ts';
 import { insertPromptInQueue } from './deliveries.ts';
 import { inTransaction } from './tx.ts';
 import { initializeManagedThreadSchema } from './thread-dispatch.ts';
+import { openFirstEvidence } from './thread-open.ts';
 
 export type TurnReceipt = { threadId:string; bindingId:string; turnId:string; sessionId:string; deliveryId:string; messageId:string; seq:number; turn:number };
 const digest = (text:string) => createHash('sha256').update(JSON.stringify({text})).digest('hex');
 type Prompt = Extract<SessionEvent,{kind:'prompt'}>;
+
+/** Positive, exact evidence for a first turn created by OpenThread, never a legacy receipt. */
+export function openFirst(db:DatabaseSync,threadId:string) {
+  const first=openFirstEvidence(db,threadId);
+  if(!first)return null;
+  const row=db.prepare('SELECT turn FROM journal WHERE session_id=? AND seq=?').get(first.sessionId,first.seq);
+  return row?{...first,turn:Number(row.turn)}:null;
+}
 
 /** Call after createThreadLaunch has initialized the thread tables. */
 export function createSqliteThreadTurns(db:DatabaseSync) {
@@ -20,6 +29,7 @@ export function createSqliteThreadTurns(db:DatabaseSync) {
     turn_id TEXT NOT NULL REFERENCES human_thread_turns(id), semantic_hash TEXT NOT NULL,
     PRIMARY KEY(account_id,thread_id,message_id))`);
   function byThread(threadId:string):LaunchBinding|undefined {
+    if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_thread_open_records'").get() && db.prepare('SELECT 1 FROM human_thread_open_records WHERE thread_id=?').get(threadId) && !openFirst(db,threadId))return undefined;
     const row=db.prepare(`SELECT b.thread_id AS threadId,b.id AS bindingId,b.session_id AS sessionId,b.account_id AS accountId,b.project_id AS projectId,
       b.workspace_id AS workspaceId,b.worker_id AS workerId,b.root,b.agent_id AS agentId,b.model,b.options
       FROM human_thread_bindings b JOIN human_threads t ON t.id=b.thread_id AND t.account_id=b.account_id AND t.project_id=b.project_id WHERE t.id=?
@@ -38,7 +48,13 @@ export function createSqliteThreadTurns(db:DatabaseSync) {
       WHERE r.account_id=? AND r.thread_id=? AND r.command_id=?`).all(b.accountId,b.threadId,messageId);
     const legacy=db.prepare(`SELECT COUNT(*) n FROM journal WHERE session_id=? AND type='prompt' AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.clientMessageId')=? ELSE 0 END`).get(b.sessionId,messageId)!;
     const legacyReceipt=db.prepare('SELECT 1 FROM human_prompt_receipt WHERE session_id=? AND client_message_id=?').get(b.sessionId,messageId);
-    if (legacyReceipt || rows.length+first.length>1 || Number(legacy.n)!==rows.length+first.length) return {kind:'conflict'};
+    const opened=openFirst(db,b.threadId);
+    const openedFirst=opened?.messageId===messageId ? opened : null;
+    if (legacyReceipt || rows.length+first.length+Number(!!openedFirst)>1 || Number(legacy.n)!==rows.length+first.length+Number(!!openedFirst)) return {kind:'conflict'};
+    if(openedFirst) {
+      if(openedFirst.authorKind!=='human'||openedFirst.bindingId!==b.bindingId||openedFirst.sessionId!==b.sessionId)return {kind:'conflict'};
+      return {kind:'found',hash:digest(openedFirst.text),receipt:{threadId:b.threadId,bindingId:b.bindingId,turnId:openedFirst.turnId,sessionId:b.sessionId,deliveryId:openedFirst.deliveryId,messageId,seq:openedFirst.seq,turn:openedFirst.turn}};
+    }
     const row=rows[0] ?? first[0];
     if (!row) return {kind:'missing'};
     let hash=String(row.hash ?? '');
@@ -49,8 +65,27 @@ export function createSqliteThreadTurns(db:DatabaseSync) {
   }
   return {
     byThread, lookup,
+    /** A missing binding is not evidence of an empty Thread. */
+    isEmpty(threadId:string) {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_thread_open_records'").get()) return false;
+      return !!db.prepare(`SELECT 1 FROM human_thread_open_records r
+        JOIN human_threads t ON t.id=r.thread_id AND t.account_id=r.account_id AND t.project_id=r.project_id
+        WHERE r.thread_id=? AND NOT EXISTS(SELECT 1 FROM human_thread_bindings b WHERE b.thread_id=t.id)
+          AND NOT EXISTS(SELECT 1 FROM human_thread_turns turn WHERE turn.thread_id=t.id)
+          AND NOT EXISTS(SELECT 1 FROM human_thread_launch_receipts lr WHERE lr.thread_id=t.id)
+          AND NOT EXISTS(SELECT 1 FROM human_thread_managed m WHERE m.thread_id=t.id)
+          ${db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_open_first'").get() ? 'AND NOT EXISTS(SELECT 1 FROM thread_open_first f WHERE f.thread_id=t.id)' : ''}`).get(threadId);
+    },
+    openFirst:(threadId:string)=>openFirst(db,threadId),
+    children(threadId:string) {
+      if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_thread_open_records'").get())return [];
+      return db.prepare(`SELECT r.thread_id AS threadId FROM human_thread_open_records r JOIN human_threads t ON t.id=r.thread_id AND t.account_id=r.account_id AND t.project_id=r.project_id
+        JOIN human_threads p ON p.id=r.parent_thread_id AND p.project_id=r.project_id
+        WHERE r.position='child' AND r.parent_thread_id=? AND r.source_thread_id=r.parent_thread_id ORDER BY r.created_at DESC,r.thread_id DESC LIMIT 100`).all(threadId).map(r=>String(r.threadId));
+    },
     candidates(projectId:string,after:{updatedAt:number;threadId:string}|null) {
-      return db.prepare(`SELECT t.id AS threadId,b.session_id AS sessionId,s.updated_at AS updatedAt
+      const hasOpen=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_thread_open_records'").get();
+      const legacy=db.prepare(`SELECT t.id AS threadId,b.session_id AS sessionId,s.updated_at AS updatedAt
         FROM human_threads t JOIN human_thread_bindings b ON b.thread_id=t.id AND b.account_id=t.account_id AND b.project_id=t.project_id
         JOIN sessions s ON s.id=b.session_id
         JOIN human_thread_launch_receipts r ON r.thread_id=t.id AND r.account_id=t.account_id
@@ -59,10 +94,35 @@ export function createSqliteThreadTurns(db:DatabaseSync) {
         WHERE t.project_id=? AND (b.id=(SELECT binding_id FROM human_thread_managed m WHERE m.thread_id=t.id) OR
           (NOT EXISTS(SELECT 1 FROM human_thread_managed m WHERE m.thread_id=t.id) AND (SELECT count(*) FROM human_thread_bindings x WHERE x.thread_id=t.id)=1))
         AND (SELECT count(*) FROM human_thread_launch_receipts lr WHERE lr.thread_id=t.id)=1
+        ${hasOpen ? 'AND NOT EXISTS(SELECT 1 FROM human_thread_open_records o WHERE o.thread_id=t.id)' : ''}
         AND (? IS NULL OR s.updated_at < ? OR (s.updated_at=? AND t.id < ?))
         ORDER BY s.updated_at DESC,t.id DESC LIMIT 101`).all(projectId,after?.updatedAt??null,after?.updatedAt??null,after?.updatedAt??null,after?.threadId??null) as unknown as {threadId:string;sessionId:string;updatedAt:number}[];
+      if(!hasOpen)return legacy;
+      const explicit=db.prepare(`SELECT r.thread_id AS threadId,s.updated_at AS updatedAt
+        FROM human_thread_open_records r JOIN human_threads t ON t.id=r.thread_id AND t.account_id=r.account_id AND t.project_id=r.project_id
+        JOIN human_thread_bindings b ON b.thread_id=t.id JOIN sessions s ON s.id=b.session_id
+        WHERE r.project_id=? AND r.position='topLevel' ORDER BY s.updated_at DESC,r.thread_id DESC`).all(projectId);
+      const added:{threadId:string;sessionId:string|null;updatedAt:number}[]=[];
+      for(const row of explicit) {
+        const threadId=String(row.threadId), first=openFirst(db,threadId);
+        if(!first)continue;
+        const updatedAt=Number(row.updatedAt);
+        if(after && (updatedAt>after.updatedAt || (updatedAt===after.updatedAt && threadId>=after.threadId)))continue;
+        added.push({threadId,sessionId:first.sessionId,updatedAt});
+      }
+      const empty=db.prepare(`SELECT r.thread_id AS threadId,r.created_at AS updatedAt FROM human_thread_open_records r
+        JOIN human_threads t ON t.id=r.thread_id AND t.account_id=r.account_id AND t.project_id=r.project_id
+        WHERE r.project_id=? AND r.position='topLevel' AND NOT EXISTS(SELECT 1 FROM human_thread_bindings b WHERE b.thread_id=t.id)`).all(projectId);
+      for(const row of empty) {
+        const threadId=String(row.threadId),updatedAt=Number(row.updatedAt);
+        if(!this.isEmpty(threadId) || (after && (updatedAt>after.updatedAt || (updatedAt===after.updatedAt && threadId>=after.threadId))))continue;
+        added.push({threadId,sessionId:null,updatedAt});
+      }
+      return [...legacy,...added].sort((a,b)=>b.updatedAt-a.updatedAt || (a.threadId<b.threadId?1:a.threadId>b.threadId?-1:0)).slice(0,101);
     },
     title(threadId:string,sessionId:string) {
+      const opened=openFirst(db,threadId);
+      if(opened?.sessionId===sessionId)return Array.from(opened.text.replace(/[\u0000-\u001f\u007f-\u009f]+/gu,' ').replace(/\s+/gu,' ').trim()).slice(0,120).join('') || '新线程';
       const row=db.prepare(`SELECT j.payload FROM human_thread_launch_receipts r
         JOIN human_thread_turns t ON t.id=r.turn_id AND t.thread_id=r.thread_id AND t.session_id=r.session_id
         JOIN journal j ON j.session_id=t.session_id AND j.seq=t.seq AND j.type='prompt'

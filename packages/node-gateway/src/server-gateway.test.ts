@@ -271,6 +271,7 @@ interface HarnessOptions {
   readonly onSessionStartEnded?: GatewayHooks['onSessionStartEnded'];
   readonly onPromptStartRefused?: GatewayHooks['onPromptStartRefused'];
   readonly onTurnReceipt?: GatewayHooks['onTurnReceipt'];
+  readonly onTurnStarted?: GatewayHooks['onTurnStarted'];
   readonly onTurnReceiptRefused?: GatewayHooks['onTurnReceiptRefused'];
   readonly onStatus?: GatewayHooks['onStatus'];
   readonly onEvent?: GatewayHooks['onEvent'];
@@ -306,6 +307,7 @@ async function harness(options: HarnessOptions = {}) {
     ...(options.onSessionStartEnded ? { onSessionStartEnded: options.onSessionStartEnded } : {}),
     ...(options.onPromptStartRefused ? { onPromptStartRefused: options.onPromptStartRefused } : {}),
     ...(options.onTurnReceipt ? { onTurnReceipt: options.onTurnReceipt } : {}),
+    ...(options.onTurnStarted ? { onTurnStarted: options.onTurnStarted } : {}),
     ...(options.onTurnReceiptRefused ? { onTurnReceiptRefused: options.onTurnReceiptRefused } : {}),
     ...(options.agentConfig ? { agentConfig: options.agentConfig } : {}),
     onHello: () => {
@@ -974,6 +976,44 @@ test('turn receipt negotiation requires a bound worker; ACK requires durable acc
     await until(() => acks(next).length === 1);
     assert.deepEqual(acks(next)[0],{kind:'turn_receipt_ack_v1',sessionId:'s',startAttemptId:'gen',dispatchAttemptId:'dispatch',deliveryId:'d'});
   } finally { for (const done of waiters) done(false); await h.stop(...wires); }
+});
+
+test('thread runtime proof requires committed started receipt on exact live dispatch and socket',async()=>{
+  let markers=0;const started:Array<(v:boolean)=>void>=[];
+  const h=await harness({gateway:{echoMs:0},authenticate:async({workerId})=>({ok:true,via:'credential',enrollment:{workerId,enrolledBy:'tester',createdAt:1}}),onTerminalData:()=>{markers++;},onTurnStarted:async()=>new Promise<boolean>(resolve=>started.push(resolve)),onTurnReceipt:async()=>true,onTurnReceiptRefused:async()=>true});
+  const caps={capabilities:['turn_receipt_v1','turn_started_v1',WORKER_CAPABILITY_DURABLE_DELIVERY,WORKER_CAPABILITY_SESSION_START_READY]};
+  const first=await h.connect('proof-worker',caps),wires=[first],sessionId=asSessionId('proof-session');
+  const start={kind:'start_session' as const,sessionId,workerId:'proof-worker',taskId:null,agentId:'echo',workspaceRoot:'/tmp',origin:{kind:'derive' as const},resume:null,options:{},startAttemptId:'gen'};
+  const prompt={kind:'prompt' as const,sessionId,text:'hi',parts:[],deliveryId:'d1',startAttemptId:'gen',dispatchAttemptId:'x1'};
+  const proof={sessionId,workerId:'proof-worker',startAttemptId:'gen',deliveryId:'d1',dispatchAttemptId:'x1'};
+  const active=()=>h.gateway.gateway.isTurnDispatchActive!(proof);
+  const sync=async(wire:Wire)=>{const n=markers;wire.ws.send(JSON.stringify({type:'terminal_data',terminalId:'sync',data:'YQ=='}));await until(()=>markers>n);};
+  const begun=(p=proof)=>({type:'turn_started_v1',sessionId:p.sessionId,startAttemptId:p.startAttemptId,dispatchAttemptId:p.dispatchAttemptId,deliveryId:p.deliveryId,startedAt:100});
+  const end=(p=proof)=>({type:'turn_receipt_v1',sessionId:p.sessionId,startAttemptId:p.startAttemptId,dispatchAttemptId:p.dispatchAttemptId,event:{kind:'ended',outcome:'done',deliveryId:p.deliveryId},endedAt:101});
+  try {
+    assert.equal((await h.gateway.gateway.dispatch(start)).ok,true);
+    first.ws.send(JSON.stringify({type:'session_start_result',sessionId,startAttemptId:'gen',state:'ready'}));await until(()=>h.gateway.gateway.sessionStartReadiness!(sessionId,'proof-worker').state==='ready');
+    assert.equal((await h.gateway.gateway.dispatch(prompt)).ok,true);assert.equal(active(),false);
+    first.ws.send(JSON.stringify(begun()));await sync(first);assert.equal(active(),false);started.shift()!(true);await until(active);
+    assert.equal(h.gateway.gateway.isTurnDispatchActive!({...proof,deliveryId:'wrong'}),false);
+    const next={...proof,deliveryId:'d2',dispatchAttemptId:'x2'};
+    assert.equal((await h.gateway.gateway.dispatch({...prompt,deliveryId:'d2',dispatchAttemptId:'x2'})).ok,true);assert.equal(active(),false);
+    first.ws.send(JSON.stringify(begun(next)));await sync(first);started.shift()!(true);await until(()=>h.gateway.gateway.isTurnDispatchActive!(next));
+    first.ws.send(JSON.stringify(end()));await sync(first);assert.equal(h.gateway.gateway.isTurnDispatchActive!(next),true);
+    first.ws.send(JSON.stringify(end(next)));await sync(first);assert.equal(h.gateway.gateway.isTurnDispatchActive!(next),false);
+    assert.equal((await h.gateway.gateway.dispatch({...prompt,deliveryId:'d3',dispatchAttemptId:'x3'})).ok,true);
+    const third={...proof,deliveryId:'d3',dispatchAttemptId:'x3'};first.ws.send(JSON.stringify(begun(third)));await sync(first);
+    first.ws.send(JSON.stringify(end(third)));await sync(first);started.shift()!(true);await sync(first);assert.equal(h.gateway.gateway.isTurnDispatchActive!(third),false);
+    assert.equal((await h.gateway.gateway.dispatch({...prompt,deliveryId:'d4',dispatchAttemptId:'x4'})).ok,true);
+    const fourth={...proof,deliveryId:'d4',dispatchAttemptId:'x4'};first.ws.send(JSON.stringify(begun(fourth)));await sync(first);started.shift()!(true);await until(()=>h.gateway.gateway.isTurnDispatchActive!(fourth));
+    assert.equal((await h.gateway.gateway.dispatch({...start,startAttemptId:'gen2'})).ok,true);assert.equal(h.gateway.gateway.isTurnDispatchActive!(fourth),false);
+    first.ws.send(JSON.stringify({type:'session_start_result',sessionId,startAttemptId:'gen2',state:'ready'}));await until(()=>{const readiness=h.gateway.gateway.sessionStartReadiness!(sessionId,'proof-worker');return readiness.state==='ready' && readiness.startAttemptId==='gen2';});
+    const fifth={...proof,startAttemptId:'gen2',deliveryId:'d5',dispatchAttemptId:'x5'};
+    assert.equal((await h.gateway.gateway.dispatch({...prompt,startAttemptId:'gen2',deliveryId:'d5',dispatchAttemptId:'x5'})).ok,true);
+    first.ws.send(JSON.stringify(begun(fifth)));await sync(first);started.shift()!(true);await until(()=>h.gateway.gateway.isTurnDispatchActive!(fifth));
+    first.ws.send(JSON.stringify(end(fourth)));await sync(first);assert.equal(h.gateway.gateway.isTurnDispatchActive!(fifth),true);
+    const replacement=await h.connect('proof-worker',caps);wires.push(replacement);assert.equal(h.gateway.gateway.isTurnDispatchActive!(fifth),false);
+  } finally {for(const done of started)done(false);await h.stop(...wires);}
 });
 
 test('turn model wire lowering is bound to current eligible socket and hides head proof', async () => {

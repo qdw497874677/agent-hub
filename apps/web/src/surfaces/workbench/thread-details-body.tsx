@@ -1,5 +1,5 @@
-import { useState, type ReactNode } from 'react';
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
+import { useEffect, useState, type ReactNode } from 'react';
+import { QueryClient, QueryClientProvider, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ThreadDetailsDto, ThreadDetailsInclude, ThreadDetailsRelation, ThreadDetailsRepo, ThreadDetailsSubject } from '@agent-hub/contract';
 import { formatRoute } from '../../shell/route.ts';
 import { localTime } from '../../shell/local-time.ts';
@@ -19,6 +19,8 @@ type Env = NonNullable<ThreadDetailsDto['environment']>;
 type Destination = { tab: FilesTab; sessionId: string; workspaceId: string | null; member: string | null };
 type Props = {
   subject: ThreadDetailsSubject; accountId: string; sessionId: string; bindingId?: string;
+  /** Already visible, authorized host title; never use a cached details response here. */
+  knownTitle?: string;
   /** Host must confirm the exact destination; it never switches the execution binding. */
   onBrowse?: (target: Destination) => boolean;
   onWorkspace?: () => void;
@@ -52,11 +54,12 @@ function Relations({ rows }: { rows: ThreadDetailsRelation[] }) {
 }
 
 const repoState = { preparing: '正在准备', failed: '准备失败', unavailable: 'Git 状态暂不可用', 'not-git': '非 Git 目录', ready: '' };
-function Repo({ repo, browse }: { repo: ThreadDetailsRepo; browse: (tab: FilesTab) => void }) {
+function Repo({ repo, browse, retry }: { repo: ThreadDetailsRepo; browse: (tab: FilesTab) => void; retry: () => void }) {
   const url = safePreviewUrl(repo.pr?.url ?? null);
   return <div className="space-y-1 pt-2">
     <h4 className="break-all text-sub font-medium">{repo.name}</h4>
     {repoState[repo.state] && <p className={secondary}>{repoState[repo.state]}</p>}
+    {(repo.state === 'failed' || repo.state === 'unavailable') && <button type="button" className={action} onClick={retry}>重试</button>}
     {repo.branch !== undefined && <p className={secondary}>当前分支：<code>{repo.branch ?? '分离 HEAD'}</code></p>}
     {repo.base && <p className={secondary}>{repo.base.source === 'pr' ? 'PR 基准' : '仓库基准'}：<code>{repo.base.branch}</code>
       {repo.base.changedFiles !== undefined && <> · 相对基准改动 {repo.base.changedFiles} 个文件</>}</p>}
@@ -112,27 +115,51 @@ function BoundFiles({ target, environment }: { target: Destination; environment:
 export function ThreadDetailsBody(props: Props) {
   return <BoundBody key={JSON.stringify([props.accountId, props.subject, props.sessionId, props.bindingId])} {...props} />;
 }
-function BoundBody({ accountId, subject, sessionId, bindingId, onBrowse, onWorkspace, onServices, onSessionChanges, sessionChangeCount, onSessionDetails }: Props) {
+type DetailsData = ThreadDetailsDto & { repoTargets?: { workspaceId: string; name: string }[] };
+function BoundBody({ accountId, subject, sessionId, bindingId, knownTitle, onBrowse, onWorkspace, onServices, onSessionChanges, sessionChangeCount, onSessionDetails }: Props) {
   const prefKey = `agent-hub.thread-details.items.v1:${encodeURIComponent(accountId)}`;
   const [include, setInclude] = useState(() => readPrefs(prefKey));
   const [editingItems, setEditingItems] = useState(false);
   const [destination, setDestination] = useState<Destination | null>(null);
-  const query = useQuery({
-    queryKey: ['thread-details', accountId, subject.kind, subject.id, sessionId, bindingId, include],
-    queryFn: async ({ signal }) => {
-      const suffix = include.length ? `?include=${include.join(',')}` : '';
-      const { status, data } = await threadRequest<ThreadDetailsDto>(`/api/${subject.kind === 'thread' ? 'threads' : 'sessions'}/${encodeURIComponent(subject.id)}/details${suffix}`,
-        { signal, headers: { 'X-Hub-Expected-Account': accountId } });
-      if (status !== 200 || data.subject?.kind !== subject.kind || data.subject.id !== subject.id
-        || data.environment && (data.environment.sessionId !== sessionId || bindingId && data.environment.bindingId !== bindingId)
-        || subject.kind === 'thread' && data.automationThreadId && data.automationThreadId !== subject.id) throw new Error('unavailable');
-      return data;
-    },
-    gcTime: 0, staleTime: 0, retry: false, refetchInterval: 15_000, refetchOnWindowFocus: 'always'
-  });
-  if (query.isPending) return <p role="status" className={`${secondary} py-4`}>正在读取对话详情…</p>;
-  if (query.isError || !query.data) return <p role="status" className={`${secondary} py-3`}>无法读取当前对话详情。 <button type="button" className={action} onClick={() => void query.refetch()}>重试</button></p>;
-  const d = query.data, env = d.environment;
+  const [revoked, setRevoked] = useState(false);
+  const client = useQueryClient();
+  const key = ['thread-details', accountId, subject.kind, subject.id, sessionId, bindingId];
+  useEffect(() => {
+    if (revoked) {
+      void client.cancelQueries({ queryKey: key });
+      client.removeQueries({ queryKey: key });
+    }
+  // The key values are captured with the lifetime of BoundBody, which is keyed by identity.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [revoked, client]);
+  const read = async (params: URLSearchParams, signal: AbortSignal) => {
+    const { status, data } = await threadRequest<DetailsData>(`/api/${subject.kind === 'thread' ? 'threads' : 'sessions'}/${encodeURIComponent(subject.id)}/details?${params}`,
+      { signal, headers: { 'X-Hub-Expected-Account': accountId } });
+    if (!signal.aborted && (status === 401 || status === 403 || status === 404
+      || status === 200 && (data.subject?.kind !== subject.kind || data.subject.id !== subject.id)
+      || status === 200 && (data.environment && (data.environment.sessionId !== sessionId || bindingId && data.environment.bindingId !== bindingId)
+        || subject.kind === 'thread' && data.automationThreadId && data.automationThreadId !== subject.id))) setRevoked(true);
+    if (status !== 200 || data.subject?.kind !== subject.kind || data.subject.id !== subject.id
+      || data.environment && (data.environment.sessionId !== sessionId || bindingId && data.environment.bindingId !== bindingId)
+      || subject.kind === 'thread' && data.automationThreadId && data.automationThreadId !== subject.id) throw new Error('unavailable');
+    return data;
+  };
+  const options = { gcTime: 0, staleTime: 0, retry: false, refetchInterval: 15_000, refetchOnWindowFocus: 'always' as const };
+  const summary = useQuery({ ...options, queryKey: [...key, 'summary'], queryFn: ({ signal }) => read(new URLSearchParams({ section: 'summary' }), signal), enabled: !revoked });
+  const enabled = !!summary.data && !revoked;
+  const environment = useQuery({ ...options, queryKey: [...key, 'environment'], queryFn: ({ signal }) => read(new URLSearchParams({ section: 'environment' }), signal), enabled });
+  const services = useQuery({ ...options, queryKey: [...key, 'services'], queryFn: ({ signal }) => read(new URLSearchParams({ section: 'services' }), signal), enabled });
+  const extras = useQueries({ queries: include.map(field => ({ ...options, queryKey: [...key, 'optional', field],
+    queryFn: ({ signal }: { signal: AbortSignal }) => read(new URLSearchParams({ section: 'optional', include: field }), signal), enabled })) });
+  // Only targets explicitly projected by the server can be requested, never IDs inferred from a path or binding.
+  const targets = environment.data?.repoTargets ?? summary.data?.repoTargets ?? [];
+  const repos = useQueries({ queries: targets.map(target => ({ ...options, queryKey: [...key, 'repo', target.workspaceId],
+    queryFn: ({ signal }: { signal: AbortSignal }) => read(new URLSearchParams({ section: 'repo', workspaceId: target.workspaceId }), signal), enabled })) });
+  if (revoked) return <p role="status" className={`${secondary} py-3`}>当前对话详情不可用，请重新确认访问权限。</p>;
+  if (summary.isError || !summary.data && !summary.isPending) return <p role="status" className={`${secondary} py-3`}>无法读取当前对话详情。 <button type="button" className={action} onClick={() => void summary.refetch()}>重试</button></p>;
+  const d: Partial<DetailsData> = { ...summary.data, ...environment.data, ...services.data, ...extras.reduce<Partial<DetailsData>>((all, q) => ({ ...all, ...q.data }), {}),
+    repositories: repos.flatMap(q => q.data?.repositories ?? []) };
+  const env = d.environment;
   const browse = (tab: FilesTab, repo?: ThreadDetailsRepo) => {
     if (!env) return;
     // Passing the explicit workspace ID even for a single repo is valid: Files ignores member for single-repo Sessions.
@@ -145,6 +172,10 @@ function BoundBody({ accountId, subject, sessionId, bindingId, onBrowse, onWorks
     </div></div>;
   }
   return <>
+    {knownTitle && <Group title="当前对话"><p className="break-words text-sub text-primary">{knownTitle}</p></Group>}
+    {summary.isPending && <p role="status" className={`${secondary} py-3`}>正在读取对话信息…</p>}
+    {enabled && environment.isPending && <Group title="工作环境"><p role="status" className={secondary}>正在读取…</p></Group>}
+    {enabled && environment.isError && <Group title="工作环境"><p className={secondary}>读取失败。 <button type="button" className={action} onClick={() => void environment.refetch()}>重试</button></p></Group>}
     {env && <Group title="工作环境">
       <p className={secondary}>执行目录</p><p className="break-all font-mono text-sub text-primary">{env.root}</p>
       {(env.workerLabel || env.workerId) && <p className={secondary}>机器：{env.workerLabel ?? env.workerId}</p>}
@@ -152,12 +183,18 @@ function BoundBody({ accountId, subject, sessionId, bindingId, onBrowse, onWorks
       {onWorkspace && <div><button type="button" className={action} onClick={onWorkspace}>查看工作区</button></div>}
       {onSessionChanges && <div><button type="button" className={action} onClick={onSessionChanges}>查看会话改动{sessionChangeCount !== undefined && ` · ${sessionChangeCount} 个文件`}</button></div>}
     </Group>}
-    {!!d.repositories?.length && env && <Group title="仓库与 Git">
-      {d.repositories.length > 1 && <p className={secondary}>浏览其他仓库不会切换当前执行目录。</p>}
-      {d.repositories.map(repo => <Repo key={repo.workspaceId} repo={repo} browse={tab => browse(tab, repo)} />)}
+    {!!targets.length && <Group title="仓库与 Git">
+      {targets.length > 1 && <p className={secondary}>浏览其他仓库不会切换当前执行目录。</p>}
+      {targets.map((target, i) => {
+        const q = repos[i], repo = q?.data?.repositories?.find(r => r.workspaceId === target.workspaceId);
+        return repo ? <Repo key={target.workspaceId} repo={repo} browse={tab => browse(tab, repo)} retry={() => void q?.refetch()} /> : <div key={target.workspaceId} className="pt-2"><h4 className="break-all text-sub font-medium">{target.name}</h4>
+          {q?.isError ? <p className={secondary}>读取失败。 <button type="button" className={action} onClick={() => void q.refetch()}>重试</button></p> : <p role="status" className={secondary}>正在读取…</p>}</div>;
+      })}
     </Group>}
     {env && d.scripts && <ThreadScriptSection subject={subject} accountId={accountId} environment={env} repositories={d.repositories ?? []}/>}
     {!!d.services?.length && env && <Group title="开发服务">{d.services.map(s => <DevService key={s.id} service={s} environment={env}/>)}</Group>}
+    {enabled && services.isPending && <Group title="开发服务"><p role="status" className={secondary}>正在读取…</p></Group>}
+    {enabled && services.isError && <Group title="开发服务"><p className={secondary}>读取失败。 <button type="button" className={action} onClick={() => void services.refetch()}>重试</button></p></Group>}
     {env && onServices && <button type="button" className={action} onClick={onServices}>打开开发服务工作台</button>}
     {d.automationThreadId && <ThreadAutomationSection threadId={d.automationThreadId} accountId={accountId}/>}
     {d.relations && <Relations rows={d.relations}/>}
@@ -170,6 +207,8 @@ function BoundBody({ accountId, subject, sessionId, bindingId, onBrowse, onWorks
       {d.load.diskUsedBytes !== undefined && <p className={secondary}>磁盘：{bytes(d.load.diskUsedBytes)}{d.load.diskTotalBytes !== undefined && ` / ${bytes(d.load.diskTotalBytes)}`}</p>}
       <p className={secondary}>采样于 {localTime(d.load.at)}</p>
     </Group>}
+    {enabled && include.map((field, i) => extras[i]?.isPending ? <p key={field} role="status" className={`${secondary} py-3`}>正在读取{optional[field]}…</p>
+      : extras[i]?.isError ? <p key={field} className={`${secondary} py-3`}>{optional[field]}读取失败。 <button type="button" className={action} onClick={() => void extras[i]?.refetch()}>重试</button></p> : null)}
     {onSessionDetails && <button type="button" className={action} onClick={onSessionDetails}>会话记录与消息</button>}
     {!env && !d.relations?.length && !onSessionDetails && <p className={`${secondary} py-3`}>{subject.kind === 'thread' ? '当前对话' : '暂无可显示的对话详情'}</p>}
     {env && <details open={editingItems} onToggle={e => setEditingItems(e.currentTarget.open)} className="border-t border-hair py-1"><summary className="min-h-11 cursor-pointer content-center text-meta text-secondary">自定义显示项目</summary>

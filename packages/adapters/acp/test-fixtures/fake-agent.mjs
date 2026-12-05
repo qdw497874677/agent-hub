@@ -13,6 +13,12 @@ const FORK_UNSUPPORTED = process.argv.includes('--fork-unsupported');
 // --method-log <文件>：每个收到的 ACP 方法追加一行 JSON（e2e 用来证明有没有额外的运行时写入，比如 session/new）
 const methodLogFlag = process.argv.indexOf('--method-log');
 const METHOD_LOG = methodLogFlag >= 0 ? process.argv[methodLogFlag + 1] : null;
+// Opt-in exact model capability and prompt observation for real-Worker tests.
+const windowFlag = process.argv.indexOf('--context-window');
+const CONTEXT_WINDOW = windowFlag >= 0 ? Number(process.argv[windowFlag + 1]) : 0;
+if (windowFlag >= 0 && (!Number.isSafeInteger(CONTEXT_WINDOW) || CONTEXT_WINDOW <= 0)) throw new Error('invalid --context-window');
+const promptLogFlag = process.argv.indexOf('--prompt-log');
+const PROMPT_LOG = promptLogFlag >= 0 ? process.argv[promptLogFlag + 1] : null;
 // --child：模拟 OpenCode 的 child session updates（子代理事件带 _meta['opencode/child-session']）
 const CHILD = process.argv.includes('--child');
 // --mcp-http：像支持 Streamable HTTP MCP 的 agent 那样声明 mcpCapabilities.http=true，
@@ -73,7 +79,7 @@ const reported = () =>
     ? { models: { availableModels: [{ modelId: 'custom:a', name: 'A' }], currentModelId: model }, modes: { availableModes: [{ id: 'default', name: 'Default' }, { id: 'accept_edits', name: 'Accept' }], currentModeId: mode } }
     : { configOptions: options() };
 const options = () => [
-  { id: 'model', name: 'Model', type: 'select', category: 'model', currentValue: model, options: RESUME_GATE ? resumeOptions.map((value) => ({ value, name: value })) : [{ value: 'a', name: 'A' }, { value: 'b', name: 'B' }] }
+  { id: 'model', name: 'Model', type: 'select', category: 'model', currentValue: model, options: CONTEXT_WINDOW ? nativeOptions.map((value) => ({ value, name: value, _meta: { contextWindow: CONTEXT_WINDOW } })) : RESUME_GATE ? resumeOptions.map((value) => ({ value, name: value })) : [{ value: 'a', name: 'A' }, { value: 'b', name: 'B' }] }
 ];
 const seen = [];
 let pendingPrompt;
@@ -233,6 +239,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
       const text = msg.params.prompt[0].text;
       // hub 会在用户文字前面加上下文：魔法词用「包含」判断
       const all = msg.params.prompt.map((block) => block.text ?? '').join('\n');
+      if (PROMPT_LOG) appendFileSync(PROMPT_LOG, JSON.stringify({ pid: process.pid, sessionId: msg.params.sessionId, text: all }) + '\n');
       if (all.includes('please-report-effective-model')) {
         say(msg.params.sessionId, `effective-model:${model}`);
         return send({ id: msg.id, result: { stopReason: 'end_turn' } });

@@ -1,6 +1,7 @@
 /** Read-only, deliberately narrower than a project, session or machine DTO. Missing is not zero. */
 export type ThreadDetailsSubject = { kind: 'thread' | 'session'; id: string };
 export type ThreadDetailsInclude = 'tasks' | 'limits' | 'context' | 'load';
+export type ThreadDetailsSection = 'summary' | 'environment' | 'repo' | 'services' | 'optional';
 export interface ThreadDetailsRepo {
   workspaceId: string;
   name: string;
@@ -23,6 +24,7 @@ export interface ThreadDetailsDto {
   /** Only when current canonical binding belongs to this Session AND the user may read this Thread. */
   automationThreadId?: string;
   environment?: { sessionId: string; projectId: string; bindingId?: string; workerId?: string; workerLabel?: string; workspaceId?: string; root: string };
+  repoTargets?: { workspaceId: string; name: string }[];
   repositories?: ThreadDetailsRepo[];
   relations?: ThreadDetailsRelation[];
   services?: { id: string; name: string; port: number; workerId: string; workspaceId: string; openable: boolean }[];

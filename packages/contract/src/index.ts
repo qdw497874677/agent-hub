@@ -12,3 +12,4 @@ export * from './asset-market.ts';
 export * from './messaging.ts';
 export * from './model-switch.ts';
 export type * from './thread-details.ts';
+export type * from './thread-open.ts';

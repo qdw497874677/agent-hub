@@ -108,7 +108,7 @@ test('按需读取任务；关闭、重开后保持偏好，不把缺失的读�
     await panel.getByRole('checkbox', { name: '任务', exact: true }).check();
     await expect(panel.getByRole('region', { name: '任务', exact: true })).toContainText('详情宿主');
     await panel.getByRole('checkbox', { name: '用量限制', exact: true }).check();
-    await expect.poll(() => requested.at(-1)).toBe('tasks,limits');
+    await expect.poll(() => requested.includes('limits')).toBe(true);
     await expect(panel.getByRole('region', { name: '用量限制' })).toHaveCount(0);
     await panel.getByRole('button', { name: '关闭对话详情' }).click();
     await openThreadDetails(page);
@@ -152,3 +152,103 @@ test('受邀只读者的对话详情不访问原会话、项目、机器或全�
   expect(new Set(headers)).toEqual(new Set([account.id]));
   expect(forbidden).toEqual([]);
 });
+
+for (const width of [1600, 390]) {
+  test.describe(`独立读取详情 ${width}px`, () => {
+    test.use({ viewport: { width, height: 920 }, hasTouch: width < 600, isMobile: width < 600 });
+    test('摘要慢时面板立刻可用，不提前猜测仓库', async ({ page, baseURL }) => {
+      const root = mkdtempSync(join(tmpdir(), 'details-summary-'));
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      try {
+        const { project, session } = await createSession(page, baseURL!, root);
+        const subject = { kind: 'session', id: session.id };
+        const sections: string[] = [];
+        await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
+          const section = new URL(route.request().url()).searchParams.get('section') ?? '';
+          sections.push(section);
+          if (section === 'summary') await gate;
+          return route.fulfill({ json: { subject } }).catch(() => {});
+        });
+        await page.goto(`/#/p/${project.id}/focus/${session.id}`);
+        const panel = await openThreadDetails(page);
+        await expect(panel.getByRole('heading', { name: '对话详情' })).toBeVisible();
+        await expect(panel.getByRole('region', { name: '当前对话' })).toBeVisible();
+        await expect(panel.getByText('正在读取对话信息…')).toBeVisible();
+        expect(sections).toEqual(['summary']);
+        release();
+        await expect(panel.getByText('正在读取对话信息…')).toHaveCount(0);
+        expect(sections).not.toContain('repo');
+      } finally { release(); rmSync(root, { recursive: true, force: true }); }
+    });
+    test('慢仓不阻塞其他仓库，失败可独立重试且保留草稿', async ({ page, baseURL }) => {
+      const root = mkdtempSync(join(tmpdir(), 'details-sections-'));
+      let release!: () => void;
+      const slow = new Promise<void>(resolve => { release = resolve; });
+      try {
+        const { project, session } = await createSession(page, baseURL!, root);
+        const subject = { kind: 'session', id: session.id };
+        const seen: string[] = [];
+        let fastAttempts = 0;
+        await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
+          const params = new URL(route.request().url()).searchParams;
+          const section = params.get('section') ?? '';
+          seen.push(`${section}:${params.get('workspaceId') ?? ''}`);
+          if (section === 'summary') return route.fulfill({ json: { subject, relations: [{ kind: 'side-chat', sessionId: 'visible', projectId: project.id, label: '可见侧聊', status: 'idle' }] } });
+          if (section === 'environment') return route.fulfill({ json: { subject, environment: { sessionId: session.id, projectId: project.id, root }, repoTargets: [{ workspaceId: 'slow', name: '慢仓' }, { workspaceId: 'fast', name: '快仓' }] } });
+          if (section === 'services') return route.fulfill({ json: { subject, services: [] } });
+          if (section === 'repo' && params.get('workspaceId') === 'slow') { await slow; return route.fulfill({ json: { subject, repositories: [{ workspaceId: 'slow', name: '慢仓', state: 'ready', branch: 'slow-branch' }] } }).catch(() => {}); }
+          if (section === 'repo' && params.get('workspaceId') === 'fast') {
+            if (++fastAttempts === 1) return route.fulfill({ status: 500, json: {} });
+            return route.fulfill({ json: { subject, repositories: [{ workspaceId: 'fast', name: '快仓', state: 'ready', branch: 'fast-branch' }] } });
+          }
+          return route.fulfill({ json: { subject } });
+        });
+        await page.goto(`/#/p/${project.id}/focus/${session.id}`);
+        const composer = page.getByTestId('composer-editor');
+        await composer.fill('保留详情测试草稿');
+        const panel = await openThreadDetails(page);
+        await expect(panel.getByText('可见侧聊')).toBeVisible();
+        const git = panel.getByRole('region', { name: '仓库与 Git' });
+        await expect(git.getByText('慢仓')).toBeVisible();
+        await expect(git.getByText('正在读取…')).toBeVisible();
+        await git.getByRole('button', { name: '重试' }).click();
+        await expect(git.getByText('fast-branch')).toBeVisible();
+        await expect(git.getByText('slow-branch')).toHaveCount(0);
+        expect(seen.filter(s => s === 'repo:slow')).toHaveLength(1);
+        release();
+        await expect(git.getByText('slow-branch')).toBeVisible();
+        await panel.getByRole('button', { name: '关闭对话详情' }).click();
+        await expect(composer).toHaveText('保留详情测试草稿');
+      } finally { release(); rmSync(root, { recursive: true, force: true }); }
+    });
+    test('撤权后清除所有内容且迟到仓库响应不再出现', async ({ page, baseURL }) => {
+      const root = mkdtempSync(join(tmpdir(), 'details-revoked-'));
+      let releaseRepo!: () => void, revoke!: () => void;
+      const slow = new Promise<void>(resolve => { releaseRepo = resolve; });
+      const revoked = new Promise<void>(resolve => { revoke = resolve; });
+      try {
+        const { project, session } = await createSession(page, baseURL!, root);
+        const subject = { kind: 'session', id: session.id };
+        await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
+          const params = new URL(route.request().url()).searchParams;
+          switch (params.get('section')) {
+            case 'summary': return route.fulfill({ json: { subject, relations: [{ kind: 'side-chat', sessionId: 'visible', projectId: project.id, label: '撤权前可见', status: 'idle' }] } });
+            case 'environment': return route.fulfill({ json: { subject, environment: { sessionId: session.id, projectId: project.id, root }, repoTargets: [{ workspaceId: 'slow', name: '撤权前仓库' }] } });
+            case 'services': await revoked; return route.fulfill({ status: 403, json: {} }).catch(() => {});
+            case 'repo': await slow; return route.fulfill({ json: { subject, repositories: [{ workspaceId: 'slow', name: '撤权前仓库', state: 'ready', branch: '迟到分支' }] } }).catch(() => {});
+            default: return route.fulfill({ json: { subject } });
+          }
+        });
+        await page.goto(`/#/p/${project.id}/focus/${session.id}`);
+        const panel = await openThreadDetails(page);
+        await expect(panel.getByText('撤权前可见')).toBeVisible();
+        await expect(panel.getByText('撤权前仓库')).toBeVisible();
+        revoke();
+        await expect(panel.getByText('当前对话详情不可用，请重新确认访问权限。')).toBeVisible();
+        releaseRepo();
+        await expect(panel.getByText(/撤权前|迟到分支/)).toHaveCount(0);
+      } finally { revoke(); releaseRepo(); rmSync(root, { recursive: true, force: true }); }
+    });
+  });
+}

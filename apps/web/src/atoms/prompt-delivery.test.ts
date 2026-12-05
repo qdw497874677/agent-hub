@@ -134,3 +134,15 @@ test('排队消息送达后摆到上一轮精确 ended 之后；没发出去的�
   assert.equal(placeAfterTurns(blocks, [d('h', 1, 'delivered', 1), d('a', 3, 'delivered', 2)], {}), blocks, '没有精确 ended：原样');
   assert.equal(placeAfterTurns(blocks, [], undefined), blocks);
 });
+
+test('只有同投递的精确结束回执能消除过时 sending 的阻塞', () => {
+  const deliveries = [
+    { id: 'a', seq: 1, state: 'sending', attempt: 1, createdAt: 1 },
+    { id: 'b', seq: 2, state: 'queued', attempt: 0, createdAt: 2 }
+  ];
+  const blocks = [{ kind: 'prompt', seq: 1 }, { kind: 'prompt', seq: 2, text: 'B' }];
+  assert.equal(queuedStack(deliveries, blocks, undefined, {}).items.length, 1);
+  assert.equal(queuedStack(deliveries, blocks, undefined, { other: 3 }).items.length, 1);
+  assert.equal(queuedStack(deliveries, blocks, undefined, { a: 3 }).items.length, 0);
+  assert.equal(queuedStack(deliveries, blocks, 'offline', { a: 3 }).items.length, 1);
+});

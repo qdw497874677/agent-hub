@@ -57,11 +57,13 @@ for (const mobile of [false, true]) {
           });
           await page.goto(`/#/p/${project.id}/focus/${session.id}`);
           const trigger = page.getByTestId('session-model-trigger');
-          await expect(trigger).toContainText('沿用会话模型');
-          await expect(trigger).toHaveAccessibleName(/沿用会话模型/);
+          await expect(trigger).toContainText('a');
+          await expect(trigger).not.toContainText('上次');
+          await expect(trigger).toHaveAccessibleName(/local\/a/);
           if (mobile) await trigger.tap(); else await trigger.click();
           const picker = page.getByTestId('session-model-picker');
           await expect(picker).toBeVisible();
+          await expect(picker.getByTestId('session-model-sources')).toContainText(scenario === 'verified' ? '运行时报告：local/a' : '最近报告，当前未确认：local/a');
           const currentAgent = picker.locator('[data-current-agent]');
           await currentAgent.click();
           const row = picker.locator('[data-model-id="local/a"]');
@@ -93,6 +95,7 @@ for (const mobile of [false, true]) {
           await expect(page.getByTestId('model-switch-resume')).toHaveCount(0);
           if (mobile) await trigger.tap(); else await trigger.click();
           await expect(picker).toBeVisible();
+          await expect(picker.getByTestId('session-model-sources')).toContainText('本次选择：hub-test/c');
           await currentAgent.click();
           await expect(crossSource).toBeEnabled();
           await expect(crossSource).toContainText('已选');

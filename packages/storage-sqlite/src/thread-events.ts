@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { initializeThreadSteerSchema } from './thread-steer.ts';
 import { initializeNotSentFactSchema } from './thread-dispatch.ts';
+import { openFirst } from './thread-turns.ts';
 
 export type ThreadEventBinding = { bindingId:string; sessionId:string; accountId:string; projectId:string; agentId:string; model:string };
 export type ThreadEventRow = { cursor:number; bindingId:string; sessionId:string; sourceSeq?:number; at:number; type:string; payload:string; origin:'journal'|'steer'|'not-sent'; turnId?:string; messageId?:string; author?:{id:string;name:string} };
@@ -91,6 +92,14 @@ export function createSqliteThreadEvents(db:DatabaseSync) {
       return (db.prepare('SELECT id AS threadId,account_id AS accountId,project_id AS projectId FROM human_threads WHERE id=?').get(id) as {threadId:string;accountId:string;projectId:string}|undefined) ?? null;
     },
     anchor(threadId:string):ThreadEventBinding|null {
+      const opened=openFirst(db,threadId);
+      if(opened) {
+        const row=db.prepare(`SELECT b.id AS bindingId,b.session_id AS sessionId,b.account_id AS accountId,b.project_id AS projectId,b.agent_id AS agentId,b.model
+          FROM human_thread_bindings b JOIN human_thread_event_bindings tracked ON tracked.binding_id=b.id AND tracked.thread_id=b.thread_id AND tracked.session_id=b.session_id
+          WHERE b.id=? AND b.thread_id=? AND b.session_id=?`).get(opened.bindingId,threadId,opened.sessionId) as ThreadEventBinding|undefined;
+        return row??null;
+      }
+      if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_thread_open_records'").get() && db.prepare('SELECT 1 FROM human_thread_open_records WHERE thread_id=?').get(threadId))return null;
       const rows=db.prepare(`SELECT b.id AS bindingId,b.session_id AS sessionId,b.account_id AS accountId,b.project_id AS projectId,b.agent_id AS agentId,b.model
         FROM human_thread_launch_receipts r JOIN human_threads t ON t.id=r.thread_id AND t.account_id=r.account_id
         JOIN human_thread_bindings b ON b.id=r.binding_id AND b.thread_id=t.id AND b.session_id=r.session_id AND b.account_id=t.account_id AND b.project_id=t.project_id

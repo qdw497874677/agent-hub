@@ -1,5 +1,5 @@
 export const PROJECT_SETTINGS_SECTIONS = ['general', 'defaults', 'context', 'code', 'cleanup', 'assets'] as const;
-const PERSONAL_SETTINGS_SECTIONS = ['account', 'devices', 'tokens', 'theme', 'display'] as const;
+const PERSONAL_SETTINGS_SECTIONS = ['account', 'devices', 'tokens', 'theme', 'display', 'thread-tools'] as const;
 
 export type ProjectSettingsSection = (typeof PROJECT_SETTINGS_SECTIONS)[number];
 type PersonalSettingsSection = (typeof PERSONAL_SETTINGS_SECTIONS)[number];

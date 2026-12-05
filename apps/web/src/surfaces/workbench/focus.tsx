@@ -18,6 +18,10 @@ import { useDisplaySettings } from '../../atoms/display-preferences.tsx';
 import { groupTimeline } from '../../atoms/timeline-groups.ts';
 import { DisplaySettingsDialog } from '../../atoms/display-settings-dialog.tsx';
 import { Composer } from '../../atoms/composer.tsx';
+import { CommandsInput } from '../../atoms/commands-input.tsx';
+import type { ComposerCommand } from '../../atoms/commands-host.ts';
+import { newThreadDraft } from './thread-draft-storage.ts';
+import { openForkFromComposer } from '../../shell/api/thread-open.ts';
 import { newClientMessageId } from '../../atoms/pending-prompt.ts';
 import { formatRoute } from '../../shell/route.ts';
 import { HandoffGate } from '../../atoms/agent-handoff.tsx';
@@ -389,7 +393,9 @@ export function FocusView({
     } });
     return () => registerDevelopmentReference(null);
   }, [registerDevelopmentReference, developmentServices?.workspaceId, session.id, session.workspaceId, canvas.project.previewPort, originToken, isOriginActive]);
+  const [threadQuote, setThreadQuote] = useState<{ text: string; nonce: number } | null>(null);
   const quoteMessageToChat = (message: string) => {
+    if (thread) { quoteSeq.current += 1; setThreadQuote({ text: message, nonce: quoteSeq.current }); setTab('chat'); return; }
     const quoted = message.split('\n').map((line) => `> ${line}`).join('\n');
     const base = draftRef.current;
     const text = base + (base === '' ? '' : base.endsWith('\n\n') ? '' : base.endsWith('\n') ? '\n' : '\n\n') + quoted + '\n';
@@ -754,7 +760,7 @@ export function FocusView({
   const uncertainSeqs = new Set([...deliveriesBySeq.values()].filter((item) => uncertainDeliveryIds.includes(item.id)).map((item) => item.seq));
   // 和下方 composer 分支保持一致：托管 Thread 有自己的记录，直接交办不承载队列。
   const queueHost = thread ? (thread.managed ? null : 'thread') : directBotId ? null : 'session';
-  const stack = queuedStack(deliveriesBySeq.values(), blocks, queueReason);
+  const stack = queuedStack(deliveriesBySeq.values(), blocks, queueReason, live?.endedSeqs);
   const placedBlocks = placeAfterTurns(blocks, deliveriesBySeq.values(), live?.endedSeqs);
   const visibleBlocks = queueHost ? withoutPrompts(placedBlocks, stack.hidden) : placedBlocks;
   const timelineBlocks = markQueued(neutralizeUncertainStops(visibleBlocks, uncertainSeqs, held), held);
@@ -1453,7 +1459,7 @@ export function FocusView({
                         queued={block.queued === true}
                         recovered={recovered}
                         searchOpen={findOpen}
-                        onQuoteMessage={quoteMessageToChat}
+                        onQuoteMessage={!thread || thread.canSend ? quoteMessageToChat : undefined}
                         onRewind={onRewind}
                       />
                     );
@@ -1469,7 +1475,7 @@ export function FocusView({
                     const { block, index } = item;
                     return (
                       <TurnFrag key={index} badge={block.kind === 'prompt' ? badgeBefore(block.seq) : null} onOpen={openTurn}>
-                        {renderBlock(item, false, block.kind === 'prompt' && block.seq > 0 ? () => setRewindAt(block.seq) : null)}
+                        {renderBlock(item, false, !thread && block.kind === 'prompt' && block.seq > 0 ? () => setRewindAt(block.seq) : null)}
                         {block.kind === 'prompt' && block.seq === hintSeq && hintPlacement === 'after-prompt' && visibleHint ? <TurnActivity hint={visibleHint} /> : null}
                       </TurnFrag>
                     );
@@ -1497,7 +1503,7 @@ export function FocusView({
                         running={false}
                         showAuthor={showAuthor}
                         queued={pending.state === 'queued'}
-                        onQuoteMessage={quoteMessageToChat}
+                        onQuoteMessage={!thread || thread.canSend ? quoteMessageToChat : undefined}
                       />
                     )}
                   />
@@ -1587,7 +1593,7 @@ export function FocusView({
           ) : null}
           <ApprovalBar host={viewRef} blocks={approvalBlocks} sessionId={session.id} accountId={account?.id ?? null} />
           {narrow && queueHost === 'thread' ? queue : null}
-          {thread ? <ThreadComposer key={thread.threadId} thread={thread} /> : directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
+          {thread ? <ThreadComposer key={thread.threadId} thread={thread} quote={threadQuote} runtimeCommands={runtimeCommands.map(command => ({ ...command, source: '运行时', disabled: true, hint: '此对话暂不支持运行时命令' }))} /> : directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
             large
             disableModelSelection={!!originRecord}
             allowOfflineSend
@@ -1609,7 +1615,7 @@ export function FocusView({
               ? run(() => onChangeOption(optionId, value), false)
               : onChangeOption(optionId, value)}
             capability={attachmentsCapability(agent?.capabilities)}
-            commands={sessionCommands(session, runtimeCommands, forkHint, canInterrupt)}
+            commands={sessionCommands(session, runtimeCommands, forkHint, canInterrupt, { ...(account ? { onNew: async () => { window.location.hash = formatRoute({ page: 'thread-drafts', draftId: newThreadDraft(account.id, canvas.project.id) }); }, onFork: () => openForkFromComposer(account.id, { kind: 'session', id: session.id }) } : {}) })}
             projectId={canvas.project.id}
             quote={quote}
             above={narrow ? queue : null}
@@ -1681,7 +1687,7 @@ export function FocusView({
       </div>
     </div>
     {details.open && account && <ThreadDetailsPanel control={details} inline={splitAvailable && tab === 'chat'}>
-      <ThreadDetailsBody subject={detailsSubject} accountId={account.id} sessionId={detailsSession} bindingId={thread?.bindingId}
+      <ThreadDetailsBody subject={detailsSubject} accountId={account.id} sessionId={detailsSession} bindingId={thread?.bindingId} knownTitle={detailsSession === session.id ? session.title || '对话' : '对话'}
         onBrowse={target => {
           if (target.sessionId !== session.id) return false;
           if (groupId !== null) {
@@ -1759,7 +1765,7 @@ function TurnFrag({ badge, onOpen, children }: { badge: TurnRow | null; onOpen: 
 }
 
 /** Thread turns have their own idempotency key; never fall back to the Session prompt endpoint. */
-function ThreadComposer({ thread }: { thread: ThreadIdentity }) {
+function ThreadComposer({ thread, quote, runtimeCommands }: { thread: ThreadIdentity; quote: { text: string; nonce: number } | null; runtimeCommands: readonly ComposerCommand[] }) {
   const account = useAccount();
   const storageKey = `agent-hub.thread-compose.v1:${encodeURIComponent(account?.id ?? '')}:${encodeURIComponent(thread.threadId)}`;
   type Pending = { messageId: string; text: string };
@@ -1772,21 +1778,45 @@ function ThreadComposer({ thread }: { thread: ThreadIdentity }) {
   const controller = useRef(new AbortController());
   useEffect(() => { alive.current = true; controller.current = new AbortController(); return () => { alive.current = false; controller.current.abort(); }; }, []);
   const update = (next: typeof state) => { setState(next); try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* in-memory draft remains */ } };
+  useEffect(() => {
+    if (!quote || !thread.canSend) return;
+    setState(current => {
+      if (current.pending) return current;
+      const quoted = quote.text.split('\n').map(line => `> ${line}`).join('\n');
+      const next = { ...current, text: `${current.text}${current.text ? '\n\n' : ''}${quoted}\n\n` };
+      try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* in-memory draft remains */ }
+      return next;
+    });
+    document.getElementById('thread-continuation')?.focus();
+  }, [quote?.nonce]);
   const send = async (pending: Pending) => {
     if (busy || !thread.canSend) return;
     update({ ...state, pending }); setBusy(true); setStatus('正在提交…');
     try {
       const response = await threadRequest<{ receipt?: { threadId: string; sessionId: string; messageId: string } }>(`/api/threads/${encodeURIComponent(thread.threadId)}/turns`, {
-        method: 'POST', signal: controller.current.signal, body: JSON.stringify(pending)
+        method: 'POST', signal: controller.current.signal, headers: { 'x-hub-expected-account': account?.id ?? '' }, body: JSON.stringify(pending)
       });
       if (!alive.current) return;
       const receipt = response.data.receipt;
       if ((response.status === 200 || response.status === 202) && receipt?.threadId === thread.threadId && receipt.sessionId === thread.sessionId && receipt.messageId === pending.messageId) {
         update({ text: '', pending: null }); setStatus('已提交，正在等待运行结果。');
-      } else setStatus('提交结果未确认，原文已保留；可用同一条消息重试。');
-    } catch { if (alive.current) setStatus('提交结果未知，原文已保留；可用同一条消息重试。'); }
+      } else setStatus('提交结果未确认，原文已保留；请核对结果。');
+    } catch { if (alive.current) setStatus('提交结果未知，原文已保留；请核对结果。'); }
+    finally { if (alive.current) setBusy(false); }
+  };
+  const checkReceipt = async (pending: Pending) => {
+    if (busy || !thread.canSend) return;
+    setBusy(true); setStatus('正在核对结果…');
+    try {
+      const response = await threadRequest<{ receipt: { threadId: string; sessionId: string; messageId: string } | null }>(`/api/threads/${encodeURIComponent(thread.threadId)}/turns/receipts/${encodeURIComponent(pending.messageId)}`, { signal: controller.current.signal, headers: { 'x-hub-expected-account': account?.id ?? '' } });
+      if (!alive.current) return;
+      const receipt = response.data.receipt;
+      if (response.status === 200 && receipt?.threadId === thread.threadId && receipt.sessionId === thread.sessionId && receipt.messageId === pending.messageId) {
+        update({ text: '', pending: null }); setStatus('已提交，正在等待运行结果。');
+      } else setStatus('尚未确认提交结果，原文已保留，不会自动重发。');
+    } catch { if (alive.current) setStatus('核对失败，原文已保留，不会自动重发。'); }
     finally { if (alive.current) setBusy(false); }
   };
   if (!thread.canSend) return <div className="rounded-md border border-hair p-3 text-sub text-secondary">此对话为只读。{thread.model === '' ? <a href={formatRoute({ page: 'thread', threadId: thread.threadId })} className="ml-2 text-link underline">打开对话</a> : null}</div>;
-  return <div className="rounded-md border border-hair bg-panel p-3"><label className="sr-only" htmlFor="thread-continuation">继续对话</label><textarea id="thread-continuation" maxLength={32000} className="min-h-20 w-full resize-y bg-transparent text-body text-primary outline-none" placeholder="继续这段对话…" value={state.text} disabled={busy || !!state.pending} onChange={(event) => update({ ...state, text: event.target.value })} /><div className="flex items-center justify-between gap-3"><p role="status" className="text-meta text-secondary">{status || `当前 Agent：${thread.agentId} · ${thread.model}。暂不支持切换运行时。`}</p><button type="button" className="min-h-11 rounded-control bg-fg px-4 text-sub text-bg disabled:opacity-40" disabled={busy || (!state.pending && !state.text.trim())} onClick={() => void send(state.pending ?? { messageId: `msg_${newClientMessageId()}`, text: state.text })}>{state.pending ? '重试提交' : '发送'}</button></div></div>;
+  return <div className="rounded-md border border-hair bg-panel p-3"><label className="sr-only" htmlFor="thread-continuation">继续对话</label><CommandsInput id="thread-continuation" text={state.text} disabled={busy || !!state.pending} onText={text => update({ ...state, text })} extra={runtimeCommands} host={account ? { onNew: async () => { window.location.hash = formatRoute({ page: 'thread-drafts', draftId: newThreadDraft(account.id, thread.projectId) }); }, onFork: () => openForkFromComposer(account.id, { kind: 'thread', id: thread.threadId }) } : {}} onError={setStatus} /><div className="flex items-center justify-between gap-3"><p role="status" className="text-meta text-secondary">{status || `当前 Agent：${thread.agentId} · ${thread.model}。暂不支持切换运行时。`}</p><button type="button" className="min-h-11 rounded-control bg-fg px-4 text-sub text-bg disabled:opacity-40" disabled={busy || (!state.pending && !state.text.trim())} onClick={() => void (state.pending ? checkReceipt(state.pending) : send({ messageId: `msg_${newClientMessageId()}`, text: state.text }))}>{state.pending ? '核对结果' : '发送'}</button></div></div>;
 }

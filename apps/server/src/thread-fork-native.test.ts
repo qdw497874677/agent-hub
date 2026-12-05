@@ -1,0 +1,31 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { createSqliteThreadForkRecords } from '@agent-hub/storage-sqlite';
+import { createNativeForkAttempt, type NativeForkWorker } from './thread-fork-native.ts';
+import type { FrozenFork, ForkTarget } from './thread-fork-context.ts';
+
+test('controlled worker exact anchor, independent id, unknown and read-only reconciliation',async()=>{
+  const db=new DatabaseSync(':memory:'),records=createSqliteThreadForkRecords(db);
+  const frozen:FrozenFork={source:{projectId:'p',sessionId:'s',ownerId:'u',workerId:'w',workspaceId:'ws',root:'/work',agentId:'a',model:'m'},boundary:{sessionId:'s',turn:1,promptSeq:1,endedSeq:3,deliveryId:'d',outcome:'done'}};
+  const target:ForkTarget={threadId:'t',ownerId:'u',projectId:'p',workerId:'w',workspaceId:'ws',agentId:'a',model:'m'};
+  const point={workerId:'w',sourceNativeRef:'native-source',anchor:'terminal-anchor',endedSeq:3,deliveryId:'d'};
+  let requests=0,lookups=0;
+  const worker:NativeForkWorker={capability:async()=>point,fork:async()=>{requests++;throw new Error('connection lost');},reconcile:async r=>{lookups++;return {kind:'native',attemptId:r.attemptId,...point,nativeRef:'native-child'};}};
+  assert.equal(records.create(frozen,target,()=>true),true);
+  const attempt=createNativeForkAttempt(records,worker,async()=>()=>true);
+  const unknown=await attempt.attempt(frozen,target,'attempt');assert.equal(unknown.kind,'unknown');assert.equal(requests,1);
+  assert.equal((await attempt.attempt(frozen,target,'attempt2')).kind,'unknown');assert.equal(requests,1);
+  assert.equal(records.claimPortable(frozen,target,'a'.repeat(64),()=>true),false);
+  if(!('request' in unknown)||!unknown.request)throw new Error('missing request');
+  assert.equal(await attempt.reconcile({...unknown.request,point:{...point,anchor:'tampered'}}),'unknown');assert.equal(lookups,0);
+  assert.equal(await attempt.reconcile(unknown.request),'native');assert.equal(lookups,1);assert.equal(records.read('t')?.nativeRef,'native-child');
+  assert.equal(records.claimPortable(frozen,target,'a'.repeat(64),()=>true),false);
+  const other={...target,threadId:'t2'};records.create(frozen,other,()=>true);
+  const invalid=createNativeForkAttempt(records,{...worker,fork:async r=>({kind:'native',attemptId:r.attemptId,...point,nativeRef:point.sourceNativeRef})},async()=>()=>true);
+  assert.equal((await invalid.attempt(frozen,other,'attempt3')).kind,'unknown');assert.equal(records.read('t2')?.state,'native-unknown');
+  const unsupported={...target,threadId:'t3'};records.create(frozen,unsupported,()=>true);
+  const safe=createNativeForkAttempt(records,{...worker,fork:async r=>({kind:'unsupported',attemptId:r.attemptId,sideEffect:'none'})},async()=>()=>true);
+  assert.equal((await safe.attempt(frozen,unsupported,'attempt4')).kind,'unsupported');assert.equal(records.claimPortable(frozen,unsupported,'a'.repeat(64),()=>true),true);
+  db.close();
+});
