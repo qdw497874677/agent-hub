@@ -49,5 +49,6 @@ export type { ThreadDraftsStore } from './thread-drafts.ts';
 export { createBotsV2Store, type BotsV2Store, type ChatReceipt, type ChatAdmission } from './bots-v2/store.ts';
 export { createBotItemsStore, type BotItemsStore } from './bots-v2/items.ts';
 export { createBotGroupsStore, type BotGroupsStore, type RelayTurn } from './bots-v2/groups.ts';
-export { migrateBotsToV2, BOTS_V2_MIGRATION, avatarColorFor } from './bots-v2/migrate.ts';
-export { migrateAutomationsToV2, BOT_AUTOMATIONS_MIGRATION, type BotAutomationsStore, type ChannelTurn } from './bots-v2/automations.ts';
+export { migrateBotsToV2, migrateGroupsToV2, BOTS_V2_MIGRATION, avatarColorFor } from './bots-v2/migrate.ts';
+export type { BotRoutineRun, BotRoutinesStore } from './bots-v2/routines.ts';
+export { migrateAutomationsToV2, BOT_AUTOMATIONS_MIGRATION, type BotAutomationsStore, type ChannelTurn, type BotAutoResultRoute } from './bots-v2/automations.ts';

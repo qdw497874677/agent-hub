@@ -5,7 +5,7 @@
 import { splitExternalId } from '../channel-outbox.ts';
 
 /** 定时 / 一次性不是渠道。 */
-export const NON_CHANNEL_CONNECTORS: readonly string[] = ['timer', 'bot-once'];
+export const NON_CHANNEL_CONNECTORS: readonly string[] = ['timer', 'bot-once', 'bot-event'];
 export const isChannelConnector = (connector: string): boolean => !NON_CHANNEL_CONNECTORS.includes(connector);
 
 /** 渠道身份：`<connector>:<工作区>:<外部用户 id>`（工作区取绑定参数 workspace，没填是 default）。没有外部 id 的不算身份。 */

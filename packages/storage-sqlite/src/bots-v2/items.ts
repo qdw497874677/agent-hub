@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { BotItem, BotItemEvent, BotItemLink, BotWork, ItemStatus } from '@agent-hub/domain';
+import type { BotItem, BotItemEvent, BotItemLink, BotItemPr, BotWork, ItemStatus } from '@agent-hub/domain';
 import { inTransaction } from '../tx.ts';
 
 /** Bot v2 待办和派出去的活（ADR 0040 §2.5–2.6）。 */
@@ -56,6 +56,24 @@ CREATE TABLE IF NOT EXISTS bot_work (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS bot_work_bot ON bot_work(bot_id, updated_at);
+CREATE TABLE IF NOT EXISTS bot_item_prs (
+  item_uid TEXT NOT NULL,
+  bot_id TEXT NOT NULL,
+  repo TEXT NOT NULL,
+  number INTEGER NOT NULL,
+  url TEXT NOT NULL,
+  title TEXT,
+  state TEXT NOT NULL,
+  checks TEXT,
+  review TEXT,
+  head_sha TEXT,
+  checked_at INTEGER,
+  ci_wakes INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(item_uid, repo, number)
+);
+CREATE INDEX IF NOT EXISTS bot_item_prs_due ON bot_item_prs(state, checked_at);
+CREATE TABLE IF NOT EXISTS bot_work_forgotten (work_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS bot_work_reports (
   work_id TEXT NOT NULL,
   seq INTEGER NOT NULL,
@@ -73,6 +91,11 @@ const toItem = (r: Row): BotItem => ({
   choices: JSON.parse(String(r.choices ?? '[]')) as string[], snoozedUntil: n(r.snoozed_until), createdAt: Number(r.created_at), updatedAt: Number(r.updated_at)
 });
 const toEvent = (r: Row): BotItemEvent => ({ id: String(r.id), itemUid: String(r.item_uid), kind: String(r.kind), actor: String(r.actor), data: JSON.parse(String(r.data)) as Record<string, unknown>, at: Number(r.at) });
+const toPr = (r: Row): BotItemPr => ({
+  itemUid: String(r.item_uid), botId: String(r.bot_id), repo: String(r.repo), number: Number(r.number), url: String(r.url), title: s(r.title),
+  state: r.state as BotItemPr['state'], checks: s(r.checks) as BotItemPr['checks'], review: s(r.review) as BotItemPr['review'], headSha: s(r.head_sha),
+  checkedAt: n(r.checked_at), ciWakes: Number(r.ci_wakes ?? 0), createdAt: Number(r.created_at)
+});
 const toWork = (r: Row): BotWork => ({
   id: String(r.id), botId: String(r.bot_id), chatId: String(r.chat_id), itemUid: s(r.item_uid), projectId: String(r.project_id), taskId: String(r.task_id),
   sessionId: String(r.session_id), workdirId: s(r.workdir_id), branch: s(r.branch), prUrl: s(r.pr_url), prState: s(r.pr_state),
@@ -118,7 +141,23 @@ export function createBotItemsStore(db: DatabaseSync) {
     saveWork(w: BotWork): void { putWork.run(w.id, w.botId, w.chatId, w.itemUid, w.projectId, w.taskId, w.sessionId, w.workdirId, w.branch, w.prUrl, w.prState, w.state, w.report, w.createdAt, w.updatedAt); },
     work(id: string): BotWork | null { const r = q('SELECT * FROM bot_work WHERE id=?').get(id) as Row | undefined; return r ? toWork(r) : null; },
     workBySession(sessionId: string): BotWork | null { const r = q('SELECT * FROM bot_work WHERE session_id=?').get(sessionId) as Row | undefined; return r ? toWork(r) : null; },
-    works(botId: string, limit = 50): BotWork[] { return (q('SELECT * FROM bot_work WHERE bot_id=? ORDER BY updated_at DESC LIMIT ?').all(botId, limit) as Row[]).map(toWork); },
+    /** 列表不含 forget 掉的（work.forget 只是从列表里拿掉，记录还在）。 */
+    works(botId: string, limit = 50): BotWork[] { return (q('SELECT * FROM bot_work WHERE bot_id=? AND id NOT IN (SELECT work_id FROM bot_work_forgotten) ORDER BY updated_at DESC LIMIT ?').all(botId, limit) as Row[]).map(toWork); },
+    forgetWork(workId: string, at: number): void { q('INSERT OR IGNORE INTO bot_work_forgotten (work_id,at) VALUES (?,?)').run(workId, at); },
+    /** 待办上的结构化 PR：同一待办同一 PR 一行；返回 true = 新挂上的。 */
+    putPr(p: BotItemPr): boolean {
+      const fresh = !q('SELECT 1 FROM bot_item_prs WHERE item_uid=? AND repo=? AND number=?').get(p.itemUid, p.repo, p.number);
+      q(`INSERT INTO bot_item_prs (item_uid,bot_id,repo,number,url,title,state,checks,review,head_sha,checked_at,ci_wakes,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(item_uid,repo,number) DO UPDATE SET url=excluded.url, title=excluded.title, state=excluded.state, checks=excluded.checks, review=excluded.review,
+        head_sha=excluded.head_sha, checked_at=excluded.checked_at, ci_wakes=excluded.ci_wakes`)
+        .run(p.itemUid, p.botId, p.repo, p.number, p.url, p.title, p.state, p.checks, p.review, p.headSha, p.checkedAt, p.ciWakes, p.createdAt);
+      return fresh;
+    },
+    prsOf(itemUid: string): BotItemPr[] { return (q('SELECT * FROM bot_item_prs WHERE item_uid=? ORDER BY created_at').all(itemUid) as Row[]).map(toPr); },
+    /** 还开着、上次查早于 before 的（同步用）。 */
+    prsDue(before: number, limit = 30): BotItemPr[] {
+      return (q("SELECT * FROM bot_item_prs WHERE state IN ('open','draft') AND (checked_at IS NULL OR checked_at < ?) ORDER BY COALESCE(checked_at,0) LIMIT ?").all(before, limit) as Row[]).map(toPr);
+    },
     /** 每个 worker 回合只回报一次（重放 / 重启不重复）。 */
     claimReport(workId: string, seq: number, at: number): boolean { return Number(q('INSERT OR IGNORE INTO bot_work_reports (work_id,seq,at) VALUES (?,?,?)').run(workId, seq, at).changes) > 0; },
     /** 删 Bot 时手动级联（外键不强制）。 */
@@ -126,6 +165,7 @@ export function createBotItemsStore(db: DatabaseSync) {
       inTransaction(db, () => {
         q('DELETE FROM bot_item_events WHERE item_uid IN (SELECT uid FROM bot_items WHERE bot_id=?)').run(botId);
         q('DELETE FROM bot_item_links WHERE item_uid IN (SELECT uid FROM bot_items WHERE bot_id=?)').run(botId);
+        q('DELETE FROM bot_item_prs WHERE bot_id=?').run(botId);
         q('DELETE FROM bot_items WHERE bot_id=?').run(botId);
       });
     }

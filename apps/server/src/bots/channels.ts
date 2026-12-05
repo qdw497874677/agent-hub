@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
-  askedBy, BOT_AGENT_PREFIX, channelRefusal, channelSubject, channelThread, conflict, decideAsk, err, invalid, isBotNoReply, isChannelConnector, newId, notFound, ok,
-  type BotProfile, type ConnectorBinding, type ConnectorStore, type Deps, type DomainError, type InboundEvent, type Principal, type Result
+  askedBy, BOT_AGENT_PREFIX, eventMatches, channelRefusal, channelSubject, channelThread, conflict, decideAsk, err, invalid, isBotNoReply, isChannelConnector, newId, notFound, ok,
+  type BotEventFact, type BotEventRule, type BotProfile, type ConnectorBinding, type ConnectorStore, type Deps, type DomainError, type InboundEvent, type Principal, type Result
 } from '@agent-hub/domain';
 import type { BotAutomationsStore, BotsV2Store, ChannelTurn } from '@agent-hub/storage-sqlite';
 import { turnText, type GroupsCore } from './groups.ts';
@@ -32,6 +32,12 @@ export function createBotChannelsService(deps: Pick<Deps, 'sessions' | 'now'>, c
   async function inbound(binding: ConnectorBinding, event: InboundEvent): Promise<boolean> {
     const cols = autos.cols(binding.id);
     if (!cols || !isChannelConnector(binding.connector)) return false;
+    // P7：带 on 规则的是事件自动化（飞书 / 假渠道消息）：不匹配就吞掉，匹配的交给自动化正常投递。
+    if (Array.isArray(binding.params.on)) {
+      const th = channelThread(binding.connector, event.externalId, event.parentExternalId);
+      const fact: BotEventFact = { source: binding.connector as BotEventFact['source'], event: 'message', place: th.conversation, text: textOf(event), from: event.author?.externalId ?? event.author?.name ?? null };
+      return !(binding.params.on as BotEventRule[]).some((r) => eventMatches(r, fact));
+    }
     const profile = await core.profile(cols.botId);
     if (!profile || profile.paused) return true;
     const thread = channelThread(binding.connector, event.externalId, event.parentExternalId);
@@ -71,7 +77,7 @@ export function createBotChannelsService(deps: Pick<Deps, 'sessions' | 'now'>, c
     const out = [];
     for (const id of autos.idsOf(botId)) {
       const b = await connectors.binding(id);
-      if (b && isChannelConnector(b.connector)) out.push({ id: b.id, connector: b.connector, kind: b.kind, name: b.name, params: b.params, enabled: b.enabled, pausedReason: b.pausedReason, createdAt: b.createdAt });
+      if (b && isChannelConnector(b.connector) && !Array.isArray(b.params.on)) out.push({ id: b.id, connector: b.connector, kind: b.kind, name: b.name, params: b.params, enabled: b.enabled, pausedReason: b.pausedReason, createdAt: b.createdAt });
     }
     return out;
   }
@@ -106,7 +112,7 @@ export function createBotChannelsService(deps: Pick<Deps, 'sessions' | 'now'>, c
       const m = await core.managed(actor, botId);
       if (!m.ok) return m;
       const b = await connectors.binding(id);
-      if (!b || autos.cols(id)?.botId !== botId || !isChannelConnector(b.connector)) return err(notFound('没有这个渠道'));
+      if (!b || autos.cols(id)?.botId !== botId || !isChannelConnector(b.connector) || Array.isArray(b.params.on)) return err(notFound('没有这个渠道'));
       autos.removeRuns(id);
       await connectors.deleteBinding(id);
       return ok({ removed: id });

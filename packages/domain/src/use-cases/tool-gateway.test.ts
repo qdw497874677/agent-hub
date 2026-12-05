@@ -480,3 +480,22 @@ test('withToolAccess scopes 返回 null 保持普通默认；求值抛错按受�
   assert.equal(failedGrant.scopes.includes('git'), false);
   assert.equal(failedGrant.scopes.includes(WORKSPACE_DELEGATE_SCOPE), false);
 });
+
+test('toolGuard：按会话 + 工具名拒绝；求值失败按拒绝', async () => {
+  const w = await world();
+  let mode: 'deny' | 'throw' | 'allow' = 'deny';
+  const gateway = createToolGateway({
+    now: () => 1_000, toolGrants: fakeToolGrants(), tokens, providers: [createTaskToolProvider(w.deps)],
+    toolGuard: async (sessionId, tool) => { if (mode === 'throw') throw new Error('x'); return mode === 'deny' && sessionId === String(w.session.id) ? `巡视只能用只读工具：${tool} 被拒` : null; }
+  });
+  const { grant } = await gateway.issue(w.session);
+  const denied = await gateway.call(grant, 'task.get', {});
+  assert.equal(denied.ok, false);
+  assert.match(!denied.ok ? denied.error.message : '', /task\.get 被拒/);
+  mode = 'throw';
+  const thrown = await gateway.call(grant, 'task.get', {});
+  assert.equal(!thrown.ok && thrown.error.code, 'forbidden');
+  mode = 'allow';
+  const allowed = await gateway.call(grant, 'task.get', {});
+  assert.notEqual(!allowed.ok && allowed.error.code, 'forbidden');
+});

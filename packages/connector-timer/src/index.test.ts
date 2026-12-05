@@ -43,3 +43,16 @@ test('tick：CAS 抢到才触发；抢不到不发', async () => {
   await timerTick(ctx);
   assert.equal(emitted.length, 1);
 });
+
+test('墙钟定时：先认领下一次；到点触发；晚太久跳过', async () => {
+  const { planCron } = await import('./index.ts');
+  const now = Date.UTC(2026, 11, 4, 0, 30); // 上海 08:30
+  const claim = planCron(null, '0 9 * * *', 'Asia/Shanghai', now);
+  assert.deepEqual(claim, { action: 'claim', next: Date.UTC(2026, 11, 4, 1, 0) });
+  assert.deepEqual(planCron(Date.UTC(2026, 11, 4, 1, 0), '0 9 * * *', 'Asia/Shanghai', now), { action: 'wait' });
+  const fire = planCron(Date.UTC(2026, 11, 4, 1, 0), '0 9 * * *', 'Asia/Shanghai', Date.UTC(2026, 11, 4, 1, 0, 20));
+  assert.equal(fire.action, 'fire');
+  const late = planCron(Date.UTC(2026, 11, 4, 1, 0), '0 9 * * *', 'Asia/Shanghai', Date.UTC(2026, 11, 4, 3, 0));
+  assert.equal(late.action, 'skip');
+  assert.equal(late.action === 'skip' ? late.next : 0, Date.UTC(2026, 11, 5, 1, 0));
+});

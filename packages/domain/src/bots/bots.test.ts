@@ -108,13 +108,49 @@ test('自动化：校验、摘要、在哪跑', async () => {
   assert.match(automationProblem({ ...base, prompt: ' ' }, now)!, /要写/);
   assert.match(automationProblem({ ...base, trigger: { kind: 'once', at: now - 3_600_000 } }, now)!, /过了/);
   assert.equal(automationProblem({ ...base, trigger: { kind: 'once', at: now + 60_000 } }, now), null);
-  assert.match(automationProblem({ ...base, resultsTo: 'thread' as never }, now)!, /结果/);
+  assert.match(automationProblem({ ...base, resultsTo: 'thread' }, now)!, /原线程/);
+  assert.match(automationProblem({ ...base, resultsTo: 'slack:x' as never }, now)!, /结果/);
   assert.equal(describeTrigger({ kind: 'every', everyMin: 60 }), '每小时');
   assert.equal(describeTrigger({ kind: 'every', everyMin: 1440 }), '每天');
   assert.equal(describeTrigger({ kind: 'every', everyMin: 15 }), '每 15 分钟');
   assert.match(describeTrigger({ kind: 'once', at: now }, 'Asia/Shanghai'), /^一次 · 12\/4 16:00$/);
   assert.ok(isRunsIn('chat:chat_abc'));
   assert.equal(isRunsIn('chat:../x'), false);
+  assert.ok(isRunsIn('group:grp_1'));
+});
+
+test('P7 自动化：墙钟定时、事件规则、结果去向', async () => {
+  const { automationProblem, describeTrigger, eventMatches, automationConnector, isResultsTo, triggerOptions } = await import('./automations.ts');
+  const now = Date.UTC(2026, 11, 4, 8);
+  const base = { name: 'x', prompt: 'p' };
+  assert.equal(automationProblem({ ...base, trigger: { kind: 'schedule', cron: '0 9 * * 1-5' } }, now), null);
+  assert.match(automationProblem({ ...base, trigger: { kind: 'schedule', cron: '* * * * *' } }, now)!, /5 分钟/);
+  assert.equal(describeTrigger({ kind: 'schedule', cron: '0 9 * * 1-5' }), '工作日 09:00');
+  const gh = { source: 'github' as const, event: 'ci_failed' as const, in: ['acme/web'] };
+  assert.equal(automationProblem({ ...base, trigger: { kind: 'event', on: [gh] }, resultsTo: 'thread' }, now), null);
+  assert.match(automationProblem({ ...base, trigger: { kind: 'event', on: [{ ...gh, in: [] }] } }, now)!, /仓库/);
+  assert.match(automationProblem({ ...base, trigger: { kind: 'event', on: [gh, { source: 'feishu', event: 'message' }] } }, now)!, /同一个渠道/);
+  assert.equal(automationProblem({ ...base, trigger: { kind: 'event', on: [gh, { source: 'webhook', event: 'call' }] } }, now), null);
+  assert.match(automationProblem({ ...base, trigger: { kind: 'event', on: [{ source: 'webhook', event: 'call' }] }, resultsTo: 'thread' }, now)!, /原线程/);
+  assert.match(automationProblem({ ...base, trigger: { kind: 'once', at: null } }, now)!, /等某个事件/);
+  assert.equal(automationProblem({ ...base, trigger: { kind: 'once', at: null, on: [gh] }, item: 3 }, now), null);
+  assert.match(automationProblem({ ...base, trigger: { kind: 'every', everyMin: 60 }, runsIn: 'group:g1', resultsTo: 'home' }, now)!, /群里/);
+  assert.equal(automationConnector({ kind: 'schedule', cron: '0 9 * * *' }), 'timer');
+  assert.equal(automationConnector({ kind: 'event', on: [gh] }), 'bot-event');
+  assert.equal(automationConnector({ kind: 'event', on: [{ source: 'fake', event: 'message' }] }), 'fake');
+  assert.equal(automationConnector({ kind: 'once', at: now }), 'bot-once');
+  assert.ok(isResultsTo('issue:acme/web#12') && isResultsTo('channel:feishu:oc_1') && isResultsTo('home'));
+  assert.equal(isResultsTo('issue:acme#1'), false);
+  const fact = { source: 'github' as const, event: 'ci_failed', place: 'Acme/Web', text: 'Fix login\nbody', from: 'alice' };
+  assert.ok(eventMatches(gh, fact));
+  assert.equal(eventMatches({ ...gh, textContains: 'deploy' }, fact), false);
+  assert.ok(eventMatches({ ...gh, textContains: 'LOGIN', from: ['@Alice'] }, fact));
+  assert.equal(eventMatches({ ...gh, from: ['bob'] }, fact), false);
+  assert.equal(eventMatches({ source: 'fake', event: 'message', in: ['c1'] }, { source: 'fake', event: 'message', place: 'c2', text: '', from: null }), false);
+  assert.match(describeTrigger({ kind: 'once', at: null, on: [gh] }), /等 GitHub acme\/web · PR 检查失败/);
+  const opts = triggerOptions({ github: false, feishu: true, fake: false, timeZone: 'Asia/Shanghai', groups: [] });
+  assert.deepEqual(opts.events.sources, ['feishu', 'webhook']);
+  assert.match(String(opts.events.github), /token/);
 });
 
 test('渠道：身份、线程键、提示', async () => {

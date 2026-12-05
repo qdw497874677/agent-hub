@@ -146,9 +146,10 @@ export function BotChat({ bot, chatId }: { bot: BotV2View; chatId: string | null
 }
 
 /** 只读横幅：归档的、或者由渠道 / 自动化 / 群开的对话（回复会自己发回来源）。 */
-function readOnlyText(chat: { kind: string; archivedAt: number | null } | null | undefined): string {
+function readOnlyText(chat: { kind: string; archivedAt: number | null; origin?: string | null } | null | undefined): string {
   if (!chat || chat.archivedAt !== null) return '这是已归档的对话，只能看。';
   if (chat.kind === 'thread') return '这是外部渠道的线程，回复会发回渠道；这里只能看。';
+  if (chat.kind === 'automation' && chat.origin?.startsWith('routine:')) return '这是后台例行的对话（只读工具），这里只能看。';
   if (chat.kind === 'automation') return '这是自动化开的对话，这里只能看。';
   if (chat.kind === 'group') return '这是群里的对话，到群里去回复。';
   return '这条对话只能看。';

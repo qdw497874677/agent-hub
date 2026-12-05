@@ -38,6 +38,7 @@ import { createFakeChannel, createFakeOutbound, createFakeReplies } from './fake
 import { loadActor, openRoleSession, roleSessionAgentRef } from './role-session.ts';
 import { createTaskProgress } from './task-progress.ts';
 import type { Schedules } from './schedules.ts';
+import type { InboundSource } from '@agent-hub/domain';
 
 export interface ConnectorWiringInput {
   readonly deps: Deps;
@@ -53,6 +54,8 @@ export interface ConnectorWiringInput {
     deliver(sessionId: string, text: string, author: { id: string; name: string; via: string }): Promise<Result<unknown, DomainError> | null>;
     /** P5：带 bot_id 的渠道绑定，外部消息由 Bot 接手（判名单、进线程 chat）。 */
     route?(binding: ConnectorBinding, event: InboundEvent): Promise<boolean>;
+    /** P7：Bot 自己的事件源（GitHub 轮询 / webhook）。 */
+    sources?: readonly InboundSource[];
   };
 }
 
@@ -272,7 +275,7 @@ export function wireConnectors(input: ConnectorWiringInput): ConnectorWiring {
   const connectorHub = createConnectorHub({
     now: deps.now, projects: deps.projects, sessions: deps.sessions, policy: deps.access,
     store: store.connectors,
-    sources: [...(fakeChannel ? [fakeChannel.source] : []), createTimerSource(), githubSource, ...(feishuSource ? [feishuSource] : [])],
+    sources: [...(fakeChannel ? [fakeChannel.source] : []), createTimerSource(), githubSource, ...(feishuSource ? [feishuSource] : []), ...(input.botAutomations?.sources ?? [])],
     agentExists: async (projectId, name) => (await messageBus.config(projectId)).roles.some((r) => r.name === name),
     spawn: async ({ bindingId, connector, projectId, agentName, ownerId, title }) => {
       const bot = await input.botAutomations?.spawn(bindingId);

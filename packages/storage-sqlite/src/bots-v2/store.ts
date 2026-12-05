@@ -11,6 +11,7 @@ import { BOTS_V2_SCHEMA } from './schema.ts';
 import { createBotItemsStore } from './items.ts';
 import { createBotGroupsStore } from './groups.ts';
 import { createBotAutomationsStore, createBotChannelsStore } from './automations.ts';
+import { createBotRoutinesStore } from './routines.ts';
 
 type Row = Record<string, unknown>;
 const s = (v: unknown) => (v === null || v === undefined ? null : String(v));
@@ -109,6 +110,9 @@ export function createBotsV2Store(db: DatabaseSync, saveSession: (s: Session) =>
     profileSync: (botId: string): BotProfile | null => { const r = profileQ.get(botId) as Row | undefined; return r ? toProfile(r) : null; },
     version,
     original,
+    /** 这条 chat 的会话最后一次收到的规则指纹（规则版本 + 名字）；null = 不知道（P7 之前的 chat）。 */
+    rulesKey: (chatId: string): string | null => s((q('SELECT rules_key AS k FROM bot_chat_rules WHERE chat_id=?').get(chatId) as Row | undefined)?.k),
+    setRulesKey: (chatId: string, key: string, at: number): void => { q('INSERT INTO bot_chat_rules(chat_id,rules_key,at) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET rules_key=excluded.rules_key, at=excluded.at').run(chatId, key, at); },
     receipt: (sessionId: string, requestId: string) => original(sessionId, requestId)?.receipt ?? null,
     ownsDelivery: (sessionId: string, deliveryId: string) => !!q('SELECT 1 FROM bot_chat_receipt WHERE session_id=? AND delivery_id=?').get(sessionId, deliveryId),
     deliveryAuthor: (sessionId: string, deliveryId: string) => s((q('SELECT author_user_id AS a FROM bot_chat_receipt WHERE session_id=? AND delivery_id=?').get(sessionId, deliveryId) as Row | undefined)?.a),
@@ -156,6 +160,8 @@ export function createBotsV2Store(db: DatabaseSync, saveSession: (s: Session) =>
     automations: createBotAutomationsStore(db),
     /** P5：渠道。 */
     channels: createBotChannelsStore(db),
+    /** P6：后台例行的运行记录。 */
+    routines: createBotRoutinesStore(db),
     db
   };
 }

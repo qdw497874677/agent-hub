@@ -16,6 +16,8 @@ export interface BotToolsPort {
   memoryForget(sessionId: string, fact: string, now: number): Promise<Result<unknown, DomainError>>;
   memoryRead(sessionId: string, path: string): Promise<Result<unknown, DomainError>>;
   newChat(sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
+  /** 已结束工作的流水账：memory/journal/<YYYY-MM>.md 一行（P7）。 */
+  memoryJournal?(sessionId: string, line: string, now: number): Promise<Result<unknown, DomainError>>;
   /** 待办（P2）：op = add | set | done | cancel | comment | link | list | show。 */
   item?(op: BotItemOp, args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
   /** 派 worker（P2）：op = start | list | message | stop。 */
@@ -25,8 +27,8 @@ export interface BotToolsPort {
   automation?(op: BotAutomationOp, args: Record<string, unknown>, sessionId: string, now: number): Promise<Result<unknown, DomainError>>;
 }
 export type BotAutomationOp = 'create' | 'edit' | 'list' | 'pause' | 'resume' | 'remove' | 'trigger_options';
-export type BotItemOp = 'add' | 'set' | 'done' | 'cancel' | 'comment' | 'link' | 'list' | 'show';
-export type BotWorkOp = 'start' | 'list' | 'message' | 'stop';
+export type BotItemOp = 'add' | 'set' | 'done' | 'cancel' | 'comment' | 'link' | 'list' | 'show' | 'reassign' | 'suggest';
+export type BotWorkOp = 'start' | 'list' | 'message' | 'stop' | 'forget';
 
 const obj = (properties: Record<string, unknown>, required: string[] = []) => ({ type: 'object', properties, required, additionalProperties: false });
 
@@ -52,6 +54,16 @@ export const BOT_TOOLS: readonly ToolDescriptor[] = [
     description: 'Read MEMORY.md, SOUL.md or memory/<topic>.md.',
     inputSchema: obj({ path: { type: 'string', minLength: 1, maxLength: 100, default: 'MEMORY.md' } })
   },
+  {
+    name: 'bot.memory.journal', version: 1, scope: 'bot', perMinute: 20,
+    description: 'Log one line about work that finished (what, PR, outcome) to memory/journal/<YYYY-MM>.md. Use this instead of MEMORY.md for work history.',
+    inputSchema: obj({ line: { type: 'string', minLength: 1, maxLength: MEMORY_LINE_MAX } }, ['line'])
+  },
+  {
+    name: 'bot.suggest', version: 1, scope: 'bot', perMinute: 10,
+    description: 'Suggest a next step to your owner (shown under Suggestions; they accept or dismiss it). Use this in look-around turns instead of starting work.',
+    inputSchema: obj({ title: { type: 'string', minLength: 1, maxLength: ITEM_TITLE_MAX }, why: { type: 'string', maxLength: ITEM_TEXT_MAX } }, ['title'])
+  },
   { name: 'bot.new_chat', version: 1, scope: 'bot', perMinute: 5, description: 'End this Home Chat and start a fresh one that re-reads SOUL and MEMORY. Owner turns only.', inputSchema: obj({}) },
   ...BOT_ITEM_TOOLS(),
   ...BOT_WORK_TOOLS(),
@@ -69,13 +81,15 @@ function BOT_ITEM_TOOLS(): ToolDescriptor[] {
   return [
     { name: 'bot.item.add', version: 1, scope: 'bot', perMinute: 20, description: 'Create a to-do item for something you promised. Returns its #number.',
       inputSchema: obj({ title: { type: 'string', minLength: 1, maxLength: ITEM_TITLE_MAX }, description: { type: 'string', maxLength: ITEM_TEXT_MAX }, done_means: { type: 'string', maxLength: 500 }, status }, ['title']) },
-    { name: 'bot.item.set', version: 1, scope: 'bot', perMinute: 30, description: 'Change an item: status (needs_you requires question, optional choices[]; waiting requires waiting_on) or title.',
-      inputSchema: obj({ item, status, title: { type: 'string', maxLength: ITEM_TITLE_MAX }, waiting_on: { type: 'string', maxLength: 300 }, question: { type: 'string', maxLength: ITEM_TEXT_MAX }, choices: { type: 'array', maxItems: CHOICES_MAX, items: { type: 'string', maxLength: 80 } } }, ['item']) },
+    { name: 'bot.item.set', version: 1, scope: 'bot', perMinute: 30, description: 'Change an item: status (needs_you requires question, optional choices[]; waiting requires waiting_on), title, description or done_means.',
+      inputSchema: obj({ item, status, title: { type: 'string', maxLength: ITEM_TITLE_MAX }, description: { type: 'string', maxLength: ITEM_TEXT_MAX }, done_means: { type: 'string', maxLength: 500 }, waiting_on: { type: 'string', maxLength: 300 }, question: { type: 'string', maxLength: ITEM_TEXT_MAX }, choices: { type: 'array', maxItems: CHOICES_MAX, items: { type: 'string', maxLength: 80 } } }, ['item']) },
     { name: 'bot.item.done', version: 1, scope: 'bot', perMinute: 30, description: 'Mark an item done, with a short conclusion.', inputSchema: obj({ item, note: { type: 'string', maxLength: ITEM_TEXT_MAX } }, ['item']) },
     { name: 'bot.item.cancel', version: 1, scope: 'bot', perMinute: 30, description: 'Cancel an item, with why.', inputSchema: obj({ item, note: { type: 'string', maxLength: ITEM_TEXT_MAX } }, ['item']) },
     { name: 'bot.item.comment', version: 1, scope: 'bot', perMinute: 30, description: 'Add a comment (conclusions, frozen heads) to an item.', inputSchema: obj({ item, text: { type: 'string', minLength: 1, maxLength: ITEM_TEXT_MAX } }, ['item', 'text']) },
     { name: 'bot.item.link', version: 1, scope: 'bot', perMinute: 30, description: 'Link an item to a work id, PR URL, URL or artifact.',
       inputSchema: obj({ item, kind: { type: 'string', enum: [...ITEM_LINK_KINDS] }, ref: { type: 'string', minLength: 1, maxLength: 500 } }, ['item', 'kind', 'ref']) },
+    { name: 'bot.item.reassign', version: 1, scope: 'bot', perMinute: 10, description: 'Hand an open item to your owner ("owner": it becomes a Needs-you card with your note) or to another bot of the same owner ("@handle": it moves to that bot\'s Home Chat).',
+      inputSchema: obj({ item, to: { type: 'string', minLength: 1, maxLength: 41 }, note: { type: 'string', maxLength: ITEM_TEXT_MAX } }, ['item', 'to']) },
     { name: 'bot.item.list', version: 1, scope: 'bot', perMinute: 30, description: 'List your items (open by default).', inputSchema: obj({ status: { type: 'string', enum: ['open', 'all', ...ITEM_STATUSES] } }) },
     { name: 'bot.item.show', version: 1, scope: 'bot', perMinute: 60, description: 'Show one item with its events and links.', inputSchema: obj({ item }, ['item']) }
   ];
@@ -89,7 +103,8 @@ function BOT_WORK_TOOLS(): ToolDescriptor[] {
       inputSchema: obj({ project: { type: 'string', minLength: 1, maxLength: 120, description: 'Granted project id (see bot.self).' }, spec: { type: 'string', minLength: 1, maxLength: 16000 }, item: { type: 'integer', minimum: 1 }, existing_workdir: { type: 'boolean', description: 'Run in the project long-lived workdir instead of a temporary worktree.' } }, ['project', 'spec']) },
     { name: 'bot.work.list', version: 1, scope: 'bot', perMinute: 30, description: 'List work you handed out, with state and PR.', inputSchema: obj({}) },
     { name: 'bot.work.message', version: 1, scope: 'bot', perMinute: 10, description: 'Send follow-up instructions to a worker you started.', inputSchema: obj({ work, text: { type: 'string', minLength: 1, maxLength: 16000 } }, ['work', 'text']) },
-    { name: 'bot.work.stop', version: 1, scope: 'bot', perMinute: 10, description: 'Stop a worker you started.', inputSchema: obj({ work }, ['work']) }
+    { name: 'bot.work.stop', version: 1, scope: 'bot', perMinute: 10, description: 'Stop a worker you started.', inputSchema: obj({ work }, ['work']) },
+    { name: 'bot.work.forget', version: 1, scope: 'bot', perMinute: 10, description: 'Drop a finished or abandoned worker from your work list (does not stop it).', inputSchema: obj({ work }, ['work']) }
   ];
 }
 
@@ -122,6 +137,12 @@ export function createBotToolProvider(port: BotToolsPort): ToolProvider {
         }
         case 'bot.memory.read': return port.memoryRead(sessionId, str(args.path) ?? 'MEMORY.md');
         case 'bot.new_chat': return port.newChat(sessionId, ctx.now);
+        case 'bot.memory.journal': {
+          const line = str(args.line);
+          if (!line) return err(invalid('line 不能为空'));
+          return port.memoryJournal ? port.memoryJournal(sessionId, line, ctx.now) : err(notImplemented('工作日志'));
+        }
+        case 'bot.suggest': return port.item ? port.item('suggest', args, sessionId, ctx.now) : err(notImplemented('建议'));
         default:
           if (name === 'bot.ask_bot') return port.askBot ? port.askBot(args, sessionId, ctx.now) : err(notImplemented('问另一个 Bot'));
           if (name.startsWith('bot.item.')) return port.item ? port.item(name.slice(9) as BotItemOp, args, sessionId, ctx.now) : err(notImplemented('待办'));
@@ -134,18 +155,31 @@ export function createBotToolProvider(port: BotToolsPort): ToolProvider {
 }
 
 function BOT_AUTOMATION_TOOLS(): ToolDescriptor[] {
-  const trigger = { type: 'object', properties: { kind: { type: 'string', enum: ['every', 'once'] }, everyMin: { type: 'integer', minimum: 5, maximum: 10080 }, at: { type: 'integer' } }, required: ['kind'], additionalProperties: false };
-  const runsIn = { type: 'string', pattern: '^(new|main|chat:[A-Za-z0-9_-]{1,80})$' };
-  const resultsTo = { type: 'string', enum: ['chat', 'none'] };
+  const rule = {
+    type: 'object', properties: {
+      source: { type: 'string', enum: ['github', 'feishu', 'fake', 'webhook'] }, event: { type: 'string', maxLength: 40 },
+      in: { type: 'array', items: { type: 'string', maxLength: 201 }, maxItems: 10 }, textContains: { type: 'string', maxLength: 100 }, from: { type: 'array', items: { type: 'string', maxLength: 120 }, maxItems: 20 }
+    }, required: ['source', 'event'], additionalProperties: false
+  };
+  const trigger = {
+    type: 'object', properties: {
+      kind: { type: 'string', enum: ['schedule', 'every', 'event', 'once'] }, cron: { type: 'string', maxLength: 100 }, rrule: { type: 'string', maxLength: 300 },
+      preset: { type: 'string', enum: ['hourly', 'daily', 'weekdays', 'weekly'] }, at: { type: ['integer', 'string', 'null'] }, weekday: { type: 'integer', minimum: 0, maximum: 6 },
+      everyMin: { type: 'integer', minimum: 5, maximum: 10080 }, on: { type: 'array', items: rule, maxItems: 5 }
+    }, required: ['kind'], additionalProperties: false
+  };
+  const runsIn = { type: 'string', pattern: '^(new|main|(chat|group):[A-Za-z0-9_-]{1,80})$' };
+  const resultsTo = { type: 'string', maxLength: 260, description: 'chat | none | home | thread | channel:<feishu|fake>:<id> | issue:<owner/repo#n>' };
+  const extra = { letBotReact: { type: 'boolean' }, item: { type: 'integer', minimum: 1 } };
   const id = { type: 'string', minLength: 1, maxLength: 80 };
   return [
     { name: 'bot.trigger_options', version: 1, scope: 'bot', perMinute: 30, description: 'List the trigger kinds, where-to-run and where-results-go options. Call this before bot.automation.create.', inputSchema: obj({}) },
     {
       name: 'bot.automation.create', version: 1, scope: 'bot', perMinute: 10,
-      description: 'Create an automation: on a schedule (every N minutes) or once at a time, send yourself `prompt`. Call bot.trigger_options first. Runs as your owner; that turn cannot write memory.',
-      inputSchema: obj({ name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo }, ['name', 'prompt', 'trigger'])
+      description: 'Create an automation that sends yourself `prompt`: on a wall-clock schedule (cron / preset / RRULE, in your time zone), every N minutes, when an event happens (GitHub PR/CI/issue, Feishu message, webhook), or once (at a time and/or when an event arrives; link `item` to note on that item when the wait ends). Choose where it runs (runsIn) and where results go (resultsTo). Call bot.trigger_options first. Runs as your owner; that turn cannot write memory.',
+      inputSchema: obj({ name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo, ...extra }, ['name', 'prompt', 'trigger'])
     },
-    { name: 'bot.automation.edit', version: 1, scope: 'bot', perMinute: 10, description: 'Change an automation\'s name, prompt, trigger, runsIn or resultsTo.', inputSchema: obj({ id, name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo }, ['id']) },
+    { name: 'bot.automation.edit', version: 1, scope: 'bot', perMinute: 10, description: 'Change an automation\'s name, prompt, trigger, runsIn, resultsTo or letBotReact.', inputSchema: obj({ id, name: { type: 'string', minLength: 1, maxLength: 60 }, prompt: { type: 'string', minLength: 1, maxLength: 4000 }, trigger, runsIn, resultsTo, ...extra }, ['id']) },
     { name: 'bot.automation.list', version: 1, scope: 'bot', perMinute: 30, description: 'List your automations with their last runs.', inputSchema: obj({}) },
     { name: 'bot.automation.pause', version: 1, scope: 'bot', perMinute: 10, description: 'Pause an automation.', inputSchema: obj({ id }, ['id']) },
     { name: 'bot.automation.resume', version: 1, scope: 'bot', perMinute: 10, description: 'Resume a paused automation. Owner turns only.', inputSchema: obj({ id }, ['id']) },
