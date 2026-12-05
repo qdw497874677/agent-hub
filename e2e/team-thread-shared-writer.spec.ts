@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { Hono } from 'hono';
 import { asAgentId, asTeamId, attemptDelivery, createAccessPolicy, createProject, newWorkspace, ok, seedAccount, type AgentDescriptor, type WorkerCommand } from '@agent-hub/domain';
 import { inMemoryAccounts, inMemoryDeps } from '@agent-hub/domain/testing';
-import { openSqliteStore, createSqliteThreadDrafts, createSqliteThreadTurns, createSqliteThreadCollaboration, createTeamMemberships, createThreadAuthorship, createSqliteThreadSteer } from '@agent-hub/storage-sqlite';
+import { openSqliteStore, createSqliteThreadDrafts, createSqliteThreadTurns, createSqliteThreadCollaboration, createTeamMemberships, createThreadAuthorship, createSqliteThreadSteer, createSqliteThreadApprovalTurnLookup } from '@agent-hub/storage-sqlite';
 import { installAuth } from '../apps/server/src/auth.ts';
 import { createRequestGuard } from '../apps/server/src/request-guard.ts';
 import { createSessionQueue } from '../apps/server/src/session-queue.ts';
@@ -74,7 +74,7 @@ test('shared authors: authenticated SQLite FIFO and exact synthetic gateway comm
       const original=rows.binding(binding.threadId);
       return !!original&&original.projectId===binding.projectId&&original.workspaceId===binding.workspaceId&&original.workerId===binding.workerId&&original.root===binding.root&&!!findTeamThreadEnvironment(allowed,{teamId:original.teamId,projectId:binding.projectId,workspaceId:binding.workspaceId,workerId:binding.workerId,workspaceRoot:binding.root,agentId,model});
     };
-    const dispatch=createThreadDispatchService(deps,store,launch,store.threadDispatch,{checkProvider:async()=>ok(null),readyDescriptors:async()=>[descriptor],history:store.agentHandoffs.historyFor,targetWindow:async()=>10000,historyPolicy:()=>null,collaboration:{access:rows.access,enrolled:rows.enrolled,canonical:rows.validEnrollment,teamEnvironment:runtime}});
+    const dispatch=createThreadDispatchService(deps,store,launch,store.threadDispatch,{checkProvider:async()=>ok(null),readyDescriptors:async()=>[descriptor],history:store.agentHandoffs.historyFor,targetWindow:async()=>10000,historyPolicy:()=>null,collaboration:{access:rows.access,enrolled:rows.enrolled,canonical:rows.validEnrollment,hasEnvironment:b=>runtime(b,'fake','m1'),teamEnvironment:runtime}});
     const writer={isBound:(id:string)=>!!store.threadLaunch.bySession(id),ownsProject:(id:string)=>id===project.id,requiresReceipt:()=>true,
       startOptions:(id:string,delivery:string)=>store.threadLaunch.ownsDelivery(id,delivery)?store.threadLaunch.bySession(id)?.options??null:null,
       allowDelivery:async(id:string,delivery:string)=>{const binding=store.threadLaunch.bySession(id);if(!binding)throw Error('missing binding');const checked=await dispatch.check(binding,delivery);return checked.ok&&checked.value()?ok(undefined):checked.ok?{ok:false as const,error:{code:'forbidden' as const,message:'denied'}}:checked;}};
@@ -87,7 +87,15 @@ test('shared authors: authenticated SQLite FIFO and exact synthetic gateway comm
       const row=store.db.prepare('SELECT session_id AS sessionId,seq FROM human_thread_turns WHERE thread_id=? AND binding_id=? AND id=? AND delivery_id=?').get(thread,binding,turn,delivery);
       if(!row)return null; const author=authors.get(thread,binding,String(row.sessionId),Number(row.seq));
       return author&&author.turnId===turn&&author.deliveryId===delivery?{sessionId:String(row.sessionId),accountId:author.id,projectId:author.projectId,seq:author.seq}:null;
-    },undefined,authority);
+    },{
+      turnForDelivery:createSqliteThreadApprovalTurnLookup(store.db),
+      approvalEvidence:async x=>{
+        const active=await store.deliveries.inFlight(x.sessionId);
+        const generation=await store.deliveries.dispatchBinding(x.deliveryId);
+        return x.approvalId==='approval' && x.sourceSeq===2 && active?.id===x.deliveryId &&
+          generation?.workerId===x.workerId && generation?.startAttemptId===x.startAttemptId && generation?.dispatchAttemptId===x.dispatchAttemptId;
+      },
+    },authority);
     const app=new Hono(),guard=createRequestGuard(['hub']);
     app.use('/api/*',async(c,next)=>{if(c.req.method!=='GET'&&!guard.originAllowed(c.req.header('origin'),new URL(c.req.url).host))return c.json({error:'origin'},403);await next();});
     const {principalOf}=installAuth(app,{accounts});
@@ -173,5 +181,13 @@ test('shared authors: authenticated SQLite FIFO and exact synthetic gateway comm
     expect(commands).toHaveLength(5);
     expect(commands.filter(c=>c.kind==='prompt'&&c.text==='never sent')).toHaveLength(0);
     expect((await guest(`${base}/events`)).status).not.toBe(200);
+    const remaining=await owner(`${base}/events`);
+    expect(remaining.status).toBe(200);
+    const cancelled=remaining.body.events.filter((e:any)=>e.event.kind==='turn-not-sent');
+    expect(cancelled).toHaveLength(1);
+    expect(cancelled[0].event).toEqual({kind:'turn-not-sent',turnId:next.body.receipt.turnId,messageId:'writer-revoked',author:{id:b.id,name:b.displayName},reason:'author-or-environment-unavailable'});
+    expect(JSON.stringify(cancelled)).not.toContain('never sent');
+    await dispatch.reconcile();
+    expect((await owner(`${base}/events?after=${cancelled[0].cursor}`)).body.events).toEqual([]);
   } finally {store.close();rmSync(dir,{recursive:true,force:true});}
 });

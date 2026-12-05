@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
+import { asLoginId, asTeamId, asUserId, can, type CustomRole, type RolePermissions } from '@agent-hub/domain';
 import type { TeamMemberships } from './team-memberships.ts';
 import { inTransaction } from './tx.ts';
 
 export type CollaborationScope = 'read' | 'write';
 type Fence = () => boolean;
 type Result = {kind:'ok'} | {kind:'denied'|'changed'|'invalid'};
-export type CollaborationAccess = {canRead:boolean;canSend:boolean;canManage:boolean;stewardId:string;teamId:string;projectId:string;audience:'project';archived:boolean;version:number};
+export type CollaborationAccess = {canRead:boolean;canSend:boolean;canManage:boolean;canTransfer:boolean;stewardId:string;teamId:string;projectId:string;audience:'project';archived:boolean;version:number};
 
 /** Requires the canonical account, project, Thread and role schemas to have been initialized. */
 export function createSqliteThreadCollaboration(db:DatabaseSync, memberships:TeamMemberships) {
@@ -25,6 +26,8 @@ export function createSqliteThreadCollaboration(db:DatabaseSync, memberships:Tea
     CREATE TABLE IF NOT EXISTS human_thread_collaboration_audit (
       id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, actor_id TEXT NOT NULL, action TEXT NOT NULL, target_id TEXT, at INTEGER NOT NULL);
   `);
+  db.exec(`CREATE INDEX IF NOT EXISTS collaboration_bindings_by_thread ON human_thread_bindings(thread_id);
+    CREATE INDEX IF NOT EXISTS collaboration_receipts_by_thread ON human_thread_launch_receipts(thread_id);`);
   if (!db.prepare('PRAGMA table_info(human_thread_collaboration_invites)').all().some(r=>r.name==='approver_id')) {
     db.exec('ALTER TABLE human_thread_collaboration_invites ADD COLUMN approver_id TEXT');
   }
@@ -58,11 +61,22 @@ export function createSqliteThreadCollaboration(db:DatabaseSync, memberships:Tea
   const audit = (thread:string, actor:string, action:string, target:string|null, now:number) => db.prepare('INSERT INTO human_thread_collaboration_audit VALUES(?,?,?,?,?,?)').run(randomUUID(),thread,actor,action,target,now);
   const enabled = (id:string) => !!db.prepare('SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL AND deleted_at IS NULL').get(id);
   const roleAllows = (accountId:string, teamId:string, permission:'team.manage'|'team.invite') => {
-    const role=memberships.resolve(accountId,teamId)?.role;
-    if(role==='owner'||role==='admin')return true;
-    if(!role?.startsWith('custom:'))return false;
-    const row=db.prepare('SELECT permissions FROM team_roles WHERE id=? AND team_id=?').get(role.slice(7),teamId);
-    try { return !!row && JSON.parse(String(row.permissions))[permission]==='team'; } catch { return false; }
+    const membership=memberships.resolve(accountId,teamId);
+    if(!membership)return false;
+    let customRole:CustomRole|null=null;
+    if(membership.role.startsWith('custom:')) {
+      const id=membership.role.slice(7);
+      const row=db.prepare('SELECT permissions FROM team_roles WHERE id=? AND team_id=?').get(id,teamId);
+      if(!row)return false;
+      try {
+        const permissions:unknown=JSON.parse(String(row.permissions));
+        if(!permissions||typeof permissions!=='object'||Array.isArray(permissions))return false;
+        customRole={id,teamId,name:'',permissions:permissions as RolePermissions,createdBy:'',createdAt:0,updatedAt:0};
+      } catch {return false;}
+    }
+    // This is a target-team role projection, not the caller's primary-team principal.
+    // No token, cluster privilege or unrelated explicit grants enter the decision.
+    return can({user:{id:asUserId(accountId),email:'',displayName:'',role:membership.role,passwordHash:null,emailVerifiedAt:null,disabledAt:null,createdAt:0,teamId:asTeamId(teamId),clusterAdmin:false,deletedAt:null},loginId:asLoginId('thread-collaboration'),customRole,grants:[]},permission,{kind:'team',id:teamId,teamId});
   };
   const canonical = (threadId:string) => db.prepare(`SELECT t.account_id AS ownerId,t.project_id AS projectId,p.team_id AS teamId,b.root,b.workspace_id AS workspaceId,b.worker_id AS workerId,b.session_id AS sessionId
     FROM human_threads t JOIN projects p ON p.id=t.project_id AND p.deleted_at IS NULL
@@ -74,7 +88,7 @@ export function createSqliteThreadCollaboration(db:DatabaseSync, memberships:Tea
     JOIN human_thread_bindings b ON b.id=m.binding_id AND b.thread_id=t.id AND b.account_id=t.account_id AND b.project_id=t.project_id AND b.session_id=m.session_id
     JOIN human_thread_turns active ON active.id=m.turn_id AND active.thread_id=t.id AND active.binding_id=b.id AND active.session_id=b.session_id AND active.delivery_id=m.delivery_id
     JOIN sessions s ON s.id=b.session_id AND s.origin_project_id=t.project_id AND s.bot_id IS NULL AND s.group_id IS NULL AND s.task_id IS NULL
-    WHERE t.id=? AND (SELECT count(*) FROM human_thread_launch_receipts x WHERE x.thread_id=t.id)=1
+    WHERE t.id=? AND (SELECT count(*) FROM (SELECT 1 FROM human_thread_launch_receipts x WHERE x.thread_id=t.id LIMIT 2))=1
       AND b.root=original.root AND b.workspace_id=original.workspace_id AND b.worker_id=original.worker_id
       AND (b.id=original.id OR EXISTS (SELECT 1 FROM human_thread_intents i WHERE i.thread_id=t.id AND i.binding_id=b.id AND i.session_id=b.session_id AND i.account_id=s.created_by AND i.state IN ('granted','completed','not-sent')))
       AND (m.ordinal=0 AND m.turn_id=r.turn_id AND m.delivery_id=r.delivery_id OR EXISTS (SELECT 1 FROM human_thread_intents i WHERE i.thread_id=t.id AND i.ordinal=m.ordinal AND i.turn_id=m.turn_id AND i.delivery_id=m.delivery_id AND i.binding_id=b.id AND i.session_id=b.session_id AND i.state IN ('granted','completed','not-sent')))`).get(threadId);
@@ -87,7 +101,7 @@ export function createSqliteThreadCollaboration(db:DatabaseSync, memberships:Tea
     const manager=!!member&&roleAllows(accountId,teamId,'team.manage');
     const steward=!!member&&stewardId===accountId;
     const grant=member?db.prepare('SELECT scope FROM human_thread_collaborators WHERE thread_id=? AND account_id=? AND revoked_at IS NULL').get(threadId,accountId):undefined;
-    return {canRead:!!(manager||steward||grant),canSend:!archived&&!!(steward||grant?.scope==='write'),canManage:!!(manager||steward),stewardId,teamId,projectId:String(r.project_id),audience:'project',archived,version:Number(r.version)};
+    return {canRead:!!(manager||steward||grant),canSend:!archived&&!!(steward||grant?.scope==='write'),canManage:!!(manager||steward),canTransfer:manager&&!archived,stewardId,teamId,projectId:String(r.project_id),audience:'project',archived,version:Number(r.version)};
   };
   const enrollInner = (i:{actorId:string;threadId:string;projectId:string;teamId:string;now:number;fence:Fence}):Result => {
     if(!i.fence())return {kind:'changed'};
@@ -113,6 +127,35 @@ export function createSqliteThreadCollaboration(db:DatabaseSync, memberships:Tea
     binding(threadId:string) {
       const r=canonical(threadId);
       return r&&r.teamId?{ownerId:String(r.ownerId),projectId:String(r.projectId),teamId:String(r.teamId),root:String(r.root),workspaceId:String(r.workspaceId),workerId:String(r.workerId),sessionId:String(r.sessionId),threadId}:null;
+    },
+    /** Enumerate the complete, bounded canonical history before first publication. */
+    sourceSessions(threadId:string):string[]|null {
+      const current=canonical(threadId);if(!current)return null;
+      const receipt=db.prepare('SELECT binding_id,session_id FROM human_thread_launch_receipts WHERE thread_id=?').get(threadId);
+      if(!receipt)return null;
+      const bindings=db.prepare(`SELECT b.id,b.session_id,b.account_id,b.project_id,b.root,b.workspace_id,b.worker_id,
+        s.id AS actual_session,s.origin_project_id,s.created_by,s.bot_id,s.group_id,s.task_id
+        FROM human_thread_bindings b LEFT JOIN sessions s ON s.id=b.session_id WHERE b.thread_id=? LIMIT 1002`).all(threadId);
+      const intents=db.prepare(`SELECT i.account_id,i.binding_id,i.session_id,i.state,i.turn_id,i.delivery_id,t.id AS actual_turn,t.thread_id AS turn_thread,t.binding_id AS turn_binding,t.session_id AS turn_session,t.delivery_id AS turn_delivery
+        FROM human_thread_intents i LEFT JOIN human_thread_turns t ON t.id=i.turn_id WHERE i.thread_id=? LIMIT 1001`).all(threadId);
+      if(bindings.length===0||bindings.length>1001||intents.length>1000)return null;
+      const found=new Map<string,{sessionId:string;author:string}>();
+      for(const b of bindings) {
+        if(typeof b.id!=='string'||typeof b.session_id!=='string'||typeof b.created_by!=='string'||b.actual_session!==b.session_id||b.account_id!==current.ownerId||b.project_id!==current.projectId||b.origin_project_id!==current.projectId||b.root!==current.root||b.workspace_id!==current.workspaceId||b.worker_id!==current.workerId||b.bot_id!==null||b.group_id!==null||b.task_id!==null||found.has(b.id))return null;
+        found.set(b.id,{sessionId:b.session_id,author:b.created_by});
+      }
+      const original=found.get(String(receipt.binding_id));
+      if(!original||original.sessionId!==receipt.session_id||original.author!==current.ownerId)return null;
+      const admitted=new Set<string>();
+      for(const i of intents) {
+        if(i.binding_id===null&&i.session_id===null) {if(i.state!=='queued'&&i.state!=='not-sent')return null;continue;}
+        if(typeof i.binding_id!=='string'||typeof i.session_id!=='string'||!['granted','completed','not-sent'].includes(String(i.state)))return null;
+        const binding=found.get(i.binding_id);
+        if(!binding||binding.sessionId!==i.session_id||i.actual_turn!==i.turn_id||i.turn_thread!==threadId||i.turn_binding!==i.binding_id||i.turn_session!==i.session_id||i.turn_delivery!==i.delivery_id)return null;
+        if(i.account_id===binding.author)admitted.add(i.binding_id);
+      }
+      for(const [id] of found)if(id!==receipt.binding_id&&!admitted.has(id))return null;
+      return [...new Set([...found.values()].map(b=>b.sessionId))];
     },
     canEnroll(accountId:string,threadId:string) {
       const r=canonical(threadId);
@@ -196,7 +239,9 @@ export function createSqliteThreadCollaboration(db:DatabaseSync, memberships:Tea
     },
     shared(accountId:string) {
       if(!enabled(accountId))return [];
-      const rows=db.prepare("SELECT g.thread_id AS threadId,c.team_id AS teamId,g.scope FROM human_thread_collaborators g JOIN human_thread_collaboration c ON c.thread_id=g.thread_id WHERE g.account_id=? AND g.revoked_at IS NULL ORDER BY g.thread_id LIMIT 1000").all(accountId);
+      const rows=db.prepare(`SELECT c.thread_id AS threadId,c.team_id AS teamId,CASE WHEN c.steward_id=? THEN 'write' ELSE g.scope END AS scope
+        FROM human_thread_collaboration c LEFT JOIN human_thread_collaborators g ON g.thread_id=c.thread_id AND g.account_id=? AND g.revoked_at IS NULL
+        WHERE c.steward_id=? OR g.account_id IS NOT NULL ORDER BY c.thread_id LIMIT 1000`).all(accountId,accountId,accountId);
       return rows.filter(r=>access(accountId,String(r.threadId))?.canRead).map(r=>({threadId:String(r.threadId),teamId:String(r.teamId),scope:r.scope as CollaborationScope}));
     },
     approvals(accountId:string,now:number) {

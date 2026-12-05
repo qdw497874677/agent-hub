@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, test, type APIResponse } from '@playwright/test';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
-import { loginByApi } from './login.ts';
+import { loginByApi, openRegistration, verifyByApi } from './login.ts';
 
 type Action = { bindingId:string; approvalId:string; turnId:string; deliveryId:string; sourceSeq:number };
 type Row = { cursor:number; agentId:string; event:{kind:string;phase?:string;decision?:string;outcome?:string;text?:string}; action?:Action };
@@ -16,7 +16,7 @@ async function json<T>(response:APIResponse, status=200):Promise<T> {
 
 for (const width of [390, 1280]) test.describe(`真实 Worker Codex 审批 ${width}px`, () => {
   test.use({viewport:{width,height:844},isMobile:width===390,hasTouch:width===390});
-  test('原回合真实审批与选择下一 Agent 相互独立，拒绝后不重放', async ({page,baseURL}) => {
+  test('原回合真实审批与选择下一 Agent 相互独立，拒绝后不重放', async ({page,request,baseURL}) => {
     test.skip(process.env.HUB_THREAD_MULTI_BINDING !== '1', 'requires explicit managed Thread enrollment');
     test.setTimeout(120_000);
     const root=mkdtempSync(join(tmpdir(),'thread-live-approval-'));
@@ -64,6 +64,26 @@ for (const width of [390, 1280]) test.describe(`真实 Worker Codex 审批 ${wid
       await expect(picker).toHaveValue(JSON.stringify(['other-acp','fake/m1']));
       const approvalUrl=`${base}/bindings/${encodeURIComponent(action.bindingId)}/approvals/${encodeURIComponent(action.approvalId)}`;
       const body={decision:'deny',sourceSeq:action.sourceSeq,turnId:action.turnId,deliveryId:action.deliveryId};
+      if (width===390) {
+        // Enroll the Thread while its original native request is actually live.
+        // The second account can read, but cannot adopt that action; the owner
+        // must still be able to respond with no configured future team runtime.
+        await openRegistration(baseURL);
+        const email=`approval-${crypto.randomUUID()}@example.test`,password='fixture password 123';
+        expect((await request.post('/api/auth/register',{data:{email,password}})).ok()).toBe(true);
+        await verifyByApi(request,email);
+        expect((await request.post('/api/auth/login',{data:{email,password}})).ok()).toBe(true);
+        const gh={origin:baseURL!,'x-hub-csrf':(await request.storageState()).cookies.find(c=>c.name==='hub_csrf')!.value};
+        const metadata=await get<{teamId:string}>(`${base}/collaboration`);
+        const invite=await json<{id:string}>(await post(`${base}/collaboration/invites`,{email,scope:'write',expiresAt:Date.now()+60000,version:null,teamId:metadata.teamId,projectId:project.id}));
+        await json(await request.post(`/api/me/thread-collaboration/invites/${invite.id}/accept`,{headers:gh}));
+        expect((await get<{thread:{canSend:boolean}}>(base)).thread.canSend).toBe(false);
+        const guestRows=await json<{events:Row[]}>(await request.get(`${base}/events`));
+        expect(guestRows.events.find(e=>e.cursor===approval!.cursor)?.action).toBeUndefined();
+        expect((await request.post(approvalUrl,{headers:gh,data:body})).ok()).toBe(false);
+        await page.reload();
+        await expect(page.getByText('此对话为只读。')).toBeVisible();
+      }
       // A different selected recipient cannot transfer authority, and forged
       // turn/binding identifiers cannot consume the pending original request.
       expect((await post(approvalUrl,{...body,turnId:'wrong-turn'})).status()).toBe(409);

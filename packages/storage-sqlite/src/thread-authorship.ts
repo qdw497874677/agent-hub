@@ -13,7 +13,10 @@ export function createThreadAuthorship(db: DatabaseSync) {
       UNION ALL
       SELECT t.id, i.account_id FROM candidate t JOIN human_thread_intents i
         ON i.turn_id=t.id AND i.delivery_id=t.delivery_id AND i.thread_id=t.thread_id AND i.binding_id=t.binding_id AND i.session_id=t.session_id AND i.seq=t.seq
-      WHERE i.state IN ('granted','completed')
+      WHERE i.state IN ('granted','completed') OR (i.state='not-sent' AND EXISTS (
+        SELECT 1 FROM managed_delivery_cancellations c JOIN message_delivery d ON d.id=c.delivery_id AND d.id=i.delivery_id AND d.session_id=i.session_id AND d.seq=i.seq
+        WHERE c.thread_id=i.thread_id AND c.ordinal=i.ordinal AND d.state='cancelled' AND d.attempt=0
+          AND d.dispatch_worker_id IS NULL AND d.dispatch_start_attempt_id IS NULL AND d.dispatch_attempt_id IS NULL AND d.dispatch_after_seq IS NULL))
       UNION ALL
       SELECT t.id, r.account_id FROM candidate t JOIN human_thread_turn_receipts r
         ON r.turn_id=t.id AND r.thread_id=t.thread_id

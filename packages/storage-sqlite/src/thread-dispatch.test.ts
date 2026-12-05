@@ -11,11 +11,13 @@ import { createSqliteThreadDrafts } from './thread-drafts.ts';
 import { createSqliteThreadDispatch, type ManagedThreadIntent } from './thread-dispatch.ts';
 import { createSqliteThreadTurns } from './thread-turns.ts';
 import { createSqliteThreadSteer } from './thread-steer.ts';
+import { createThreadAuthorship } from './thread-authorship.ts';
 
 test('managed FIFO uses fenced grants, immutable receipts and strict terminal evidence across connections', async t=>{
   const dir=mkdtempSync(join(tmpdir(),'managed-thread-')), path=join(dir,'db');
   const a=openSqliteStore(path),b=openSqliteStore(path); t.after(()=>{a.close();b.close();rmSync(dir,{recursive:true,force:true});});
   await a.users.save({id:asUserId('alice'),displayName:'Alice',email:'a@example.test',role:'owner',passwordHash:null,emailVerifiedAt:1,disabledAt:null,deletedAt:null,createdAt:1,teamId:asTeamId('team'),clusterAdmin:true});
+  await a.users.save({id:asUserId('bob'),displayName:'Bob',email:'b@example.test',role:'member',passwordHash:null,emailVerifiedAt:1,disabledAt:null,deletedAt:null,createdAt:1,teamId:asTeamId('team'),clusterAdmin:false});
   const save=(s:Parameters<typeof a.sessions.save>[0])=>{void a.sessions.save(s);};
   const dispatch=createSqliteThreadDispatch(a.db,save), peer=createSqliteThreadDispatch(b.db,s=>{void b.sessions.save(s);});
   const launch=createThreadLaunch(a.db,save), drafts=createSqliteThreadDrafts(a.db);
@@ -96,12 +98,22 @@ test('managed FIFO uses fenced grants, immutable receipts and strict terminal ev
   assert.equal(dispatch.lookup('bob','thread','shared')?.state,'not-sent');
   assert.equal(dispatch.head('thread')?.accountId,'alice');
   assert.equal(dispatch.notSent('thread',3,()=>true),false);
+  const queuedFacts=a.threadEvents.page('thread',0,100).rows.filter(r=>r.origin==='not-sent');
+  assert.equal(queuedFacts.length,1);assert.deepEqual(queuedFacts[0]!.author,{id:'bob',name:'Bob'});assert.equal(queuedFacts[0]!.turnId,'bob-turn');
+  assert.equal(JSON.stringify(queuedFacts).includes('hello'),false);
+  const beforeFact=a.threadEvents.page('thread',queuedFacts[0]!.cursor-1,1);assert.equal(beforeFact.rows[0]!.turnId,'bob-turn');
+  assert.equal(String(a.db.prepare("SELECT message_id FROM human_thread_event_clock WHERE cursor=?").get(queuedFacts[0]!.cursor)!.message_id),'!cancel:bob-turn');
+  assert.equal(a.threadEvents.page('thread',queuedFacts[0]!.cursor,1).rows.some(r=>r.turnId==='bob-turn'),false);
   assert.equal(dispatch.allows('s1','d3'),true);
   assert.equal(a.db.prepare("SELECT 1 FROM message_delivery WHERE id='bob-delivery'").get(),undefined);
   const stale=await a.deliveries.byId('d3');assert.ok(stale);
   assert.equal(dispatch.cancelUnsent('thread',2,6,()=>false),false);
   assert.equal(peer.cancelUnsent('thread',2,6,()=>true),true);
   assert.equal(dispatch.lookup('alice','thread','third')?.state,'not-sent');
+  assert.equal(createThreadAuthorship(a.db).get('thread','b1','s1',5)?.id,'alice');
+  const facts=a.threadEvents.page('thread',0,100).rows.filter(r=>r.origin==='not-sent');assert.equal(facts.length,2);assert.deepEqual(facts[1]!.author,{id:'alice',name:'Alice'});
+  assert.throws(()=>a.db.prepare("UPDATE human_thread_not_sent_facts SET author_name='other'").run(),/immutable/);
+  assert.throws(()=>a.db.prepare('DELETE FROM human_thread_not_sent_facts').run(),/immutable/);
   await a.deliveries.save({...stale,state:'undelivered',lastError:'stale'});
   assert.equal((await b.deliveries.byId('d3'))?.state,'cancelled');
   assert.equal(await a.deliveries.reschedule('d3',7,8),false);
@@ -110,4 +122,6 @@ test('managed FIFO uses fenced grants, immutable receipts and strict terminal ev
   assert.equal(dispatch.promote(next).kind,'promoted');
   assert.equal(await a.deliveries.claimSend('alice-delivery',9,{workerId:'worker',startAttemptId:'s',dispatchAttemptId:'x',afterSeq:1}),true);
   assert.equal(peer.cancelUnsent('thread',4,10,()=>true),false);
-});
+  assert.equal(a.threadEvents.page('thread',0,100).rows.filter(r=>r.origin==='not-sent').length,2);
+  const afterRestart=openSqliteStore(path);try {assert.deepEqual(afterRestart.threadEvents.page('thread',0,100).rows.filter(r=>r.origin==='not-sent').map(r=>r.turnId),['bob-turn','t3']);}finally{afterRestart.close();}
+ });

@@ -117,6 +117,7 @@ export * from './use-cases/task-creation.ts';
 export * from './use-cases/work-log.ts';
 export * from './use-cases/sessions.ts';
 export * from './use-cases/team-thread-binding.ts';
+export * from './team-thread-environment.ts';
 export * from './use-cases/start-session.ts';
 export * from './use-cases/stall.ts';
 export * from './use-cases/canvas.ts';

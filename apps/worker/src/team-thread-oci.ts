@@ -4,7 +4,7 @@ import { realpath } from 'node:fs/promises';
 import { isAbsolute, normalize } from 'node:path';
 import { promisify } from 'node:util';
 import { createAcpRuntime } from '@agent-hub/adapter-acp';
-import { unavailable } from '@agent-hub/domain';
+import { teamThreadRoutesConflict, unavailable } from '@agent-hub/domain';
 import type { AgentRuntime, TeamThreadEnvironment } from '@agent-hub/domain';
 
 // This is operator configuration, not data supplied by the hub. Only provision
@@ -42,7 +42,7 @@ function parse(raw: string | undefined, workerId: string): Entry[] | undefined {
       if (entry.workerId !== workerId || !/^sha256:[a-f0-9]{64}$/.test(entry.imageId)
         || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,127}$/.test(entry.volumeName)
         || !isAbsolute(entry.workspaceRoot) || normalize(entry.workspaceRoot) !== entry.workspaceRoot || entry.workspaceRoot === '/') return undefined;
-      if (parsed.some((previous) => previous.volumeName === entry.volumeName || tupleKeys.every((key) => previous[key] === entry[key]))) return undefined;
+      if (parsed.some((previous) => teamThreadRoutesConflict(previous,entry))) return undefined;
       parsed.push(entry);
     }
     return parsed;

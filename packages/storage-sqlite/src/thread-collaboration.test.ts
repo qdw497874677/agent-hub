@@ -35,10 +35,30 @@ test('project enrollment is target-team bound and preserves the preexisting proj
     assert.equal(s.enroll({actorId:'adminB', threadId:'t', projectId:'p', teamId:'A', now:1, fence:()=>true}).kind, 'denied');
     assert.equal(s.enroll({actorId:'owner', threadId:'t', projectId:'p', teamId:'B', now:1, fence:()=>true}).kind, 'denied');
     assert.equal(s.enroll({actorId:'owner', threadId:'t', projectId:'p', teamId:'A', now:1, fence:()=>true}).kind, 'ok');
-    assert.deepEqual(s.access('other','t'), {canRead:false, canSend:false, canManage:false, stewardId:'owner', teamId:'A', projectId:'p', audience:'project', archived:false, version:1});
+    assert.deepEqual(s.access('other','t'), {canRead:false, canSend:false, canManage:false, canTransfer:false, stewardId:'owner', teamId:'A', projectId:'p', audience:'project', archived:false, version:1});
     assert.equal(s.access('adminA','t')?.canManage, true);
     assert.equal(s.access('adminB','t')?.canRead, false);
   } finally { db.close(); }
+});
+
+test('publication source enumeration rejects corrupt history and bounded overflow',()=>{
+  const db=new DatabaseSync(':memory:');try {
+    db.exec(`CREATE TABLE users(id TEXT PRIMARY KEY,team_id TEXT,role TEXT,disabled_at INTEGER,deleted_at INTEGER);
+      CREATE TABLE teams(id TEXT PRIMARY KEY);CREATE TABLE team_roles(id TEXT PRIMARY KEY,team_id TEXT,permissions TEXT);
+      CREATE TABLE projects(id TEXT PRIMARY KEY,team_id TEXT,deleted_at INTEGER);CREATE TABLE human_threads(id TEXT PRIMARY KEY,account_id TEXT,project_id TEXT);
+      INSERT INTO users VALUES('owner','A','admin',NULL,NULL);INSERT INTO teams VALUES('A');INSERT INTO projects VALUES('p','A',NULL);INSERT INTO human_threads VALUES('t','owner','p');`);
+    managedSchema(db);const s=createSqliteThreadCollaboration(db,createTeamMemberships(db));
+    assert.deepEqual(s.sourceSessions('t'),['s-t']);
+    db.exec(`INSERT INTO sessions VALUES('s2','p','owner',NULL,NULL,NULL);INSERT INTO human_thread_bindings VALUES('b2','t','owner','p','s2','/root','w','worker');`);
+    assert.equal(s.sourceSessions('t'),null);
+    db.exec(`INSERT INTO human_thread_turns VALUES('turn2','t','b2','s2','d2');INSERT INTO human_thread_intents VALUES('t',1,'owner','turn2','d2','b2','s2','completed');`);
+    assert.deepEqual(s.sourceSessions('t'),['s-t','s2']);
+    db.exec(`UPDATE human_thread_turns SET delivery_id='wrong' WHERE id='turn2'`);assert.equal(s.sourceSessions('t'),null);
+    db.exec(`UPDATE human_thread_turns SET delivery_id='d2' WHERE id='turn2';
+      WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<1001)
+      INSERT INTO human_thread_intents SELECT 't',x,'owner','q'||x,'d'||x,NULL,NULL,'queued' FROM n;`);
+    assert.equal(s.sourceSessions('t'),null);
+  }finally{db.close();}
 });
 
 test('acceptance, approval, revoked membership, stale fences and atomic enrollment', () => {
@@ -172,5 +192,41 @@ test('collaborator-created promoted segment preserves launch identity and reject
     db.exec("UPDATE sessions SET created_by='owner' WHERE id='s-next'");assert.equal(s.binding('t'),null);assert.equal(s.access('guest','t')?.canRead,false);
     db.exec("UPDATE sessions SET created_by='guest' WHERE id='s-next'; UPDATE human_thread_bindings SET root='/evil' WHERE id='b-next'");assert.equal(s.binding('t'),null);
     db.exec("UPDATE human_thread_bindings SET root='/root' WHERE id='b-next'; DELETE FROM human_thread_launch_receipts");assert.equal(s.binding('t'),null);assert.equal(s.enrolled('t'),true);assert.equal(s.validEnrollment('t'),false);
+  }finally{db.close();}
+});
+
+test('team-scoped domain permissions control invitation and transfer, not primary role or stewardship',()=>{
+  const db=new DatabaseSync(':memory:');try {
+    db.exec(`CREATE TABLE users(id TEXT PRIMARY KEY,team_id TEXT,role TEXT,disabled_at INTEGER,deleted_at INTEGER);
+      CREATE TABLE teams(id TEXT PRIMARY KEY);CREATE TABLE team_roles(id TEXT PRIMARY KEY,team_id TEXT,permissions TEXT);
+      CREATE TABLE projects(id TEXT PRIMARY KEY,team_id TEXT,deleted_at INTEGER);CREATE TABLE human_threads(id TEXT PRIMARY KEY,account_id TEXT,project_id TEXT);
+      INSERT INTO teams VALUES('A'),('B');
+      INSERT INTO users VALUES('owner','B','member',NULL,NULL),('cross','A','admin',NULL,NULL),('custom','A','admin',NULL,NULL),('guest','A','member',NULL,NULL);
+      INSERT INTO team_roles VALUES('r','B','{"team.manage":"own","team.invite":"team"}');
+      INSERT INTO projects VALUES('p','B',NULL);INSERT INTO human_threads VALUES('t','owner','p');`);
+    managedSchema(db);const m=createTeamMemberships(db),s=createSqliteThreadCollaboration(db,m),fence=()=>true;
+    m.grant('cross','B','member',1);m.grant('custom','B','custom:r',1);
+    assert.equal(s.enroll({actorId:'owner',threadId:'t',projectId:'p',teamId:'B',now:2,fence}).kind,'ok');
+    assert.deepEqual(s.shared('owner'),[{threadId:'t',teamId:'B',scope:'write'}]);
+    assert.equal(s.access('owner','t')?.canManage,true);
+    assert.equal(s.access('owner','t')?.canTransfer,false);
+    assert.equal(s.access('cross','t')?.canTransfer,false);
+    assert.equal(s.access('custom','t')?.canTransfer,false);
+    assert.equal(s.manage({actorId:'owner',threadId:'t',version:1,action:'transfer',accountId:'cross',now:3,fence}).kind,'denied');
+    assert.equal(s.manage({actorId:'custom',threadId:'t',version:1,action:'transfer',accountId:'cross',now:3,fence}).kind,'denied');
+    db.exec(`UPDATE team_roles SET permissions='{"team.manage":"team","team.invite":"own"}' WHERE id='r'`);
+    assert.equal(s.access('custom','t')?.canTransfer,true);
+    assert.equal(s.manage({actorId:'custom',threadId:'t',version:1,action:'transfer',accountId:'cross',now:4,fence}).kind,'ok');
+    assert.deepEqual(s.shared('owner'),[]);assert.deepEqual(s.shared('cross'),[{threadId:'t',teamId:'B',scope:'write'}]);
+    const inv=s.invite({actorId:'custom',threadId:'t',projectId:'p',teamId:'B',version:2,accountId:'guest',scope:'read',expiresAt:100,now:5,fence});
+    assert.equal(inv.kind,'ok');if(inv.kind!=='ok'||inv.status!=='pending'||typeof inv.id!=='string')throw Error('no pending invite');
+    assert.equal(s.respond({actorId:'guest',inviteId:inv.id,action:'accept',now:6,fence}).kind,'ok');
+    assert.equal(m.resolve('guest','B'),null);
+    assert.equal(s.respond({actorId:'custom',inviteId:inv.id,action:'approve',now:7,fence}).kind,'denied');
+    db.exec(`UPDATE team_roles SET permissions='{"team.invite":"team"}' WHERE id='r'`);
+    assert.equal(s.respond({actorId:'custom',inviteId:inv.id,action:'approve',now:8,fence}).kind,'changed'); // inviter lost management
+    assert.equal(s.access('custom','t')?.canTransfer,false);
+    m.revoke('custom','B',9);assert.equal(s.access('custom','t')?.canTransfer,false);
+    assert.equal(s.manage({actorId:'cross',threadId:'t',version:s.access('cross','t')!.version,action:'transfer',accountId:'owner',now:10,fence}).kind,'denied');
   }finally{db.close();}
 });

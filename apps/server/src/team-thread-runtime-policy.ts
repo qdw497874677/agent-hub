@@ -1,4 +1,4 @@
-import type { TeamThreadEnvironment as WorkerEnvironment, WorkerCommand } from '@agent-hub/domain';
+import { teamThreadRoutesConflict, type TeamThreadEnvironment as WorkerEnvironment, type WorkerCommand } from '@agent-hub/domain';
 import { isAbsolute, normalize } from 'node:path';
 
 export type TeamThreadEnvironment = WorkerEnvironment & { readonly workspaceRoot:string };
@@ -14,14 +14,14 @@ export function parseTeamThreadEnvironments(raw:string|undefined):readonly TeamT
   try {
     const rows:unknown=JSON.parse(raw);
     if(!Array.isArray(rows)||rows.length>1000)return null;
-    const result:TeamThreadEnvironment[]=[], seen=new Set<string>();
+    const result:TeamThreadEnvironment[]=[];
     for(const value of rows) {
       if(!value||typeof value!=='object'||Array.isArray(value))return null;
       const r=value as Record<string,unknown>;
       if(Object.keys(r).length!==keys.length||keys.some(k=>!valid(r[k]))||!isAbsolute(r.workspaceRoot as string)||r.workspaceRoot==='/'||normalize(r.workspaceRoot as string)!==r.workspaceRoot)return null;
-      const env=r as TeamThreadEnvironment, id=key(env);
-      if(seen.has(id))return null;
-      seen.add(id);result.push(env);
+      const env=r as TeamThreadEnvironment;
+      if(result.some(other=>teamThreadRoutesConflict(other,env)))return null;
+      result.push(env);
     }
     return result;
   } catch {return null;}

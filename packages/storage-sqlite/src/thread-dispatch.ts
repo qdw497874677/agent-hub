@@ -30,7 +30,7 @@ export interface ManagedThreadDispatch {
   lookup(accountId:string,threadId:string,messageId:string):ManagedThreadHead|undefined;
   head(threadId:string):ManagedThreadHead|undefined;
   granted(threadId:string):ManagedThreadHead|undefined;
-  notSent(threadId:string,ordinal:number,fence:()=>boolean):boolean;
+  notSent(threadId:string,ordinal:number,fence:()=>boolean,now?:number):boolean;
   cancelUnsent(threadId:string,ordinal:number,now:number,fence:()=>boolean):boolean;
   isTeamBinding(sessionId:string):boolean;
   candidates(limit:number,after?:string):string[];
@@ -40,9 +40,19 @@ export interface ManagedThreadDispatch {
   byDelivery(sessionId:string,deliveryId:string):ManagedThreadHead|undefined;
 }
 
+export function initializeNotSentFactSchema(db:DatabaseSync):void {
+  db.exec(`CREATE TABLE IF NOT EXISTS human_thread_not_sent_facts (
+      thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, turn_id TEXT NOT NULL UNIQUE, message_id TEXT NOT NULL,
+      account_id TEXT NOT NULL, author_name TEXT NOT NULL, binding_id TEXT NOT NULL, session_id TEXT NOT NULL,
+      at INTEGER NOT NULL, reason TEXT NOT NULL CHECK(reason='author-or-environment-unavailable'),
+      PRIMARY KEY(thread_id,ordinal));
+    CREATE TRIGGER IF NOT EXISTS human_thread_not_sent_immutable_update BEFORE UPDATE ON human_thread_not_sent_facts BEGIN SELECT RAISE(ABORT,'immutable not-sent fact'); END;
+    CREATE TRIGGER IF NOT EXISTS human_thread_not_sent_immutable_delete BEFORE DELETE ON human_thread_not_sent_facts BEGIN SELECT RAISE(ABORT,'immutable not-sent fact'); END;`);
+}
 /** Call after launch and delivery schema initialization. enroll is called within launch's transaction. */
 export function initializeManagedThreadSchema(db:DatabaseSync):void {
   initializeThreadSteerSchema(db);
+  initializeNotSentFactSchema(db);
   db.exec(`CREATE TABLE IF NOT EXISTS human_thread_managed (
     thread_id TEXT PRIMARY KEY REFERENCES human_threads(id), account_id TEXT NOT NULL, project_id TEXT NOT NULL,
     binding_id TEXT NOT NULL REFERENCES human_thread_bindings(id), turn_id TEXT NOT NULL REFERENCES human_thread_turns(id),
@@ -79,6 +89,15 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
   const unpack=(r:Record<string,unknown>):ManagedThreadHead=>({accountId:String(r.account_id),threadId:String(r.thread_id),projectId:String(r.project_id),messageId:String(r.message_id),turnId:String(r.turn_id),deliveryId:String(r.delivery_id),text:String(r.text),agentId:String(r.agent_id),model:String(r.model),disclosure:JSON.parse(String(r.disclosure)) as ManagedThreadDisclosure,ordinal:Number(r.ordinal),state:r.state==='queued'?'queued':r.state==='completed'?'completed':r.state==='not-sent'?'not-sent':'granted',bindingId:r.binding_id==null?null:String(r.binding_id),sessionId:r.session_id==null?null:String(r.session_id),seq:r.seq==null?null:Number(r.seq)});
   const lookup=(accountId:string,threadId:string,messageId:string)=>{const r=db.prepare('SELECT * FROM human_thread_intents WHERE account_id=? AND thread_id=? AND message_id=?').get(accountId,threadId,messageId);return r?unpack(r):undefined;};
   const head=(threadId:string)=>{const r=db.prepare("SELECT * FROM human_thread_intents WHERE thread_id=? AND state='queued' ORDER BY ordinal LIMIT 1").get(threadId);return r?unpack(r):undefined;};
+  const recordNotSent=(threadId:string,ordinal:number,at:number)=>{
+    const inserted=db.prepare(`INSERT INTO human_thread_not_sent_facts(thread_id,ordinal,turn_id,message_id,account_id,author_name,binding_id,session_id,at,reason)
+      SELECT i.thread_id,i.ordinal,i.turn_id,i.message_id,i.account_id,u.display_name,b.id,b.session_id,?,'author-or-environment-unavailable'
+      FROM human_thread_intents i JOIN human_threads h ON h.id=i.thread_id AND h.project_id=i.project_id
+      JOIN human_thread_launch_receipts r ON r.thread_id=h.id AND r.account_id=h.account_id
+      JOIN human_thread_bindings b ON b.id=r.binding_id AND b.thread_id=h.id AND b.session_id=r.session_id AND b.account_id=h.account_id AND b.project_id=h.project_id
+      JOIN users u ON u.id=i.account_id WHERE i.thread_id=? AND i.ordinal=? AND i.state='not-sent'`).run(at,threadId,ordinal);
+    if(Number(inserted.changes)!==1)throw new Error('not-sent fact source missing');
+  };
   const binding=(sql:string,threadId:string):LaunchBinding|undefined=>{const r=db.prepare(sql).get(threadId);return r?{threadId:String(r.thread_id),bindingId:String(r.id),sessionId:String(r.session_id),accountId:String(r.account_id),projectId:String(r.project_id),workspaceId:String(r.workspace_id),workerId:String(r.worker_id),root:String(r.root),agentId:String(r.agent_id),model:String(r.model),options:JSON.parse(String(r.options))}:undefined;};
   const history=(k:ManagedHistoryConsent)=>!!db.prepare(`SELECT 1 FROM human_thread_history_consent WHERE account_id=? AND thread_id=? AND project_id=? AND worker_id=? AND source_agent_id=? AND source_model=? AND target_agent_id=? AND target_model=? AND policy_id=? AND recipient_scope=? AND source_binding_id=? AND source_cursor>=? LIMIT 1`).get(k.accountId,k.threadId,k.projectId,k.workerId,k.sourceAgentId,k.sourceModel,k.targetAgentId,k.targetModel,k.policyId,k.recipientScope,k.sourceBindingId,k.sourceCursor);
   function safe(grant:Record<string,unknown>):boolean {
@@ -144,11 +163,12 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
     lookup,head,
     granted(threadId) {const r=db.prepare("SELECT i.* FROM human_thread_managed m JOIN human_thread_intents i ON i.thread_id=m.thread_id AND i.ordinal=m.ordinal AND i.delivery_id=m.delivery_id WHERE m.thread_id=? AND i.state='granted'").get(threadId);return r?unpack(r):undefined;},
     isTeamBinding(sessionId) {return !!db.prepare('SELECT 1 FROM human_thread_team_bindings WHERE session_id=?').get(sessionId);},
-    notSent(threadId,ordinal,fence) {return inTransaction(db,()=>{
+    notSent(threadId,ordinal,fence,now=Date.now()) {return inTransaction(db,()=>{
       if(!fence()) return false;
       const h=head(threadId); if(!h||h.ordinal!==ordinal||h.bindingId!==null||h.sessionId!==null||h.seq!==null) return false;
       if(db.prepare('SELECT 1 FROM message_delivery WHERE id=?').get(h.deliveryId)||db.prepare('SELECT 1 FROM human_thread_turns WHERE id=? OR delivery_id=?').get(h.turnId,h.deliveryId)) return false;
-      return Number(db.prepare("UPDATE human_thread_intents SET state='not-sent' WHERE thread_id=? AND ordinal=? AND state='queued'").run(threadId,ordinal).changes)===1;
+      if(Number(db.prepare("UPDATE human_thread_intents SET state='not-sent' WHERE thread_id=? AND ordinal=? AND state='queued'").run(threadId,ordinal).changes)!==1)return false;
+      recordNotSent(threadId,ordinal,now); return true;
     });},
     cancelUnsent(threadId,ordinal,now,fence) {return inTransaction(db,()=>{
       if(!fence())return false;
@@ -164,6 +184,7 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
       if(Number(n.changes)!==1)return false;
       db.prepare('INSERT INTO managed_delivery_cancellations VALUES(?,?,?)').run(String(row.delivery_id),threadId,ordinal);
       db.prepare("UPDATE human_thread_intents SET state='not-sent' WHERE thread_id=? AND ordinal=? AND state='granted'").run(threadId,ordinal);
+      recordNotSent(threadId,ordinal,now);
       return true;
     });},
     candidates(limit,after='') {if(!Number.isSafeInteger(limit)||limit<1||limit>1000)return []; return (db.prepare(`SELECT DISTINCT i.thread_id FROM human_thread_intents i LEFT JOIN message_delivery d ON d.id=i.delivery_id WHERE i.thread_id>? AND (i.state='queued' OR (i.state='granted' AND d.state IN ('queued','undelivered') AND d.attempt=0 AND d.dispatch_worker_id IS NULL AND d.dispatch_start_attempt_id IS NULL AND d.dispatch_attempt_id IS NULL AND d.dispatch_after_seq IS NULL)) ORDER BY i.thread_id LIMIT ?`).all(after,limit) as {thread_id:string}[]).map(r=>r.thread_id);},

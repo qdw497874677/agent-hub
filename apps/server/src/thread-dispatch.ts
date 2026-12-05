@@ -21,6 +21,7 @@ export type ThreadDispatchAdapters={
     canonical(threadId:string):boolean;
     access(accountId:string,threadId:string):{canRead:boolean;canSend:boolean;canManage:boolean;stewardId:string;teamId:string;archived:boolean}|null;
     teamEnvironment(binding:Binding,agentId:string,model:string):boolean;
+    hasEnvironment(binding:Binding):boolean;
   };
 };
 export type ManagedTurnInput={messageId:string;text:string;selection:{agentId:string;model:string};disclosure:'only-this'|'with-history';usePreviousConsent?:true;attachmentIds?:string[]};
@@ -101,7 +102,7 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
       const r=await readable(principal,threadId); if(!r.ok) return r;
       const b=r.value.binding, check=!r.value.team&&r.value.actor.user.id===b.accountId?await launch.check(b):null;
       if(!fence(r.value.version,r.value.actor)()) return err(changed());
-      return ok({thread:{threadId:b.threadId,projectId:b.projectId,sessionId:b.sessionId,bindingId:b.bindingId,agentId:b.agentId,model:b.model,canSend:r.value.team?!!(r.value.team.canSend&&!r.value.team.archived&&adapters.collaboration?.teamEnvironment(r.value.original,b.agentId,b.model)):!!check?.ok&&check.value(),managed:true as const,...(r.value.team?{collaborative:true as const}:{})}});
+      return ok({thread:{threadId:b.threadId,projectId:b.projectId,sessionId:b.sessionId,bindingId:b.bindingId,agentId:b.agentId,model:b.model,canSend:r.value.team?!!(r.value.team.canSend&&!r.value.team.archived&&adapters.collaboration?.hasEnvironment(r.value.original)):!!check?.ok&&check.value(),managed:true as const,...(r.value.team?{collaborative:true as const}:{})}});
     },
     async choices(principal:Principal|null,threadId:string) {
       const r=await readable(principal,threadId); if(!r.ok) return r;
@@ -241,13 +242,13 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
         const head=records.head(threadId); if(!head)continue;
         const v=version(), a=await actor(head.accountId), team=access(head.accountId,threadId);
         if(enrolled(threadId)&&(!a||!team||team.archived||!team.canRead||!team.canSend)) {
-          records.notSent(threadId,head.ordinal,()=>{const c=access(head.accountId,threadId);return version()===v&&enrolled(threadId)&&(!c?.canRead||!c.canSend||c.archived||!a);});
+          records.notSent(threadId,head.ordinal,()=>{const c=access(head.accountId,threadId);return version()===v&&enrolled(threadId)&&(!c?.canRead||!c.canSend||c.archived||!a);},deps.now());
           continue;
         }
         if(!a) continue;
         const tf=team?teamFence(v,a,original,head.agentId,head.model,team.teamId):null;
         if(team&&!tf!()) {
-          if(!adapters.collaboration?.teamEnvironment(original,head.agentId,head.model)) records.notSent(threadId,head.ordinal,()=>version()===v&&!adapters.collaboration?.teamEnvironment(original,head.agentId,head.model));
+          if(!adapters.collaboration?.teamEnvironment(original,head.agentId,head.model)) records.notSent(threadId,head.ordinal,()=>version()===v&&!adapters.collaboration?.teamEnvironment(original,head.agentId,head.model),deps.now());
           continue;
         }
         const current=await deps.sessions.byId(asSessionId(b.sessionId));

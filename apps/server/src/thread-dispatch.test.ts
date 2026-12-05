@@ -101,7 +101,7 @@ test('team authors share FIFO without owner impersonation and revoked queued int
   const deps={...w.deps,projects:store.projects,sessions:store.sessions,workspaces:store.workspaces,tasks:store.tasks,access,queue:createSessionQueue(),now:Date.now};
   const launch=createThreadLaunchService(deps,store,async()=>ok(null),store.threadDispatch.enroll);
   let bobSend=true, environment=true, canonical=true, ownerThreadRead=true;
-  const svc=createThreadDispatchService(deps,store,launch,store.threadDispatch,{checkProvider:async()=>ok(null),readyDescriptors:async()=>descriptors,history:store.agentHandoffs.historyFor,targetWindow:async()=>10000,historyPolicy:()=>null,collaboration:{enrolled:()=>true,canonical:()=>canonical,access:(accountId)=>({canRead:accountId!=='alice'||ownerThreadRead,canSend:accountId==='alice'?ownerThreadRead:bobSend,canManage:accountId==='alice'&&ownerThreadRead,stewardId:'alice',teamId:'team',archived:false}),teamEnvironment:()=>environment}});
+  const svc=createThreadDispatchService(deps,store,launch,store.threadDispatch,{checkProvider:async()=>ok(null),readyDescriptors:async()=>descriptors,history:store.agentHandoffs.historyFor,targetWindow:async()=>10000,historyPolicy:()=>null,collaboration:{enrolled:()=>true,canonical:()=>canonical,access:(accountId)=>({canRead:accountId!=='alice'||ownerThreadRead,canSend:accountId==='alice'?ownerThreadRead:bobSend,canManage:accountId==='alice'&&ownerThreadRead,stewardId:'alice',teamId:'team',archived:false}),hasEnvironment:()=>true,teamEnvironment:()=>environment}});
   const body={projectId:p.value.id,workspaceId:ws.value.id,workerId:'w1',agentId:'a',model:'m',options:{},text:'first',attachmentIds:[]};
   createSqliteThreadDrafts(store.db).put('alice','d',0,body);
   const first=await launch.launch(user,{draftId:'d',commandId:'first',revision:1,...body});assert.ok(first.ok);
@@ -110,7 +110,9 @@ test('team authors share FIFO without owner impersonation and revoked queued int
   const audience=await svc.get(user,thread);assert.ok(audience.ok);assert.equal(audience.value.thread.canSend,false);
   assert.equal((await svc.choices(user,thread)).ok,false);assert.equal((await svc.receipt(user,thread,'same')).ok,false);assert.equal((await svc.send(user,thread,input)).ok,false);
   canonical=false;assert.equal((await svc.get(user,thread)).ok,false);canonical=true;ownerThreadRead=true;
-  environment=false; assert.equal((await svc.send(bob,thread,input)).ok,false); environment=true;
+  environment=false;
+  const otherRoute=await svc.get(bob,thread);assert.ok(otherRoute.ok);assert.equal(otherRoute.value.thread.canSend,true);
+  assert.equal((await svc.send(bob,thread,input)).ok,false); environment=true;
   const one=await svc.send(bob,thread,input);assert.ok(one.ok,JSON.stringify(one));
   const two=await svc.send(user,thread,{...input,text:'alice'});assert.ok(two.ok,JSON.stringify(two));
   assert.equal((await svc.send(bob,thread,input)).ok,true);

@@ -41,6 +41,7 @@ export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loadi
       const origin = sourceLabel(item);
       const author = event.author && typeof event.author === 'object' ? event.author as { id?: unknown; name?: unknown } : null;
       const authorLabel = author && typeof author.id === 'string' && author.id === accountId ? '你' : author && typeof author.name === 'string' && author.name.trim() ? author.name : '发送者';
+      if (kind === 'turn-not-sent') return <p key={item.cursor} role="status" className="text-meta text-secondary">{authorLabel}的排队消息未发送。{event.reason === 'author-or-environment-unavailable' ? '参与资格或执行环境已变化。' : null}</p>;
       if (kind === 'tool_call' || kind === 'tool_result') return <details key={item.cursor} className="text-meta text-secondary"><summary className="cursor-pointer">{labels[kind]}{typeof event.name === 'string' ? ` · ${event.name}` : ''}</summary>{details.slice(1).map((value, i) => <pre key={i} className="whitespace-pre-wrap break-words">{value}</pre>)}</details>;
       return <article key={item.cursor} className="rounded-md border border-hair bg-panel px-4 py-3">
         <h2 className="text-meta text-tertiary">{kind === 'prompt' ? authorLabel : labels[kind] ?? '记录'}{origin && kind !== 'prompt' ? ` · ${origin}` : ''}</h2>

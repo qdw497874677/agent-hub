@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { asAgentId, asProjectId, asSessionId, asWorkspaceId, authorizeProject, authorizeSession, authorizeWorker, checkModelOn,
-  conflict, err, forbidden, invalid, isUsable, ok, parseHubModel, prepareDerivedSession, setupNotReady, usableByProject,
+  conflict, err, forbidden, invalid, isUsable, ok, parseHubModel, prepareDerivedSession, resolveTeamThreadPlacement, setupNotReady, usableByProject,
   type Deps, type DomainError, type Principal, type ProviderProtocol, type Result, type Session, type WorkerCommand } from '@agent-hub/domain';
 import type { SqliteStore } from '@agent-hub/storage-sqlite';
 import { loadActor } from './role-session.ts';
@@ -70,19 +70,7 @@ export function createThreadLaunchService(deps: Inputs, store: Pick<SqliteStore,
     return ok({project:project.value,root:ws.path,protocol:provider.value});
   }
   async function teamPlacement(binding:Binding,agentId:string,model:string,teamId:string) {
-    if(parseHubModel(model)) return err(forbidden('团队运行环境不支持此模型'));
-    const project=await deps.projects.byId(asProjectId(binding.projectId));
-    const ws=await deps.workspaces.byId(asWorkspaceId(binding.workspaceId));
-    if(!project||project.deletedAt!=null||project.teamId!==teamId||!ws||ws.teamId!==teamId||ws.workerId!==binding.workerId||ws.path!==binding.root||!binding.root.startsWith('/')||binding.root==='/'||ws.kind!=='long_lived'||ws.ownerTaskId||ws.groupId||ws.state!=='ready'||(ws.setup&&ws.setup.state!=='ready'&&ws.setup.state!=='none')||deps.plannedWorktreeGuard?.forOutput(ws.id)||!(await usableByProject(deps,ws,project.id))) return err(changed());
-    const links=await deps.workspaces.linksOf(ws.id);
-    if(links.length!==1||links[0]!.projectId!==project.id)return err(changed());
-    const workers=await deps.gateway.status(),worker=workers.find(w=>w.workerId===binding.workerId&&w.state==='online');
-    if(!worker||worker.origin!=='remote'||ws.workerId!==binding.workerId) return err(changed());
-    const advertised=worker.agentModels?.find(x=>x.agentId===agentId);
-    if(!worker.agentIds?.includes(agentId)||advertised?.readiness?.state!=='ready'||!advertised.models.includes(model))return err(changed());
-    const checked=checkModelOn(workers,binding.workerId,asAgentId(agentId),model);
-    if(!checked.ok||checked.value!==model)return err(changed());
-    return ok({project,root:ws.path,protocol:null});
+    return resolveTeamThreadPlacement(deps,{...binding,teamId,agentId,model});
   }
   const expires = (actor:Principal) => Math.min(Infinity,...(actor.grants ?? []).map(g=>g.expiresAt ?? Infinity));
   return {

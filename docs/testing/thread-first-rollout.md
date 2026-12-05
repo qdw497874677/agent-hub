@@ -40,4 +40,6 @@ TEST_REPO=/absolute/test-checkout PROBE_ROOT=/absolute/new-empty-directory \
 2. 专用 Docker 本地卷必须与此项目的已登记工作目录确切对应，并有 `agent-hub.team-id`、`agent-hub.project-id`、`agent-hub.workspace-id`、`agent-hub.worker-id` 四个匹配标签。镜像的固定入口是 `/opt/agent-hub/team-thread-acp`；进程非 root、禁外网、只读根文件系统，只挂载获准的专用卷。这里不支持把任意宿主目录绑进容器，也不表示在线商业模型自动可用。Worker 必须能独立核验目录与卷的真实路径；**不能核验就保持不可发送，不要为通过检查放开 Docker 数据目录权限。**
 3. 在专用测试主机用[独立 OCI 探针](../../e2e/probes/team-thread-oci/run.sh)检查隔离运行；用实际外部 Worker 验证一条消息只进入预期的执行段。移除环境授权或更换 Worker 连接后，旧运行凭证不得继续派发；丢失回执不等于执行已结束。验收时分开记录「邀请／阅读」「队列和真实作者」「容器执行」三个结果，不能用直接启动测试容器替代后端正向验收。
 
+同一 Worker 上，同一项目工作区可以配置多个 Agent 或模型，共用同一专用卷与规范路径。每个 Agent/模型组合只能对应一个镜像；卷或根目录不能跨项目工作区复用。对照两端的配置和 Worker 实际报告，不要只看 Hub 显示的候选项。
+
 部署验收时给探针设置 `REQUIRE_TEAM_OCI_READY=1`；跳过后端启动不算通过。团队 OCI 模式必须收到此次启动的实际模型回执。该模式尚不支持把 ACP 权限请求转回原作者交互批准，因此一律取消权限请求，不自动选“允许”。这不会改变普通非团队 ACP 进程的既有设置。

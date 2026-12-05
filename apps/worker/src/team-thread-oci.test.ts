@@ -30,6 +30,29 @@ test('operator config is opt-in, bounded and exact', () => {
   assert.ok(backend([entry]));
 });
 
+test('operator entries share only an identical project volume binding and distinct routes', () => {
+  const entry = { ...environment, workspaceRoot: '/safe' };
+  const backend = (other: typeof entry) => createTeamThreadOciBackend(JSON.stringify([entry, other]), 'worker');
+  assert.ok(backend({ ...entry, agentId: 'other-agent', model: 'other-model', imageId: `sha256:${'b'.repeat(64)}` }));
+  assert.ok(backend({ ...entry, model: 'other-model' }));
+  assert.ok(backend({ ...entry, agentId: 'other-agent' }));
+  for (const [label, other] of [
+    ['identical entry', entry],
+    ['same route with another image', { ...entry, imageId: `sha256:${'b'.repeat(64)}` }],
+    ['volume reused by another project', { ...entry, projectId: 'other', agentId: 'other' }],
+    ['volume reused by another team', { ...entry, teamId: 'other', agentId: 'other' }],
+    ['volume reused by another workspace', { ...entry, workspaceId: 'other', agentId: 'other' }],
+    ['volume reused with another root', { ...entry, workspaceRoot: '/other', agentId: 'other' }],
+    ['root reused by another volume', { ...entry, volumeName: 'other-volume', agentId: 'other' }],
+    ['root reused by another project', { ...entry, projectId: 'other', volumeName: 'other-volume', agentId: 'other' }],
+    ['same project bound to another volume and root', { ...entry, volumeName: 'other-volume', workspaceRoot: '/other', agentId: 'other' }],
+    ['root lexical alias', { ...entry, workspaceRoot: '/safe/../safe', agentId: 'other' }],
+    ['volume name alias', { ...entry, volumeName: './' + entry.volumeName, agentId: 'other' }],
+    ['different worker', { ...entry, workerId: 'other', agentId: 'other' }]
+  ] as const) assert.equal(backend(other), undefined, label);
+  assert.ok(backend({ ...entry, teamId: 'other', projectId: 'other', workspaceId: 'other', volumeName: 'other-volume', workspaceRoot: '/other' }));
+});
+
 test('ordinary ACP spawn retains host cwd and inherited env; isolated spawn uses only fixed cwd/env and ACP cwd', async () => {
   const dir = await mkdtemp(join('/tmp/opencode/', 'team-thread-spawn-'));
   const old = process.env['TEAM_THREAD_TEST_SENTINEL'];

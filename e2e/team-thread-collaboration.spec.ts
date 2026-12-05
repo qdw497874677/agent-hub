@@ -2,11 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { test, expect, type Page, type APIResponse, type Browser } from '@playwright/test';
+import { test, expect, type Page, type APIResponse, type Browser, type Locator } from '@playwright/test';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi, openRegistration, verifyByApi } from './login.ts';
 
-type Collab = {teamId:string;projectId:string;version:number|null;stewardId:string;enrolled:boolean;canManage:boolean;environment:{state:string};members?:{accountId:string;scope:string}[]};
+type Collab = {teamId:string;projectId:string;version:number|null;stewardId:string;enrolled:boolean;canManage:boolean;canTransfer:boolean;environment:{state:string};members?:{accountId:string;scope:string}[]};
 type EventRow = {event:{kind:string;text?:string;author?:{id:string;name:string}}};
 async function json<T>(response:APIResponse, status=200):Promise<T> {
   expect(response.status(), `${response.url()} ${await response.text()}`).toBe(status);
@@ -14,6 +14,15 @@ async function json<T>(response:APIResponse, status=200):Promise<T> {
 }
 async function headers(page:Page, baseURL:string) {
   return {origin:baseURL,'x-hub-csrf':(await page.context().cookies()).find(c=>c.name==='hub_csrf')!.value};
+}
+async function confirmControl(page:Page, button:Locator, message:string, path:string) {
+  const confirmation=page.waitForEvent('dialog');
+  const response=page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname===path);
+  const click=button.click();
+  const popup=await confirmation;
+  expect(popup.type()).toBe('confirm'); expect(popup.message()).toBe(message);
+  await popup.accept(); await click;
+  return response;
 }
 async function register(browser:Browser, baseURL:string, width:number) {
   const context=await browser.newContext({baseURL,viewport:{width,height:844},isMobile:width===390,hasTouch:width===390});
@@ -64,7 +73,7 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       expect((await third.page.request.get(base)).status()).not.toBe(200);
       expect((await third.page.request.get(`/api/projects/${project.id}/canvas`)).status()).not.toBe(200);
       const initial=await snapshot(page);
-      expect(initial).toMatchObject({enrolled:false,canManage:true,projectId:project.id});
+      expect(initial).toMatchObject({enrolled:false,canManage:true,canTransfer:false,projectId:project.id});
       await page.goto(`/#/threads/${receipt.threadId}`);
       await page.getByRole('button',{name:'邀请协作'}).click();
       const dialog=page.getByRole('dialog');
@@ -74,7 +83,9 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       const sent=page.waitForResponse(r=>r.request().method()==='POST'&&new URL(r.url()).pathname===`${collab}/invites`);
       await dialog.getByRole('button',{name:'确认邀请'}).click();
       expect((await sent).status()).toBe(200);
-      await expect(dialog.getByText('请求已提交，是否生效以服务端后续状态为准。')).toBeVisible();
+      // First enrollment changes the host from the project workbench to the
+      // standalone team Thread. Subsequent controls must be on the new host.
+      await expect(page.getByRole('heading',{name:'团队对话',exact:true})).toBeVisible();
       expect((await second.page.request.get(base)).status()).not.toBe(200);
       expect((await json<{threads:unknown[]}>(await second.page.request.get('/api/me/thread-collaboration/threads'))).threads).toEqual([]);
       await second.page.goto('/#/home');
@@ -83,7 +94,12 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       await inbox.getByRole('button',{name:'接受邀请'}).click();
       await expect(second.page).toHaveURL(new RegExp(`#/threads/${receipt.threadId}$`));
       const shared=await snapshot(page);
+      expect(shared.canTransfer).toBe(true);
       expect(shared.members).toContainEqual({accountId:second.user.id,scope:'write'});
+      // Reopen to load the accepted member and the current version in the real panel.
+      await expect(dialog).toHaveCount(0);
+      await page.getByRole('button',{name:'邀请协作'}).click();
+      await expect(dialog.getByText(second.user.id,{exact:false})).toBeVisible();
       const sharedRows=(await events(second.page)).events.filter(r=>r.event.kind==='prompt');
       expect(sharedRows).toHaveLength(1);
       expect(sharedRows[0]!.event).toMatchObject({text,author:{id:owner.id,name:owner.displayName}});
@@ -96,9 +112,27 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       expect((await post(second.page,sh,`${base}/turns`,{messageId:`unsafe-${randomUUID()}`,text:'must not send',selection:{agentId:'fakeacp',model:'fake/m2'},disclosure:'only-this'})).status()).not.toBe(202);
       // The team administrator transfers stewardship. The new steward is not a
       // team admin, so a fresh outside invite additionally needs admin approval.
-      await json(await post(page,oh,`${collab}/transfer`,{accountId:second.user.id,version:shared.version}));
+      await dialog.getByLabel('移交负责人账号 ID').fill(second.user.id);
+      const transferReload=page.waitForResponse(r=>r.request().method()==='GET'&&new URL(r.url()).pathname===collab);
+      const transferred=await confirmControl(page,dialog.getByRole('button',{name:'移交负责人'}),'确定移交此团队对话的负责人？',`${collab}/transfer`);
+      expect(transferred.status()).toBe(200);
+      expect(transferred.request().postDataJSON()).toEqual({accountId:second.user.id,version:shared.version});
+      expect((await transferReload).status()).toBe(200);
+      await page.keyboard.press('Escape');
+      await expect(dialog).toHaveCount(0);
       const steward=await snapshot(second.page);
-      expect(steward).toMatchObject({stewardId:second.user.id,canManage:true});
+      expect(steward).toMatchObject({stewardId:second.user.id,canManage:true,canTransfer:false});
+      await expect(row).toHaveCount(1);
+      expect((await events(second.page)).events.filter(r=>r.event.kind==='prompt')).toEqual(sharedRows);
+      await second.page.getByRole('button',{name:'邀请协作'}).click();
+      const stewardDialog=second.page.getByRole('dialog');
+      await expect(stewardDialog.getByText('管理协作')).toBeVisible();
+      await expect(stewardDialog.getByLabel('移交负责人账号 ID')).toHaveCount(0);
+      await expect(stewardDialog.getByRole('button',{name:'移交负责人'})).toHaveCount(0);
+      expect((await post(second.page,sh,`${collab}/transfer`,{accountId:owner.id,version:steward.version})).status()).toBe(403);
+      expect((await snapshot(page)).stewardId).toBe(second.user.id);
+      await second.page.keyboard.press('Escape');
+      await expect(stewardDialog).toHaveCount(0);
       const invited=await json<{id:string;status:string}>(await post(second.page,sh,`${collab}/invites`,{email:third.email,scope:'read',expiresAt:Date.now()+3600_000,version:steward.version,teamId:steward.teamId,projectId:project.id}));
       expect(invited.status).toBe('pending');
       expect((await third.page.request.get(base)).status()).not.toBe(200);
@@ -108,6 +142,10 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       await thirdInbox.getByRole('button',{name:'接受邀请'}).click();
       await expect(thirdInbox.getByText('已接受，等待管理员批准。')).toBeVisible();
       expect((await third.page.request.get(base)).status()).not.toBe(200);
+      // Load a known pre-approval version. The next real approval invalidates
+      // it; this does not rely on a panel surviving the first-enrollment switch.
+      await page.getByRole('button',{name:'邀请协作',exact:true}).click();
+      await dialog.getByLabel('移交负责人账号 ID').fill(second.user.id);
       await json(await post(page,oh,`/api/me/thread-collaboration/approvals/${invited.id}/approve`,{}));
       expect((await json<{threads:{threadId:string}[]}>(await third.page.request.get('/api/me/thread-collaboration/threads'))).threads).toContainEqual(expect.objectContaining({threadId:receipt.threadId}));
       await third.page.goto(`/#/threads/${receipt.threadId}`);
@@ -116,7 +154,20 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       expect((await third.page.request.get(`/api/projects/${foreign.id}/canvas`)).status()).toBe(200);
       expect((await second.page.request.get(`/api/projects/${foreign.id}/canvas`)).status()).not.toBe(200);
       const beforeRevoke=await snapshot(page);
-      await json(await post(page,oh,`${collab}/members/${third.user.id}/revoke`,{version:beforeRevoke.version}));
+      // The owner's still-open panel predates the approval. Its
+      // stale transfer must be rejected, then the panel reloads authoritative state.
+      const staleReload=page.waitForResponse(r=>r.request().method()==='GET'&&new URL(r.url()).pathname===collab);
+      const stale=await confirmControl(page,dialog.getByRole('button',{name:'移交负责人'}),'确定移交此团队对话的负责人？',`${collab}/transfer`);
+      expect(stale.status()).toBe(409);
+      expect(stale.request().postDataJSON().version).not.toBe(beforeRevoke.version);
+      expect((await staleReload).status()).toBe(200);
+      await expect(dialog.getByText('协作信息已变化，请重新确认。')).toBeVisible();
+      const memberRow=dialog.getByText(third.user.id,{exact:false}).locator('..');
+      await expect(memberRow).toBeVisible();
+      const revokedResponse=await confirmControl(page,memberRow.getByRole('button',{name:'撤销资格'}),'确定撤销该成员的协作资格？',`${collab}/members/${third.user.id}/revoke`);
+      expect(revokedResponse.status()).toBe(200);
+      expect(revokedResponse.request().postDataJSON()).toEqual({version:beforeRevoke.version});
+      expect((await snapshot(page)).members).not.toContainEqual({accountId:third.user.id,scope:'read'});
       const rawProject=await third.page.request.get(`/api/projects/${project.id}/canvas`);
       const rawSession=await third.page.request.get(`/api/sessions/${receipt.sessionId}`);
       const revoked=await third.page.request.get(`${base}/events?after=0`);

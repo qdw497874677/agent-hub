@@ -7,7 +7,7 @@ export type ThreadEventsIndex = {
   thread(id:string):{threadId:string;accountId:string;projectId:string}|null;
   anchor(id:string):{bindingId:string;sessionId:string;accountId:string;projectId:string;agentId:string;model:string}|null;
   bindings(id:string,ids:readonly string[]):{bindingId:string;sessionId:string;accountId:string;projectId:string;agentId:string;model:string}[]|null;
-  page(id:string,after:number,limit:number):{rows:{cursor:number;bindingId:string;sessionId:string;sourceSeq?:number;at:number;type:string;payload:string;origin:'journal'|'steer';turnId?:string;messageId?:string}[];hasMore:boolean;lookahead:{bindingId:string;sessionId:string}|null};
+  page(id:string,after:number,limit:number):{rows:{cursor:number;bindingId:string;sessionId:string;sourceSeq?:number;at:number;type:string;payload:string;origin:'journal'|'steer'|'not-sent';turnId?:string;messageId?:string;author?:{id:string;name:string}}[];hasMore:boolean;lookahead:{bindingId:string;sessionId:string}|null};
 };
 export type ThreadApprovalAction = {bindingId:string;approvalId:string;turnId:string;deliveryId:string;sourceSeq:number};
 export type ThreadApprovalActionSource = {threadId:string;bindingId:string;sessionId:string;sourceSeq:number;approvalId:string};
@@ -81,9 +81,10 @@ export function createThreadEventsService(
       }
       const expires=Math.min(Infinity,...(actor.grants??[]).map(g=>g.expiresAt??Infinity));
       if (version!==index.version() || deps.now()>=expires) return null;
-      const events=[];
+      const events:{cursor:number;at:number;event:Record<string,unknown>;action?:ThreadApprovalAction;[key:string]:unknown}[]=[];
       for (const row of page.rows) {
-        const source=sources.get(row.bindingId)!; const event:Record<string,unknown>=row.origin==='steer' ? {kind:'steer',text:row.payload} : projectEvent(row.type,row.payload);
+        const source=sources.get(row.bindingId)!; const event:Record<string,unknown>=row.origin==='not-sent' && row.payload==='author-or-environment-unavailable' && row.author && row.turnId && row.messageId
+          ? {kind:'turn-not-sent',turnId:row.turnId,messageId:row.messageId,author:row.author,reason:row.payload} : row.origin==='steer' ? {kind:'steer',text:row.payload} : projectEvent(row.type,row.payload);
         if(row.origin==='journal'&&row.type==='prompt'&&event.kind==='prompt'&&row.sourceSeq!==undefined) {
           const author=collaboration?.promptAuthor?.(id,row.bindingId,row.sessionId,row.sourceSeq);
           if(author&&typeof author.id==='string'&&author.id.length>0&&author.id.length<=128&&typeof author.name==='string'&&author.name.length<=256) event.author={id:author.id,name:author.name};
@@ -96,7 +97,7 @@ export function createThreadEventsService(
             if (proof && proof.bindingId===row.bindingId && proof.approvalId===approvalId && proof.sourceSeq===row.sourceSeq && /^[a-zA-Z0-9_.:-]{1,128}$/.test(proof.turnId) && /^[a-zA-Z0-9_.:-]{1,128}$/.test(proof.deliveryId)) action={bindingId:proof.bindingId,approvalId:proof.approvalId,turnId:proof.turnId,deliveryId:proof.deliveryId,sourceSeq:proof.sourceSeq};
           } catch { /* Ambiguous or unavailable evidence is not actionable. */ }
         }
-        events.push({cursor:row.cursor,...(row.origin==='journal' && row.type==='approval' ? {} : {bindingId:row.bindingId,sessionId:row.sessionId,...(row.sourceSeq===undefined?{}:{sourceSeq:row.sourceSeq}),...(row.origin==='steer'?{turnId:row.turnId,messageId:row.messageId}:{})}),at:row.at,agentId:source.agentId,model:source.model,event,...(action?{action}:{})});
+        events.push(row.origin==='not-sent' ? {cursor:row.cursor,at:row.at,event} : {cursor:row.cursor,...(row.origin==='journal' && row.type==='approval' ? {} : {bindingId:row.bindingId,sessionId:row.sessionId,...(row.sourceSeq===undefined?{}:{sourceSeq:row.sourceSeq}),...(row.origin==='steer'?{turnId:row.turnId,messageId:row.messageId}:{})}),at:row.at,agentId:source.agentId,model:source.model,event,...(action?{action}:{})});
       }
       if(!sharedRead) {
         const currentProject=await authorizeProject(deps.access,actor,await deps.projects.byId(asProjectId(thread.projectId)),'session.read');

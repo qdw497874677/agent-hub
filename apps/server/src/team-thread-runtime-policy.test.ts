@@ -10,6 +10,12 @@ test('team environment configuration is exact, bounded and fails closed as a who
   const rows=parseTeamThreadEnvironments(JSON.stringify([row]));
   assert.deepEqual(findTeamThreadEnvironment(rows,key),row);
   assert.equal(findTeamThreadEnvironment(rows,{...key,teamId:'other'}),null);
+  const two=[row,{...row,model:'second',imageId:'other-image'}];
+  assert.equal(parseTeamThreadEnvironments(JSON.stringify(two))?.length,2);
+  for (const other of [{...row,projectId:'different'}, {...row,workspaceRoot:'/different'}, {...row,volumeName:'different'}, {...row,imageId:'ambiguous'}]) {
+    assert.equal(parseTeamThreadEnvironments(JSON.stringify([row,other])),null);
+  }
+  assert.equal(parseTeamThreadEnvironments(JSON.stringify([row,{...row,workerId:'another-machine'}]))?.length,2);
   for(const value of ['bad','{}',JSON.stringify([row,row]),JSON.stringify([{...row,model:'*'}]),JSON.stringify([{...row,workspaceRoot:'/'}]),JSON.stringify([{...row,workspaceRoot:'/safe/../outside'}]),JSON.stringify([{...row,extra:'secret'}]),JSON.stringify([row,{...row,imageId:''}])]) assert.equal(parseTeamThreadEnvironments(value),null);
 });
 

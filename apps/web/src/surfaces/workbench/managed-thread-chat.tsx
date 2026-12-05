@@ -62,9 +62,23 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
   const onDenied = useCallback(() => { alive.current = false; setDenied(true); controller.current.abort(); choicesVersion.current++; setEvents([]); setChoices([]); setSelected(''); setAvailability(null); savedRef.current = empty; setSaved(empty); }, []);
   const request = useCallback(async <T,>(path: string, init?: RequestInit) => {
     const response = await managedRequest<T>(accountId, path, init);
-    if (response.status === 403) onDenied();
+    if (response.status === 403 && alive.current && !init?.signal?.aborted) {
+      if (path.startsWith(`${base}/events?`)) onDenied();
+      else {
+        // A refused write, receipt lookup or model choice isn't a history ACL.
+        // Re-read current identity instead of discarding an authorized timeline.
+        try {
+          const access=await managedRequest<{thread?:ThreadIdentity}>(accountId,base,{signal:controller.current.signal});
+          if (alive.current && !init?.signal?.aborted) {
+            if (access.status===403 || access.status===404) onDenied();
+            else if (access.status===200 && access.data.thread?.threadId===thread.threadId)
+              void queries.invalidateQueries({queryKey:['thread',accountId,thread.threadId]});
+          }
+        } catch { /* the refusal stands; a network error is not a new read grant */ }
+      }
+    }
     return response;
-  }, [accountId, onDenied]);
+  }, [accountId, base, onDenied, queries, thread.threadId]);
   const persist = useCallback((value: Saved) => {
     try { localStorage.setItem(storageKey, JSON.stringify(value)); } catch { setStatus('无法保存原请求，请检查浏览器存储后重试。'); return false; }
     savedRef.current = value; setSaved(value); return true;
@@ -220,7 +234,7 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
   if (denied) return <p role="alert" className="p-4 text-sub text-secondary">当前账号无法访问此对话。</p>;
   return <div className="flex min-h-0 flex-1 flex-col" data-testid="managed-thread-chat">
     <ThreadCollaboration threadId={thread.threadId} accountId={accountId} onDenied={onDenied} />
-    <div className="min-h-0 flex-1 overflow-y-auto"><ManagedTimeline accountId={accountId} events={events} sourceLabel={item => item.agentId ? `${item.agentId}${item.model ? ` · ${item.model}` : ''}` : null} hasMore={hasMore} loading={loading} error={error} onMore={() => void loadEvents(cursor)} onRetry={() => void loadEvents(0, true)} approval={row => accountId ? <ManagedThreadApproval key={`${row.cursor}:${JSON.stringify(row.action)}`} threadId={thread.threadId} accountId={accountId} canControl={thread.canSend} row={row} onDenied={onDenied} /> : null} /></div>
+    <div className="min-h-0 flex-1 overflow-y-auto"><ManagedTimeline accountId={accountId} events={events} sourceLabel={item => item.agentId ? `${item.agentId}${item.model ? ` · ${item.model}` : ''}` : null} hasMore={hasMore} loading={loading} error={error} onMore={() => void loadEvents(cursor)} onRetry={() => void loadEvents(0, true)} approval={row => accountId ? <ManagedThreadApproval key={`${row.cursor}:${JSON.stringify(row.action)}`} threadId={thread.threadId} accountId={accountId} row={row} onDenied={onDenied} /> : null} /></div>
     {choiceError ? <p role="alert" className="mx-auto w-full max-w-3xl px-4 text-meta text-rust">{choiceError} <button className="underline" onClick={() => void loadChoices()}>重试</button></p> : null}
     {saved.notSent ? <p role="status" className="mx-auto w-full max-w-3xl px-4 text-sub text-secondary">消息未发送。{saved.notSent} <button type="button" className="min-h-[44px] text-link underline" onClick={() => { const { notSent: _notSent, ...rest } = savedRef.current; persist(rest); }}>知道了</button></p> : null}
     {!thread.canSend && status ? <p role="status" className="mx-auto w-full max-w-3xl px-4 text-sub text-secondary">{status}</p> : null}
