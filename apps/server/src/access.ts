@@ -87,9 +87,6 @@ export function installAccess(app: Hono<any>, deps: AccessDeps, subjectOf: Subje
     // These routes authorize the actual task, Worker, source read and, only
     // for remote preparation or setup, the stronger project update permission.
     if (prefix === '/api' && /^\/api\/projects\/[^/]+\/tasks\/[^/]+\/worktree-plans(?:\/[^/]+(?:\/execute)?)?$/.test(path)) return next();
-    // The direct conversation service authorizes the human, grant, actual workspace,
-    // session.create (first send) and session.prompt. This is not project.update.
-    if (prefix === '/api' && method === 'POST' && /^\/api\/projects\/[^/]+\/bots\/[^/]+\/conversation\/messages$/.test(path)) return next();
     // Session tabs authorize session.create on the project and exact task in the handler.
     if (prefix === '/api' && method === 'POST' && /^\/api\/projects\/[^/]+\/session-tabs$/.test(path)) return next();
 

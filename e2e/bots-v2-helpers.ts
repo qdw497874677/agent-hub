@@ -6,7 +6,7 @@ import { ensureFakeWorker, FAKE_AGENT_ID } from './fake-worker.ts';
 import { mailedLink } from './login.ts';
 import { currentRun } from './run-id.ts';
 
-/** Bot v2 e2e 共用：服务端要带 AGENT_HUB_BOTS_V2=1 起（见 PR 说明）。 */
+/** Bot v2 e2e 共用。 */
 export const SHOTS = process.env['BOTS_V2_SHOTS'] ?? '/tmp/opencode/shots/bots-v2';
 export const PASSWORD = 'bots v2 e2e pw 123';
 

@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { botsV2Api, RequestFailed, type BotV2Color } from '../../shell/api.ts';
+import { botsV2Api, type BotV2Color } from '../../shell/api.ts';
 
 /** 头像底色：和旧 Bot 同一套色板。 */
 export const AVATAR_BG: Record<BotV2Color, string> = {
@@ -13,17 +13,6 @@ export function BotAvatar({ name, color, size = 22, muted = false }: { name: str
     style={{ width: size, height: size, fontSize: Math.round(size * 0.52), background: AVATAR_BG[color] ?? AVATAR_BG.slate, opacity: muted ? 0.55 : 1 }}>{char}</span>;
 }
 
-/** 服务端没开 v2 时 flag 接口 404：当作关闭，不报错。 */
-export function useBotsV2Enabled(): boolean { return useBotsV2Flag() === true; }
-/** undefined = 还在读。 */
-export function useBotsV2Flag(): boolean | undefined {
-  const flag = useQuery({
-    queryKey: ['bots-v2-flag'],
-    queryFn: async () => { try { return (await botsV2Api.flag()).enabled; } catch (e) { if (e instanceof RequestFailed && e.status === 404) return false; throw e; } },
-    staleTime: 60_000, retry: false
-  });
-  return flag.isError ? false : flag.data;
-}
 
 export const BOTS_V2_KEY = ['bots-v2'] as const;
 export function useBotsV2List(enabled = true) {

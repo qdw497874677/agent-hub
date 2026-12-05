@@ -25,7 +25,7 @@ import { MemoryPage } from './memory.tsx';
 import { AccessPage } from './access-page.tsx';
 import { TeamWorkspacesPage } from '../surfaces/workbench/team-workspaces.tsx';
 import { MessagesPage } from '../surfaces/im/messages.tsx';
-import { BotsPage } from '../surfaces/im/bots.tsx';
+import { BotsRedirect } from '../surfaces/im/bot-chrome.tsx';
 import { BotPage } from '../surfaces/bots/page.tsx';
 import { BotGroupPage } from '../surfaces/bots/groups.tsx';
 import { ObservePage } from './observe.tsx';
@@ -135,7 +135,7 @@ function AppPage({ route, ...workbench }: WorkbenchPageProps) {
   if (route?.page === 'access') return <AccessPage />;
   if (route?.page === 'bot-group') return <BotGroupPage groupId={route.groupId} />;
   if (route?.page === 'bot') return <BotPage botId={route.botId} chatId={route.chatId} section={route.section} settingsTab={route.settingsTab} />;
-  if (route?.page === 'bots') return <BotsPage projectId={route.projectId} memberId={route.memberId} section={route.section} />;
+  if (route?.page === 'bots') return <BotsRedirect />;
   if (route?.page === 'observe') return <ObservePage source={route.source} id={route.id} />;
   if (route?.page === 'messages') return <MessagesPage projectId={route.projectId} groupId={route.groupId} />;
   if (route?.page === 'assets') return <MarketPage tab={route.tab} reviewId={route.reviewId} />;
@@ -701,7 +701,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation 
     { id: 'go-memory', group: '前往', label: '记忆', icon: 'brain', keywords: 'memory', run: () => navigate({ page: 'memory', scope: null }) },
     { id: 'go-assets', group: '前往', label: '资产', icon: 'package', keywords: 'assets market', run: () => navigate({ page: 'assets', tab: 'catalog', reviewId: null }) },
     { id: 'go-workspaces', group: '前往', label: '团队工作目录', icon: 'folder', keywords: 'workspaces', run: () => navigate({ page: 'workspaces' }) },
-    { id: 'go-bots', group: '前往', label: 'Bot', icon: 'bot', keywords: 'bots', run: () => navigate({ page: 'bots', projectId: project.id }) },
+    { id: 'go-bots', group: '前往', label: 'Bot', icon: 'bot', keywords: 'bots', run: () => navigate({ page: 'bot', botId: null }) },
     { id: 'go-messages', group: '前往', label: '消息', icon: 'chat', keywords: 'messages im', run: () => navigate({ page: 'messages', projectId: project.id, groupId: null }) },
     { id: 'go-observe', group: '前往', label: '运行记录', icon: 'activity', keywords: 'observe runs', run: () => navigate({ page: 'observe', source: null, id: null }) }
   ];

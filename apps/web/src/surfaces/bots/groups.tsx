@@ -6,7 +6,7 @@ import { INPUT, SMALL, errorText } from '../../shell/admin/shared.tsx';
 import { AppShell, PageHeader } from '../../shell/page-shell.tsx';
 import { formatRoute } from '../../shell/route.ts';
 import { useRoute } from '../../shell/use-route.ts';
-import { BotAvatar, useBotsV2Enabled, useBotsV2List } from './shared.tsx';
+import { BotAvatar, useBotsV2List } from './shared.tsx';
 import { BotsSidebarSection } from './sidebar.tsx';
 
 export const GROUPS_V2_KEY = ['bots-v2', 'groups'] as const;
@@ -20,10 +20,8 @@ export function useBotGroups(enabled = true) {
 
 /** 侧栏「群」：团队级群（ADR 0040 §8）。 */
 export function BotGroupsSidebarSection({ onNavigate }: { onNavigate?: () => void }) {
-  const enabled = useBotsV2Enabled();
-  const groups = useBotGroups(enabled);
+  const groups = useBotGroups();
   const [route] = useRoute();
-  if (!enabled) return null;
   const active = route?.page === 'bot-group' ? route.groupId : null;
   return <section aria-label="群" data-testid="sidebar-bot-groups" className="mt-1 pt-1">
     <div className="flex items-center px-2 py-1">
@@ -41,8 +39,6 @@ export function BotGroupsSidebarSection({ onNavigate }: { onNavigate?: () => voi
 }
 
 export function BotGroupPage({ groupId }: { groupId: string | null }) {
-  const enabled = useBotsV2Enabled();
-  if (!enabled) return <AppShell testId="bot-group-page"><PageHeader title="群" /><main className="px-5 py-6 text-sub text-secondary">新版 Bot 还没有在这个 hub 上打开。</main></AppShell>;
   return <AppShell testId="bot-group-page">
     <div className="flex min-h-0 flex-1">
       <aside className="hidden w-[248px] shrink-0 overflow-y-auto border-r border-hair px-2 py-2 lg:block" aria-label="Bot 列表"><BotsSidebarSection /><BotGroupsSidebarSection /></aside>

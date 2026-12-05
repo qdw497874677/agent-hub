@@ -1,7 +1,6 @@
 import type {
   BotColorDto,
   BotRecordDto,
-  BotTriggersDto,
   GroupDeliveryDto,
   GroupDto,
   GroupInputDto,
@@ -19,9 +18,6 @@ export type { AgentMessagePartDto } from './message-types.ts';
 export type {
   BotColorDto,
   BotRecordDto,
-  BotTriggerDto,
-  BotTriggerSourceDto,
-  BotTriggersDto,
   GroupAuthorDto,
   GroupDeliveryDto,
   GroupDto,
@@ -101,11 +97,6 @@ export interface BotCreateInputDto {
 export type BotPatchInputDto = Omit<BotCreateInputDto, 'projectId' | 'name'>;
 
 /**
- * 一个 bot 身上挂的触发器（`GET /api/bots/:idOrName/triggers`，只读汇总，形状见 contract）。
- * 后端还没这条路由时页面不能红：404 / 501 当成「没有触发器」，返回空表（每次新对象，别共享数组）。
- */
-
-/**
  * 一条「bot 在某个项目里被授权」的记录（`GET /api/bots/:id/grants`）。
  * bot 归团队，项目只是授权；`workspaceId` 为 null 表示跟随项目默认工作目录。
  */
@@ -116,41 +107,6 @@ export interface BotGrantDto {
   readonly createdAt: number;
   readonly createdBy: string | null;
 }
-
-export interface BotConversationReceipt {
-  readonly sessionId: string; readonly requestId: string; readonly seq: number; readonly turn: number;
-  readonly deliveryId: string; readonly state: 'queued';
-}
-export interface BotConversationView {
-  readonly sessionId: string | null; readonly canSend: boolean;
-  readonly placement: { readonly workspaceId: string; readonly workerId: string } | null;
-  readonly receipt?: BotConversationReceipt | null;
-}
-const conversationPath = (projectId: string, botId: string) => `/api/projects/${encodeURIComponent(projectId)}/bots/${encodeURIComponent(botId)}/conversation`;
-export const botConversationApi = {
-  view: (projectId: string, botId: string, requestId?: string) => call<BotConversationView>(`${conversationPath(projectId, botId)}${requestId ? `?requestId=${encodeURIComponent(requestId)}` : ''}`),
-  send: (projectId: string, botId: string, requestId: string, text: string) => post<BotConversationReceipt>(`${conversationPath(projectId, botId)}/messages`, { requestId, text })
-};
-
-export interface BotWorkItemDto {
-  readonly sessionId: string;
-  readonly source: { readonly kind: 'direct' | 'task' | 'group' | 'session'; readonly id: string; readonly label?: string };
-  readonly pending: readonly ('spawn' | 'runtime')[];
-  readonly latestDelivery: null | { readonly deliveryId: string; readonly state: 'queued' | 'sending' | 'delivered' | 'undelivered' | 'cancelled' | 'held' | 'unknown'; readonly createdAt: number; readonly updatedAt: number; readonly outcome: 'done' | 'stopped' | 'failed' | 'interrupted' | 'unknown' | null };
-  readonly artifacts: readonly { readonly id: string; readonly label: string }[];
-}
-export interface BotWorkSummaryItemDto {
-  readonly botId: string;
-  readonly sessionId: string;
-  readonly sourceKind: BotWorkItemDto['source']['kind'];
-  readonly state: NonNullable<BotWorkItemDto['latestDelivery']>['state'] | null;
-  readonly outcome: NonNullable<BotWorkItemDto['latestDelivery']>['outcome'];
-  readonly pending: readonly ('spawn' | 'runtime')[];
-}
-export const botWorkApi = {
-  summary: (projectId: string) => call<{ items: BotWorkSummaryItemDto[] }>(`/api/projects/${encodeURIComponent(projectId)}/bot-work-summary`),
-  list: (projectId: string, botId: string) => call<{ items: BotWorkItemDto[] }>(`/api/projects/${encodeURIComponent(projectId)}/bots/${encodeURIComponent(botId)}/work`)
-};
 
 export const botsApi = {
   /** 只要「已授权到该项目」的 bot（授权撤销后不再出现）。 */
@@ -167,9 +123,6 @@ export const botsApi = {
   revoke: (botId: string, projectId: string) =>
     call<{ ok: true }>(`/api/bots/${encodeURIComponent(botId)}/grants/${encodeURIComponent(projectId)}`, { method: 'DELETE' }),
   create: (input: BotCreateInputDto) => post<BotRecordDto>('/api/bots', input),
-  /** 按当前浏览项目读取触发器；不可用或无权时保留服务端错误。 */
-  triggers: (id: string, projectId: string): Promise<BotTriggersDto> =>
-    call<BotTriggersDto>(`/api/bots/${encodeURIComponent(id)}/triggers?projectId=${encodeURIComponent(projectId)}`),
   /** PATCH 不接受 name（建好不改），只传要改的字段；传 {} 的 options 表示清空启动选项。 */
   update: (id: string, input: BotPatchInputDto) =>
     call<BotRecordDto>(`/api/bots/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) }),
