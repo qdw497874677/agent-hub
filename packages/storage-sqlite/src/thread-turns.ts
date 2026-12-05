@@ -8,6 +8,7 @@ import { insertPromptInQueue } from './deliveries.ts';
 import { inTransaction } from './tx.ts';
 import { initializeManagedThreadSchema } from './thread-dispatch.ts';
 import { openFirstEvidence } from './thread-open.ts';
+import { hasPortableFork } from './thread-fork-projection.ts';
 
 export type TurnReceipt = { threadId:string; bindingId:string; turnId:string; sessionId:string; deliveryId:string; messageId:string; seq:number; turn:number };
 const digest = (text:string) => createHash('sha256').update(JSON.stringify({text})).digest('hex');
@@ -77,6 +78,7 @@ export function createSqliteThreadTurns(db:DatabaseSync) {
           ${db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_open_first'").get() ? 'AND NOT EXISTS(SELECT 1 FROM thread_open_first f WHERE f.thread_id=t.id)' : ''}`).get(threadId);
     },
     openFirst:(threadId:string)=>openFirst(db,threadId),
+    hasPortableFork:(threadId:string)=>hasPortableFork(db,threadId),
     children(threadId:string) {
       if(!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='human_thread_open_records'").get())return [];
       return db.prepare(`SELECT r.thread_id AS threadId FROM human_thread_open_records r JOIN human_threads t ON t.id=r.thread_id AND t.account_id=r.account_id AND t.project_id=r.project_id

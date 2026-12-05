@@ -29,7 +29,7 @@ function isForkConsent(value: unknown, thread: EmptyThreadDto): value is ForkCon
 }
 
 export function EmptyThread({ thread, accountId, onAccepted }: { thread: EmptyThreadDto; accountId: string; onAccepted: () => void }) {
-  return <EmptyThreadContent key={JSON.stringify([accountId, thread.threadId, thread.context, thread.canSend])} thread={thread} accountId={accountId} onAccepted={onAccepted} />;
+  return <EmptyThreadContent key={JSON.stringify([accountId, thread.threadId, thread.context, thread.canSend, thread.pendingAgentFirst])} thread={thread} accountId={accountId} onAccepted={onAccepted} />;
 }
 
 function EmptyThreadContent({ thread, accountId, onAccepted }: { thread: EmptyThreadDto; accountId: string; onAccepted: () => void }) {
@@ -42,29 +42,33 @@ function EmptyThreadContent({ thread, accountId, onAccepted }: { thread: EmptyTh
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [draftSaved, setDraftSaved] = useState(true);
+  const [accessLost, setAccessLost] = useState(false);
   const inFlight = useRef(false);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const base = `/api/threads/${encodeURIComponent(thread.threadId)}/first-turn`;
   const headers = { 'X-Hub-Expected-Account': accountId };
   const isFork = thread.context === 'fork';
+  const pendingAgentFirst = thread.pendingAgentFirst === true;
+  const canReviewConsent = isFork && (thread.canSend === true || pendingAgentFirst);
   const [consent, setConsent] = useState<ForkConsent | null>(null);
-  const [consentBusy, setConsentBusy] = useState(isFork && thread.canSend);
+  const [consentBusy, setConsentBusy] = useState(canReviewConsent);
   const [consentError, setConsentError] = useState('');
   const [confirmed, setConfirmed] = useState(false);
   const consentInFlight = useRef(false);
   const consentBase = `/api/threads/${encodeURIComponent(thread.threadId)}/fork-consent`;
   async function loadConsent(signal?: AbortSignal) {
     const response = await threadRequest<unknown>(consentBase, { headers, signal });
+    if (!signal?.aborted && alive.current && (response.status === 401 || response.status === 403 || response.status === 404)) setAccessLost(true);
     if (response.status !== 200 || !isForkConsent(response.data, thread)) throw new Error('consent unavailable');
     return response.data;
   }
   useEffect(() => {
-    if (!isFork || !thread.canSend) return;
+    if (!canReviewConsent) return;
     const controller = new AbortController();
     void loadConsent(controller.signal).then((value) => { if (!controller.signal.aborted) { setConsent(value); setConsentError(''); } }).catch(() => { if (!controller.signal.aborted) { setConsent(null); setConsentError('无法读取历史授权，请重试。'); } }).finally(() => { if (!controller.signal.aborted) setConsentBusy(false); });
     return () => controller.abort();
-  }, [accountId, thread.threadId, isFork, thread.canSend]);
+  }, [accountId, thread.threadId, canReviewConsent]);
   async function refreshConsent() {
     if (consentInFlight.current) return;
     consentInFlight.current = true; setConsentBusy(true); setConsent(null); setConfirmed(false); setConsentError('');
@@ -77,21 +81,38 @@ function EmptyThreadContent({ thread, accountId, onAccepted }: { thread: EmptyTh
     consentInFlight.current = true; setConsentBusy(true); setConsentError('');
     try {
       const response = await threadRequest<unknown>(consentBase, { method: 'POST', headers, body: JSON.stringify({ confirm: true }) });
+      if (response.status === 401 || response.status === 403 || response.status === 404) { setConsent(null); setConfirmed(false); }
       if (response.status !== 200 || !record(response.data) || response.data.approved !== true) throw new Error('not confirmed');
       const value = await loadConsent();
       if (alive.current) { setConsent(value); setConfirmed(false); if (value.consent !== 'granted' || !value.allowedByPolicy) setConsentError('授权尚未确认，请核对后重试。'); }
     } catch { if (alive.current) { setConsent(null); setConfirmed(false); setConsentError('授权未确认，请重新读取后核对；草稿已保留。'); } }
     finally { consentInFlight.current = false; if (alive.current) setConsentBusy(false); }
   }
-  const maySend = thread.canSend && (!isFork || (!!consent && consent.allowedByPolicy && consent.consent === 'granted' && !consentBusy));
+  const maySend = thread.canSend && !pendingAgentFirst && !accessLost && (!isFork || (!!consent && consent.allowedByPolicy && consent.consent === 'granted' && !consentBusy));
+
+  function clearOwnAttempt(current: Attempt): boolean {
+    try {
+      const saved = readAttempt(key);
+      if (!saved || saved.messageId !== current.messageId || saved.text !== current.text || saved.accepted) return false;
+      localStorage.removeItem(key);
+      return true;
+    } catch { return false; }
+  }
 
   function accepted(current: Attempt) {
     const next = { ...current, accepted: true };
-    try { localStorage.setItem(key, JSON.stringify(next)); localStorage.removeItem(draft); } catch { /* current page remains locked */ }
+    try {
+      const saved = readAttempt(key);
+      if (saved?.messageId === current.messageId && saved.text === current.text) {
+        localStorage.setItem(key, JSON.stringify(next));
+        if (localStorage.getItem(draft) === current.text) localStorage.removeItem(draft);
+      }
+    } catch { /* current page remains locked */ }
     if (alive.current) { setAttempt(next); setNotice('首条消息已受理，正在读取对话。'); onAccepted(); }
   }
   async function send() {
     if (inFlight.current || attempt || !maySend || !text.trim()) return;
+    if (text.length > 32000) { setNotice('消息超过 32000 字符，请缩短后再发送。'); return; }
     const existing = readAttempt(key);
     if (existing) { setAttempt(existing); setText(existing.text); setNotice('已有待核对的首条消息，请先核对原请求。'); return; }
     const current = { messageId: newClientMessageId(), text };
@@ -104,12 +125,38 @@ function EmptyThreadContent({ thread, accountId, onAccepted }: { thread: EmptyTh
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 12000);
     try {
-      const response = await threadRequest<{ receipt?: unknown }>(base, { method: 'POST', headers, signal: controller.signal, body: JSON.stringify(current) });
-      if (response.status === 401 || response.status === 403 || response.status === 404) { setConsent(null); setConfirmed(false); }
+      const response = await threadRequest<{ receipt?: unknown; error?: { message?: string } }>(base, { method: 'POST', headers, signal: controller.signal, body: JSON.stringify(current) });
+      if (response.status === 401 || response.status === 403 || response.status === 404) { setConsent(null); setConfirmed(false); setAccessLost(true); }
       if (response.status === 202 && isReceipt(response.data.receipt, thread.threadId)) accepted(current);
+      else if ([400, 413, 422].includes(response.status)) {
+        if (clearOwnAttempt(current)) { setAttempt(null); setNotice('消息未受理，请检查内容或缩短后手动重试。'); }
+        else setNotice('发送记录已变化，请先核对原请求。');
+      }
+      else if (response.status === 409 && ['首轮已被占用', '首轮已被占用或授权已变化', '分叉上下文不可用或授权已变化', '历史尚未获本人明确授权：请先创建空线程，再由本人确认来源、边界和接收者'].includes(response.data.error?.message ?? '')) await reconcileConflict(current);
       else setNotice('发送结果未确认，请核对原请求；不会自动重复发送。');
     } catch { setNotice('发送结果未确认，请核对原请求；不会自动重复发送。'); }
     finally { window.clearTimeout(timer); inFlight.current = false; setBusy(false); }
+  }
+  async function reconcileConflict(current: Attempt) {
+    try {
+      const receipt = await threadRequest<{ receipt: unknown }>(`${base}/receipts/${encodeURIComponent(current.messageId)}`, { headers });
+      if (receipt.status === 401 || receipt.status === 403 || receipt.status === 404) { setAccessLost(true); setConsent(null); throw new Error('access lost'); }
+      if (receipt.status === 200 && isReceipt(receipt.data.receipt, thread.threadId)) { accepted(current); return; }
+      if (receipt.status !== 200 || receipt.data.receipt !== null) throw new Error('receipt unavailable');
+      const fresh = await threadRequest<{ thread?: unknown }>(`/api/threads/${encodeURIComponent(thread.threadId)}`, { headers });
+      if (fresh.status === 401 || fresh.status === 403 || fresh.status === 404) { setAccessLost(true); setConsent(null); throw new Error('access lost'); }
+      const value = fresh.data.thread;
+      if (fresh.status !== 200 || !record(value) || value.threadId !== thread.threadId) throw new Error('thread unavailable');
+      if (value.canSend !== true) { setAccessLost(true); setConsent(null); throw new Error('access lost'); }
+      if (value.state === 'empty' && value.canSend === true) {
+        if (!clearOwnAttempt(current)) throw new Error('attempt changed');
+        setAttempt(null); setNotice('首条消息未受理，请检查授权后手动发送。');
+        if (isFork) void refreshConsent();
+      } else if (nonempty(value.sessionId)) {
+        if (!clearOwnAttempt(current)) throw new Error('attempt changed');
+        onAccepted();
+      } else throw new Error('thread unavailable');
+    } catch { setNotice('无法确认冲突结果，请核对原请求；不会自动重复发送。'); }
   }
   async function recheck() {
     if (!attempt || inFlight.current) return;
@@ -118,7 +165,7 @@ function EmptyThreadContent({ thread, accountId, onAccepted }: { thread: EmptyTh
     setBusy(true);
     try {
       const response = await threadRequest<{ receipt: unknown }>(`${base}/receipts/${encodeURIComponent(attempt.messageId)}`, { headers });
-      if (response.status === 401 || response.status === 403 || response.status === 404) { setConsent(null); setConfirmed(false); }
+      if (response.status === 401 || response.status === 403 || response.status === 404) { setConsent(null); setConfirmed(false); setAccessLost(true); }
       if (response.status === 200 && isReceipt(response.data.receipt, thread.threadId)) accepted(attempt);
       else setNotice('仍未确认原请求的结果，不会重复发送。请稍后再核对。');
     } catch { setNotice('无法核对原请求，不会重复发送。请稍后再试。'); }
@@ -131,9 +178,10 @@ function EmptyThreadContent({ thread, accountId, onAccepted }: { thread: EmptyTh
     </header>
     <main className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4">
       <div className="mx-auto flex w-full max-w-3xl flex-1 flex-col justify-end pb-5 pt-10">
-        <div className="mb-8 text-center"><h2 className="text-head font-medium text-primary">开始对话</h2><p className="mt-2 text-sub text-tertiary">发送第一条消息后开始执行。</p><p className="mt-2 text-meta text-tertiary">{thread.agentId} · {thread.model}</p></div>
+        <div className="mb-8 text-center"><h2 className="text-head font-medium text-primary">开始对话</h2><p className="mt-2 text-sub text-tertiary">{pendingAgentFirst ? '首条任务已由 Agent 预留，请等待原 Agent 明确继续。' : '发送第一条消息后开始执行。'}</p><p className="mt-2 text-meta text-tertiary">{thread.agentId} · {thread.model}</p></div>
+        {accessLost && <p role="alert" className="mb-3 text-sub text-secondary">当前无法访问此对话，请确认登录账号和权限。</p>}
         {!thread.canSend && <p className="mb-3 text-sub text-secondary">你可以查看此对话，但没有发送权限。</p>}
-        {isFork && thread.canSend && <section aria-label="分叉历史授权" className="mb-4 rounded-control border border-hair bg-panel p-4 text-sub text-secondary">
+        {canReviewConsent && !accessLost && <section aria-label="分叉历史授权" className="mb-4 rounded-control border border-hair bg-panel p-4 text-sub text-secondary">
           <h3 className="text-body font-medium text-primary">发送历史前需要确认</h3>
           <p className="mt-2">此对话尚未执行。发送首条消息时会交接可见历史，不是完整的原生副本。过长内容会裁剪，不携带附件正文或工具内部状态。</p>
           {consentBusy && <p role="status" className="mt-2">正在核对历史授权…</p>}
@@ -141,19 +189,19 @@ function EmptyThreadContent({ thread, accountId, onAccepted }: { thread: EmptyTh
             <p>来源：{consent.source.threadId ? `对话 ${consent.source.threadId}` : `会话 ${consent.source.sessionId}`} · {consent.source.agentId} · {consent.source.model}</p>
             <p>截止第 {consent.source.turn} 轮（结束序号 {consent.source.endedSeq}）</p>
             <p>接收：{consent.target.agentId} · {consent.target.model}</p>
-            {!consent.allowedByPolicy ? <p role="alert">当前策略不允许发送这段历史，无法开始对话。</p> : consent.consent === 'granted' ? <p role="status">历史授权已确认，可以发送首条消息。</p> : <>
+            {!consent.allowedByPolicy ? <p role="alert">当前策略不允许发送这段历史，无法开始对话。</p> : consent.consent === 'granted' ? <p role="status">{pendingAgentFirst ? '历史授权已确认，请等待原 Agent 明确继续。' : '历史授权已确认，可以发送首条消息。'}</p> : <>
               <label className="flex min-h-[44px] items-center gap-3"><input type="checkbox" className="size-5 shrink-0" checked={confirmed} disabled={consentBusy} onChange={(event) => setConfirmed(event.target.checked)} /><span>我同意将上述历史发送给此目标 Agent。</span></label>
               <button type="button" className="min-h-[44px] rounded-control border border-hair px-4 text-primary disabled:opacity-40" disabled={!confirmed || consentBusy} onClick={() => void approveConsent()}>确认授权</button>
             </>}
           </div>}
           {consentError && <div role="alert" className="mt-2"><p>{consentError}</p><button type="button" className="min-h-11 text-link underline" disabled={consentBusy} onClick={() => void refreshConsent()}>重新读取授权</button></div>}
         </section>}
-        <form onSubmit={(event) => { event.preventDefault(); void send(); }} className="rounded-control border border-hair bg-panel p-3">
+        {thread.canSend && !pendingAgentFirst && !accessLost && <form onSubmit={(event) => { event.preventDefault(); void send(); }} className="rounded-control border border-hair bg-panel p-3">
           <textarea aria-label="消息" value={text} onChange={(event) => { const next = event.target.value; setText(next); try { localStorage.setItem(draft, next); setDraftSaved(true); } catch { setDraftSaved(false); } }} disabled={!thread.canSend || !!attempt} placeholder="输入第一条消息…" rows={4} className="w-full resize-y bg-transparent text-body text-primary outline-none disabled:opacity-60" />
           <div className="flex justify-end"><button type="submit" disabled={!maySend || !!attempt || busy || !text.trim()} className="min-h-11 rounded-control bg-action px-4 text-sub text-action-fg disabled:opacity-40">发送</button></div>
-        </form>
+        </form>}
         {!draftSaved && <p role="alert" className="mt-2 text-sub text-rust">无法保存本设备草稿，离开页面可能丢失文字。</p>}
-        {(notice || attempt) && <div className="mt-3 text-sub text-secondary"><p role={attempt && !attempt.accepted ? 'alert' : 'status'}>{notice || (attempt?.accepted ? '首条消息已受理，请重新读取对话。' : '发送结果未确认，请核对原请求；不会自动重复发送。')}</p>{attempt && <button type="button" disabled={busy} onClick={() => void recheck()} className="min-h-11 text-link underline underline-offset-2">{attempt.accepted ? '重新读取对话' : '核对发送结果'}</button>}</div>}
+        {thread.canSend && !accessLost && !pendingAgentFirst && (notice || attempt) && <div className="mt-3 text-sub text-secondary"><p role={attempt && !attempt.accepted ? 'alert' : 'status'}>{notice || (attempt?.accepted ? '首条消息已受理，请重新读取对话。' : '发送结果未确认，请核对原请求；不会自动重复发送。')}</p>{attempt && <button type="button" disabled={busy} onClick={() => void recheck()} className="min-h-11 text-link underline underline-offset-2">{attempt.accepted ? '重新读取对话' : '核对发送结果'}</button>}</div>}
       </div>
     </main>
   </div>;

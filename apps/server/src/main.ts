@@ -154,7 +154,7 @@ import { createBotsV2Service, type BotsV2Service } from './bots/service.ts';
 import { createBotChatGuard } from './bot-chat-guard.ts';
 import { createBotEventSource } from './bots/events.ts';
 import { createBotGithub } from './bots/github.ts';
-import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG, type BotToolsPort } from '@agent-hub/domain';
+import { createBotToolProvider, BOT_TOOL_SCOPE, BOTS_V2_FLAG, THREAD_OPEN_TOOL_SCOPE, THREAD_OPEN_RECEIPT_TOOL_SCOPE, type BotToolsPort } from '@agent-hub/domain';
 import { createNpmResolver } from './components.ts';
 import { createProviderWiring } from './providers.ts';
 import { createModelResume } from './model-resume.ts';
@@ -1303,7 +1303,7 @@ const assetDeps: AssetReviewDeps = {
 toolGateway = wireTools({
   deps, store, readEnv, messageBus, groupChat, botOfSession, contextService, filesService, gitService, memoryService,
   projectScriptRunner: threadProjectScripts.runChecks,
-  threadTools: createThreadToolProvider({ ...threadAgentAuthority, open: threadOpen.open, receipt: threadOpen.receipt }),
+  threadTools: createThreadToolProvider({ ...threadAgentAuthority, open: threadOpen.open, receipt: threadOpen.receipt, continueFirst: threadOpen.continueFirst }),
   providerWiring, githubClient, teamTokenOf, githubReposFor, subjectOf, enqueueDispatch,
   workspaceReportTools: workspaceReport.provider,
   ...(hubCredentials ? { projectRepositoryTools: createProjectRepoReadTool({
@@ -1348,11 +1348,14 @@ toolGateway = wireTools({
   }),
   projectSessionScopeCap: async (session, actor) => {
     const cap = await projectSessionGrant.toolScopeCap(session, actor);
-    const approved = await threadAgentAuthority.extraScopes(session, actor);
-    // The legacy cap owns its old scopes; only the Thread policy can contribute
-    // its separate optional scope, and never if legacy admission failed closed.
-    return cap === null ? await threadAgentAuthority.scopeCap(session, actor)
-      : cap.length === 0 ? [] : [...cap, ...(botsV2Enabled && botsV2?.isBound(session.id) ? [BOT_TOOL_SCOPE] : []), ...approved];
+    if (cap?.length === 0) return [];
+    const threadCap = await threadAgentAuthority.scopeCap(session, actor);
+    if (cap === null) return threadCap;
+    // A cap only narrows an already-issued grant. Issuance separately uses extraScopes.
+    // Disabling creation must not invalidate a read-only scope signed before the change.
+    const threadScopes = ([THREAD_OPEN_TOOL_SCOPE, THREAD_OPEN_RECEIPT_TOOL_SCOPE] as const)
+      .filter(s => threadCap === null || threadCap.includes(s));
+    return [...cap, ...(botsV2Enabled && botsV2?.isBound(session.id) ? [BOT_TOOL_SCOPE] : []), ...threadScopes];
   },
   ...(botsV2Enabled ? { toolGuard: async (sessionId: string, tool: string) => (botsV2 ? botsV2.toolGuard(sessionId, tool) : null), askedByFooter: async (sessionId: string) => (botsV2 ? botsV2.askedByFooter(sessionId) : null) } : {}),
   // 懒转发：botsV2 在工具装配之后才建；每次调用时再取，后续阶段加的工具方法也自动跟上。

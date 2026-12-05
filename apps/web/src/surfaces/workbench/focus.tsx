@@ -1375,6 +1375,7 @@ export function FocusView({
       <div className="flex min-h-0 min-w-0 flex-1">
       <div className={`flex min-h-0 min-w-0 flex-1 flex-col ${tab === 'chat' || (splitAvailable && !expandedChanges) ? '' : 'hidden'}`}>
       {thread?.managed ? <ManagedThreadChat key={thread.threadId} thread={thread} /> : <>
+      {thread?.forkContext === 'portable' && <p className="border-b border-hair px-4 py-2 text-meta text-secondary"><span className="font-semibold text-primary">历史交接</span> · 历史以文本交接，不是运行时原生复制。</p>}
       <FindInSession open={findOpen && tab === 'chat'} onOpenChange={setFindOpen} scrollerRef={scroller} resetKey={session.id} />
 
       <div className="relative flex min-h-0 flex-1 flex-col">

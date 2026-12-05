@@ -52,7 +52,7 @@ for (const width of [1280, 390]) {
       });
       await page.goto('/#/threads/accepted-ui');
       await expect(page.getByText('你可以查看此对话，但没有发送权限。')).toBeVisible();
-      await expect(page.getByRole('button', { name: '发送', exact: true })).toBeDisabled();
+      await expect(page.getByRole('button', { name: '发送', exact: true })).toHaveCount(0);
       expect(sends).toBe(0);
       canSend = true;
       await page.reload();
@@ -100,6 +100,119 @@ for (const width of [1280, 390]) {
       await expect(page.getByRole('alert')).toContainText('仍未确认');
       expect(reads).toBe(1);
     });
+    test('超长和确定未受理均保留可编辑草稿，不自动重发', async ({ page }) => {
+      await loginByApi(page);
+      let sends = 0;
+      await page.route('**/api/threads/validation-ui', (route) => route.fulfill({ json: { thread: { state: 'empty', threadId: 'validation-ui', projectId: 'p', agentId: 'agent', model: 'model', canSend: true } } }));
+      await page.route('**/api/threads/validation-ui/first-turn', (route) => { sends++; return route.fulfill({ status: 413, json: {} }); });
+      await page.goto('/#/threads/validation-ui');
+      const input = page.getByRole('textbox', { name: '消息' });
+      await input.fill('x'.repeat(32001));
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await expect(page.getByText('消息超过 32000 字符，请缩短后再发送。')).toBeVisible();
+      expect(sends).toBe(0);
+      await input.fill('保留并修改');
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await expect(page.getByText('消息未受理，请检查内容或缩短后手动重试。')).toBeVisible();
+      await expect(input).toBeEditable();
+      await page.reload();
+      await expect(input).toHaveValue('保留并修改');
+      await expect(input).toBeEditable();
+      expect(sends).toBe(1);
+    });
+    test('首轮冲突先只读核对，另一端已发送时保留本地草稿', async ({ page }) => {
+      await loginByApi(page);
+      let opened = false, sends = 0, receiptReads = 0;
+      await page.route('**/api/threads/conflict-ui', (route) => route.fulfill({ json: { thread: opened ? { threadId: 'conflict-ui', projectId: 'p', sessionId: 'session', agentId: 'agent', model: 'model', canSend: true } : { state: 'empty', threadId: 'conflict-ui', projectId: 'p', agentId: 'agent', model: 'model', canSend: true } } }));
+      await page.route('**/api/threads/conflict-ui/first-turn', (route) => { sends++; opened = true; return route.fulfill({ status: 409, json: { error: { message: '首轮已被占用' } } }); });
+      await page.route('**/api/threads/conflict-ui/first-turn/receipts/*', (route) => { receiptReads++; return route.fulfill({ json: { receipt: null } }); });
+      await page.goto('/#/threads/conflict-ui');
+      await page.getByRole('textbox', { name: '消息' }).fill('另一条未发送的草稿');
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await expect(page.getByLabel('本设备保留的文字')).toHaveValue('另一条未发送的草稿');
+      expect(receiptReads).toBe(1); expect(sends).toBe(1);
+    });
+    test('冲突后仍为空时只读核对并恢复草稿，网络错误保持锁定', async ({ page }) => {
+      await loginByApi(page);
+      let sends = 0, receipts = 0, reads = 0;
+      await page.route('**/api/threads/reconcile-ui', (route) => { reads++; return route.fulfill({ json: { thread: { state: 'empty', threadId: 'reconcile-ui', projectId: 'p', agentId: 'agent', model: 'model', canSend: true } } }); });
+      await page.route('**/api/threads/reconcile-ui/first-turn', (route) => { sends++; return sends === 1 ? route.fulfill({ status: 409, json: { error: { message: '首轮已被占用或授权已变化' } } }) : route.abort(); });
+      await page.route('**/api/threads/reconcile-ui/first-turn/receipts/*', (route) => { receipts++; return route.fulfill({ json: { receipt: null } }); });
+      await page.goto('/#/threads/reconcile-ui');
+      const input = page.getByRole('textbox', { name: '消息' });
+      await input.fill('需要保留');
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await expect(page.getByText('首条消息未受理，请检查授权后手动发送。')).toBeVisible();
+      await expect(input).toBeEditable();
+      expect(receipts).toBe(1); expect(reads).toBe(2); expect(sends).toBe(1);
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await expect(page.getByRole('alert')).toContainText('未确认');
+      await expect(input).toBeDisabled();
+      expect(sends).toBe(2);
+    });
+    test('Agent 预留首条时仅允许历史授权，不展示输入或预留内容', async ({ page }) => {
+      await loginByApi(page);
+      let granted = false, gets = 0, posts = 0, sends = 0;
+      await page.route('**/api/threads/reserved-ui', (route) => route.fulfill({ json: { thread: { state: 'empty', threadId: 'reserved-ui', projectId: 'p', agentId: 'target', model: 'model', canSend: false, context: 'fork', pendingAgentFirst: true } } }));
+      await page.route('**/api/threads/reserved-ui/first-turn', (route) => { sends++; return route.abort(); });
+      await page.route('**/api/threads/reserved-ui/fork-consent', (route) => {
+        expect(route.request().headers()['x-hub-expected-account']).toBeTruthy();
+        if (route.request().method() === 'POST') {
+          posts++; expect(route.request().postDataJSON()).toEqual({ confirm: true }); expect(route.request().headers()['x-hub-csrf']).toBeTruthy(); granted = true;
+          return route.fulfill({ json: { approved: true } });
+        }
+        gets++; return route.fulfill({ json: { threadId: 'reserved-ui', source: { threadId: null, sessionId: 's', turn: 1, endedSeq: 2, agentId: 'a', model: 'm' }, target: { agentId: 'target', model: 'model' }, allowedByPolicy: true, consent: granted ? 'granted' : 'required', contextState: 'pending' } });
+      });
+      await page.goto('/#/threads/reserved-ui');
+      await expect(page.getByText('首条任务已由 Agent 预留，请等待原 Agent 明确继续。')).toBeVisible();
+      await page.getByRole('checkbox', { name: '我同意将上述历史发送给此目标 Agent。' }).check();
+      await page.getByRole('button', { name: '确认授权' }).click();
+      await expect(page.getByText('历史授权已确认，请等待原 Agent 明确继续。')).toBeVisible();
+      await expect(page.getByRole('textbox', { name: '消息' })).toHaveCount(0);
+      await expect(page.getByRole('button', { name: '发送', exact: true })).toHaveCount(0);
+      expect(gets).toBe(2); expect(posts).toBe(1); expect(sends).toBe(0);
+    });
+    test('只读或损坏的预留标记不触发历史授权读取', async ({ page }) => {
+      await loginByApi(page);
+      let marker: unknown = 'true', reads = 0;
+      await page.route('**/api/threads/bad-reserved-ui', (route) => route.fulfill({ json: { thread: { state: 'empty', threadId: 'bad-reserved-ui', projectId: 'p', agentId: 'target', model: 'model', canSend: false, context: 'fork', pendingAgentFirst: marker } } }));
+      await page.route('**/api/threads/bad-reserved-ui/fork-consent', (route) => { reads++; return route.abort(); });
+      await page.goto('/#/threads/bad-reserved-ui');
+      await expect(page.getByText('你可以查看此对话，但没有发送权限。')).toBeVisible();
+      await expect(page.getByRole('region', { name: '分叉历史授权' })).toHaveCount(0);
+      marker = undefined; await page.reload();
+      await expect(page.getByText('你可以查看此对话，但没有发送权限。')).toBeVisible();
+      await expect(page.getByRole('region', { name: '分叉历史授权' })).toHaveCount(0);
+      expect(reads).toBe(0);
+    });
+    test('确定未受理时不会移除另一标签页更新过的发送记录', async ({ page }) => {
+      await loginByApi(page);
+      await page.route('**/api/threads/other-tab-ui', (route) => route.fulfill({ json: { thread: { state: 'empty', threadId: 'other-tab-ui', projectId: 'p', agentId: 'agent', model: 'model', canSend: true } } }));
+      await page.route('**/api/threads/other-tab-ui/first-turn', async (route) => {
+        await page.evaluate(() => {
+          const key = Object.keys(localStorage).find((value) => value.startsWith('agent-hub.first-turn:') && value.endsWith(':other-tab-ui'))!;
+          localStorage.setItem(key, JSON.stringify({ messageId: 'other-tab', text: 'other draft' }));
+        });
+        await route.fulfill({ status: 400, json: {} });
+      });
+      await page.goto('/#/threads/other-tab-ui');
+      await page.getByRole('textbox', { name: '消息' }).fill('我的草稿');
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await expect(page.getByRole('alert')).toContainText('发送记录已变化');
+      expect(await page.evaluate(() => Object.values(localStorage).some((value) => value.includes('other-tab')))).toBe(true);
+    });
+    test('发送被拒后隐藏本设备文字且不自动重发', async ({ page }) => {
+      await loginByApi(page);
+      let sends = 0;
+      await page.route('**/api/threads/revoked-ui', (route) => route.fulfill({ json: { thread: { state: 'empty', threadId: 'revoked-ui', projectId: 'p', agentId: 'agent', model: 'model', canSend: true } } }));
+      await page.route('**/api/threads/revoked-ui/first-turn', (route) => { sends++; return route.fulfill({ status: 403, json: {} }); });
+      await page.goto('/#/threads/revoked-ui');
+      await page.getByRole('textbox', { name: '消息' }).fill('仅本人文字');
+      await page.getByRole('button', { name: '发送', exact: true }).click();
+      await expect(page.getByRole('alert')).toContainText('无法访问');
+      await expect(page.getByRole('textbox', { name: '消息' })).toHaveCount(0);
+      expect(sends).toBe(1);
+    });
     test('分叉历史必须明确授权，失败保留草稿并重读确认', async ({ page }) => {
       await loginByApi(page);
       let granted = false, failed = true, posts = 0, sends = 0;
@@ -111,7 +224,7 @@ for (const width of [1280, 390]) {
           posts++;
           expect(route.request().headers()['x-hub-csrf']).toBeTruthy();
           expect(route.request().postDataJSON()).toEqual({ confirm: true });
-          if (failed) return route.fulfill({ status: 403, json: {} });
+          if (failed) return route.fulfill({ status: 409, json: {} });
           granted = true;
           return route.fulfill({ json: { approved: true } });
         }

@@ -87,7 +87,7 @@ export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'ses
       const {binding:b,actor,version,expires}=r.value;
       const check=actor.user.id===b.accountId ? await launch.check(b) : null;
       if (version!==store.threadLaunch.version() || deps.now()>=expires) return err(changed());
-      return ok({thread:{threadId:b.threadId,projectId:b.projectId,sessionId:b.sessionId,agentId:b.agentId,model:b.model,canSend:!!check?.ok && check.value()}});
+      return ok({thread:{threadId:b.threadId,projectId:b.projectId,sessionId:b.sessionId,agentId:b.agentId,model:b.model,canSend:!!check?.ok && check.value(),...(records.hasPortableFork(threadId)?{forkContext:'portable' as const}:{})}});
     },
     async children(principal:Principal|null,threadId:string) {
       if(!validId(threadId))return err(invalid('线程 ID 不合法'));

@@ -159,7 +159,7 @@ function AppPage({ route, ...workbench }: WorkbenchPageProps) {
   return route?.page === 'admin' ? <AdminPage tab={route.tab} /> : <Workspace route={route} {...workbench} />;
 }
 
-export interface ThreadIdentity { threadId: string; projectId: string; sessionId: string; agentId: string; model: string; canSend: boolean; managed?: boolean; collaborative?: boolean; bindingId?: string }
+export interface ThreadIdentity { threadId: string; projectId: string; sessionId: string; agentId: string; model: string; canSend: boolean; managed?: boolean; collaborative?: boolean; bindingId?: string; forkContext?: 'portable' }
 function ThreadPage({ threadId, ...workbench }: Omit<WorkbenchPageProps, 'route'> & { threadId: string }) {
   const account = useAccount();
   // Keep the opened workspace/document host anchored while the server changes

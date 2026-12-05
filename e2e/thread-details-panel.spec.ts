@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type Locator, type Page } from '@playwright/test';
@@ -28,6 +29,37 @@ async function createSession(page: Page, baseURL: string, root: string) {
   const task = await post('/api/tasks', { projectId: project.id, title: '详情宿主' });
   const session = await post('/api/sessions/derive', { taskId: task.id, workerId, agentId: FAKE_AGENT_ID, model: '' });
   return { session, project, addSideChat: () => post('/api/sessions/derive', { taskId: task.id, agentId: FAKE_AGENT_ID, kind: 'side', parentSessionId: session.id }) };
+}
+
+async function createGroupSession(page: Page, baseURL: string, root: string) {
+  await loginByApi(page);
+  stopFakeWorker(); // Existing tests may have started it with a different groups root.
+  const workerId = await ensureFakeWorker(page, baseURL, FAKE_AGENT_ID, { env: { WORKER_GROUPS_DIR: join(root, 'groups') } });
+  const headers = { origin: baseURL, 'x-hub-csrf': (await page.context().cookies()).find(cookie => cookie.name === 'hub_csrf')!.value };
+  async function request<T>(path: string, data: object, method = 'POST'): Promise<T> {
+    const res = await page.request.fetch(path, { method, data, headers });
+    expect(res.ok(), `${path}: ${res.status()} ${await res.text()}`).toBe(true);
+    return res.json();
+  }
+  const projectRoot = join(root, 'project'); mkdirSync(projectRoot);
+  const project = await request<{ id: string }>('/api/projects', { name: '详情仓库撤权', workerId, rootPath: projectRoot });
+  const path = `/api/projects/${project.id}`;
+  const repos = ['gone', 'kept'].map(name => ({ name, url: `https://example.invalid/${name}.git`, defaultBranch: 'main' }));
+  const { repos: saved } = await request<{ repos: { id: string; name: string }[] }>(path, { repos }, 'PATCH');
+  await request(path, { primaryRepoId: saved.find(repo => repo.name === 'gone')!.id }, 'PATCH');
+  for (const { name, url } of repos) {
+    const repoRoot = join(root, name); mkdirSync(repoRoot);
+    const git = (...args: string[]) => execFileSync('git', ['-C', repoRoot, ...args], { stdio: 'ignore' });
+    git('init', '-q', '-b', 'main');
+    git('-c', 'user.email=e2e@example.invalid', '-c', 'user.name=e2e', 'commit', '-q', '--allow-empty', '-m', 'init');
+    git('remote', 'add', 'origin', url);
+    await request('/api/workspaces', { workerId, mode: 'link', path: repoRoot, repoUrl: url, branch: 'main', name, projectId: project.id });
+  }
+  const task = await request<{ id: string }>('/api/tasks', { projectId: project.id, title: '详情宿主' });
+  const group = await request<{ id: string; root: string; state: string; error?: string; members: { name: string; workspaceId: string }[] }>(`${path}/workspace-groups`, { taskId: task.id, workerId });
+  expect(group.state, group.error).toBe('ready');
+  const session = await request<{ id: string }>('/api/sessions/derive', { taskId: task.id, workerId, groupId: group.id, agentId: FAKE_AGENT_ID, model: '' });
+  return { project, session, group, workerId, gone: group.members.find(m => m.name === 'gone')!.workspaceId, kept: group.members.find(m => m.name === 'kept')!.workspaceId };
 }
 
 for (const width of [1600, 390]) {
@@ -249,6 +281,90 @@ for (const width of [1600, 390]) {
         releaseRepo();
         await expect(panel.getByText(/撤权前|迟到分支/)).toHaveCount(0);
       } finally { revoke(); releaseRepo(); rmSync(root, { recursive: true, force: true }); }
+    });
+    test('重新核权后单仓消失，退出其文件视图且其他仓库与迟到响应不受影响', async ({ page, baseURL }) => {
+      const root = mkdtempSync(join(tmpdir(), 'details-repo-removed-'));
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      try {
+        const { project, session, group, workerId, gone, kept } = await createGroupSession(page, baseURL!, root);
+        const subject = { kind: 'session', id: session.id };
+        let revalidating = false;
+        let delayed = false;
+        await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
+          const params = new URL(route.request().url()).searchParams;
+          if (params.get('section') === 'environment') return route.fulfill({ json: { subject, environment: { sessionId: session.id, projectId: project.id, root: group.root, workerId }, repoTargets: [{ workspaceId: gone, name: '原仓库名称' }, { workspaceId: kept, name: '保留仓库' }] } });
+          if (params.get('section') === 'repo' && params.get('workspaceId') === gone) return route.fulfill({ json: { subject, repositories: revalidating ? [] : [{ workspaceId: gone, name: '原仓库名称', state: 'ready', branch: '旧分支' }] } });
+          if (params.get('section') === 'repo' && params.get('workspaceId') === kept) {
+            if (revalidating) { delayed = true; await gate; }
+            return route.fulfill({ json: { subject, repositories: [{ workspaceId: kept, name: '保留仓库', state: 'ready', branch: revalidating ? '新分支' : '保留分支' }] } }).catch(() => {});
+          }
+          return route.fulfill({ json: { subject } });
+        });
+        await page.goto(`/#/p/${project.id}/focus/${session.id}`);
+        const panel = await openThreadDetails(page);
+        const git = panel.getByRole('region', { name: '仓库与 Git' });
+        await expect(git.getByText('旧分支')).toBeVisible();
+        await expect(git.getByText('保留分支')).toBeVisible();
+        await git.getByRole('button', { name: '查看改动' }).first().click();
+        await expect(panel.getByRole('button', { name: '返回详情' })).toBeVisible();
+        revalidating = true;
+        await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+        await expect.poll(() => delayed).toBe(true);
+        await expect(panel.getByText('仓库已不可用', { exact: true })).toBeVisible();
+        await expect(panel.getByText('仓库已不可用，已返回对话详情。')).toBeFocused();
+        await expect(panel.getByRole('button', { name: '返回详情' })).toHaveCount(0);
+        await expect(panel.getByText(/原仓库名称|旧分支/)).toHaveCount(0);
+        await expect(git.getByText('保留分支')).toBeVisible();
+        await expect(panel.getByText('当前对话详情不可用，请重新确认访问权限。')).toHaveCount(0);
+        release();
+        await expect(git.getByText('新分支')).toBeVisible();
+        await expect(panel.getByText(/原仓库名称|旧分支/)).toHaveCount(0);
+        expect(await git.getByRole('button', { name: '查看改动' }).count()).toBe(1);
+      } finally { release(); stopFakeWorker(); rmSync(root, { recursive: true, force: true }); }
+    });
+    test('仓库从授权目标中移除后，其迟到的仓库响应不能恢复文件视图', async ({ page, baseURL }) => {
+      const root = mkdtempSync(join(tmpdir(), 'details-repo-late-'));
+      let releaseRepo!: () => void, releaseEnvironment!: () => void;
+      const repoGate = new Promise<void>(resolve => { releaseRepo = resolve; });
+      const environmentGate = new Promise<void>(resolve => { releaseEnvironment = resolve; });
+      try {
+        const { project, session, group, workerId, gone, kept } = await createGroupSession(page, baseURL!, root);
+        const subject = { kind: 'session', id: session.id };
+        let revalidating = false, repoStarted = false, repoReturned = false;
+        await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
+          const params = new URL(route.request().url()).searchParams;
+          if (params.get('section') === 'environment') {
+            if (revalidating) await environmentGate;
+            return route.fulfill({ json: { subject, environment: { sessionId: session.id, projectId: project.id, root: group.root, workerId },
+              repoTargets: [...(revalidating ? [] : [{ workspaceId: gone, name: '旧仓库目标' }]), { workspaceId: kept, name: '仍可见仓库' }] } }).catch(() => {});
+          }
+          if (params.get('section') === 'repo' && params.get('workspaceId') === gone) {
+            if (revalidating) { repoStarted = true; await repoGate; repoReturned = true; }
+            return route.fulfill({ json: { subject, repositories: [{ workspaceId: gone, name: '旧仓库目标', state: 'ready', branch: revalidating ? '迟到的分支' : '旧分支' }] } }).catch(() => {});
+          }
+          if (params.get('section') === 'repo' && params.get('workspaceId') === kept) return route.fulfill({ json: { subject, repositories: [{ workspaceId: kept, name: '仍可见仓库', state: 'ready', branch: '可见分支' }] } });
+          return route.fulfill({ json: { subject } });
+        });
+        await page.goto(`/#/p/${project.id}/focus/${session.id}`);
+        const panel = await openThreadDetails(page);
+        const git = panel.getByRole('region', { name: '仓库与 Git' });
+        await expect(git.getByText('旧分支')).toBeVisible();
+        await git.getByRole('heading', { name: '旧仓库目标' }).locator('..').getByRole('button', { name: '查看改动' }).click();
+        await expect(panel.getByRole('button', { name: '返回详情' })).toBeVisible();
+        revalidating = true;
+        await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+        await expect.poll(() => repoStarted).toBe(true);
+        releaseEnvironment();
+        await expect(git.getByText('可见分支')).toBeVisible();
+        await expect(panel.getByText('仓库已不可用，已返回对话详情。')).toBeFocused();
+        await expect(panel.getByRole('button', { name: '返回详情' })).toHaveCount(0);
+        await expect(panel.getByText(/旧仓库目标|旧分支/)).toHaveCount(0);
+        releaseRepo();
+        await expect.poll(() => repoReturned).toBe(true);
+        await expect(panel.getByText(/旧仓库目标|旧分支|迟到的分支/)).toHaveCount(0);
+        await expect(git.getByText('可见分支')).toBeVisible();
+      } finally { releaseEnvironment(); releaseRepo(); stopFakeWorker(); rmSync(root, { recursive: true, force: true }); }
     });
   });
 }

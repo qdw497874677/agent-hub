@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { err, forbidden, invalid, notFound, THREAD_OPEN_TOOL_SCOPE, type DomainError, type Principal, type Result, type ToolContext, type ToolDescriptor, type ToolProvider } from '@agent-hub/domain';
+import { err, forbidden, invalid, notFound, THREAD_OPEN_TOOL_SCOPE, THREAD_OPEN_RECEIPT_TOOL_SCOPE, type DomainError, type Principal, type Result, type ToolContext, type ToolDescriptor, type ToolProvider } from '@agent-hub/domain';
 
 export interface ThreadToolActor {
   readonly kind: 'agent';
@@ -29,6 +29,7 @@ export interface ThreadToolDeps {
   readonly receiptActorFor: (ctx: ToolContext, requestKey: string) => Promise<ThreadToolActor | null>;
   readonly open: (actor: ThreadToolActor, input: ThreadToolOpenInput) => Promise<Result<unknown, DomainError>>;
   readonly receipt: (actor: ThreadToolActor, requestKey: string, source: ThreadToolSource) => Promise<Result<unknown, DomainError>>;
+  readonly continueFirst: (actor: ThreadToolActor, requestKey: string, source: ThreadToolSource) => Promise<Result<unknown, DomainError>>;
 }
 
 const idSchema = { type: 'string', minLength: 1, maxLength: 128 };
@@ -41,21 +42,25 @@ const tools: readonly ToolDescriptor[] = [
       firstTurn: { oneOf: [{ type: 'object', required: ['kind'], properties: { kind: { const: 'none' } }, additionalProperties: false }, { type: 'object', required: ['kind', 'text'], properties: { kind: { const: 'send' }, text: { type: 'string', minLength: 1, maxLength: 32000 } }, additionalProperties: false }] },
       target: { type: 'object', properties: { agentId: idSchema, model: { type: 'string', minLength: 1, maxLength: 512 } }, required: ['agentId'], additionalProperties: false }, title: { type: 'string', minLength: 1, maxLength: 200 }
     } } },
-  { name: 'thread.open_receipt', version: 1, scope: THREAD_OPEN_TOOL_SCOPE, omitAuditPayload: true,
+  { name: 'thread.open_receipt', version: 1, scope: THREAD_OPEN_RECEIPT_TOOL_SCOPE, omitAuditPayload: true,
     description: 'Read the receipt for an earlier open request from this execution; this never starts or retries work.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['requestKey'], properties: { requestKey: idSchema } } },
+  { name: 'thread.continue_first', version: 1, scope: THREAD_OPEN_TOOL_SCOPE, omitAuditPayload: true,
+    description: 'Explicitly continue the first turn of an earlier request from this current execution.',
     inputSchema: { type: 'object', additionalProperties: false, required: ['requestKey'], properties: { requestKey: idSchema } } }
 ];
 
 export function createThreadToolProvider(deps: ThreadToolDeps): ToolProvider {
   return { id: 'thread-open', tools: () => tools, async call(name, raw, ctx) {
-    if (name !== 'thread.open' && name !== 'thread.open_receipt') return err(notFound('未知工具'));
+    if (name !== 'thread.open' && name !== 'thread.open_receipt' && name !== 'thread.continue_first') return err(notFound('未知工具'));
     const parsed = name === 'thread.open' ? input.safeParse(raw) : receiptInput.safeParse(raw);
     if (!parsed.success) return err(invalid('Thread 工具参数不合法'));
-    const actor = name === 'thread.open' ? await deps.actorFor(ctx) : await deps.receiptActorFor(ctx, parsed.data.requestKey);
+    const actor = name === 'thread.open_receipt' ? await deps.receiptActorFor(ctx, parsed.data.requestKey) : await deps.actorFor(ctx);
     if (!actor || actor.kind !== 'agent' || actor.grantId !== ctx.grant.id || actor.sourceSessionId !== ctx.grant.sessionId || !ctx.grant.actor || ctx.grant.actor.via !== 'web' || ctx.grant.actor.userId !== actor.principal.user.id)
       return err(forbidden('无法证明当前执行的授权'));
     const source: ThreadToolSource = { kind: 'session', id: actor.sourceSessionId };
     if (name === 'thread.open') return deps.open(actor, { ...(parsed.data as z.infer<typeof input>), source });
+    if (name === 'thread.continue_first') return deps.continueFirst(actor, parsed.data.requestKey, source);
     return deps.receipt(actor, parsed.data.requestKey, source);
   } };
 }

@@ -75,7 +75,8 @@ export function createThreadOpenSourcePolicies(deps:Deps,store:SqliteStore,launc
     const placement=matchesSource?await launch.placement(actor,{projectId:record.projectId,workspaceId:record.workspaceId,workerId:record.workerId,agentId:record.agentId,model:record.model,options:{},text:'',attachmentIds:[]}):null;
     const valid=fence(version,actor);
     if(!valid() || !sources.turns.isEmpty(threadId))return err(denied());
-    return ok({thread:{threadId,projectId:record.projectId,state:'empty' as const,agentId:record.agentId,model:record.model,canSend:!!placement?.ok && !!source?.fence() && placement.value.root===record.root,...(record.contextKind==='fork'?{context:'fork' as const}:{}),...(record.title===undefined?{}:{title:record.title})}});
+    const pending=store.threadLaunch.open.pendingFirst(threadId),hasPending=store.threadLaunch.open.hasPending(threadId);
+    return ok({thread:{threadId,projectId:record.projectId,state:'empty' as const,agentId:record.agentId,model:record.model,canSend:!hasPending && !!placement?.ok && !!source?.fence() && placement.value.root===record.root,...(pending?{pendingAgentFirst:true as const}:{}),...(record.contextKind==='fork'?{context:'fork' as const}:{}),...(record.title===undefined?{}:{title:record.title})}});
   }
   return {resolveSource,authorizeTargetRead:(actor:ThreadOpenActor,t:{threadId:string;projectId:string})=>target(actor,t,false),authorizeFirstTurn:(actor:ThreadOpenActor,t:{threadId:string;projectId:string})=>target(actor,t,true),getEmpty};
 }

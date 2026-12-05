@@ -69,6 +69,15 @@ test('real source and target authority, empty projection and local fences',async
   assert.ok(await policies.authorizeFirstTurn(human,{threadId:'agent-empty',projectId:project.id}));
   assert.ok(await policies.authorizeFirstTurn(agent,{threadId:'agent-empty',projectId:project.id}));
   assert.equal(await policies.authorizeFirstTurn({...agent,grantId:'other'},{threadId:'agent-empty',projectId:project.id}),null);
+  const intent={messageId:'pending-key',text:'private pending text',author:{kind:'agent' as const,id:'alice',sourceSessionId:agent.sourceSessionId,sourceTurnId:agent.sourceTurnId,sourceDeliveryId:agent.sourceDeliveryId,grantId:agent.grantId}};
+  assert.equal(store.threadLaunch.open.createPending({...creation,source:{kind:'session',id:initial.sessionId},threadId:'pending',requestKey:intent.messageId,actorScope:agentScope,contextKind:'fork',commit:()=>true},intent).kind,'accepted');
+  const pending=value(await policies.getEmpty(alice,'pending')).thread;
+  assert.deepEqual(pending,{threadId:'pending',projectId:project.id,state:'empty',agentId:'fake',model:'m1',canSend:false,pendingAgentFirst:true,context:'fork',title:'hello'});
+  assert.equal((await policies.getEmpty(bob,'pending')).ok,false);
+  // Raw presence is not verified pending evidence and cannot become a normal send.
+  store.db.prepare('INSERT INTO thread_open_pending_first VALUES(?,?,?,?,?,?,?,?,?)').run('empty','bad','secret','alice',initial.sessionId,'turn','delivery','grant','bad-hash');
+  const corrupt=value(await policies.getEmpty(alice,'empty')).thread;
+  assert.equal(corrupt.canSend,false);assert.equal('pendingAgentFirst' in corrupt,false);
   await store.users.save({...alice.user,emailVerifiedAt:null});
   assert.equal(await policies.authorizeFirstTurn(human,{threadId:'empty',projectId:project.id}),null);
   assert.equal(value(await policies.getEmpty(alice,'empty')).thread.canSend,false);

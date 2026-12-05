@@ -8,6 +8,8 @@ import { createSqliteThreadOpen } from './thread-open.ts';
 import { createSqliteThreadTurns } from './thread-turns.ts';
 import { createSqliteThreadOrganization } from './thread-organization.ts';
 import { openSqliteStore } from './store.ts';
+import { createSqliteThreadForkRecords } from './thread-fork-records.ts';
+import { hasPortableFork } from './thread-fork-projection.ts';
 
 test('open first projection requires matching source, journal, delivery and author evidence',()=>{
   const db=new DatabaseSync(':memory:');
@@ -51,8 +53,23 @@ test('open first projection requires matching source, journal, delivery and auth
   assert.equal(openFirst(db,'t'),null); // Fresh history injection is not a fork.
   db.exec("UPDATE human_thread_open_records SET context_kind='fork'");
   assert.equal(openFirst(db,'t')?.text,'hello');
+  const forks=createSqliteThreadForkRecords(db);
+  const frozen={source:{projectId:'p',sessionId:'src',ownerId:'alice',workerId:'w',workspaceId:'ws',root:'/root',agentId:'a',model:'m'},boundary:{sessionId:'src',turn:1,promptSeq:1,endedSeq:2,deliveryId:'source-d',outcome:'done' as const}};
+  const target={threadId:'t',ownerId:'alice',projectId:'p',workerId:'w',workspaceId:'ws',agentId:'a',model:'m'};
+  assert.equal(forks.create(frozen,target,()=>true),true);
+  assert.equal(hasPortableFork(db,'t'),false); // pending is not claimed
+  assert.equal(forks.claimPortable(frozen,target,deliveryHash(forkText),()=>true),true);
+  assert.equal(hasPortableFork(db,'t'),true);
+  db.prepare('UPDATE human_thread_fork_context SET payload_hash=?').run(deliveryHash('wrong'));
+  assert.equal(hasPortableFork(db,'t'),false);
+  db.prepare('UPDATE human_thread_fork_context SET payload_hash=?').run(deliveryHash(forkText));
+  db.prepare('UPDATE human_thread_fork_context SET scope_hash=?').run('tampered');
+  assert.equal(hasPortableFork(db,'t'),false);
+  db.prepare('UPDATE human_thread_fork_context SET scope_hash=?').run(createHash('sha256').update(JSON.stringify(['p',null,null,'src','alice','w','ws','/root','a','m','src',1,1,2,'source-d','done','t','alice','p','w','ws','a','m'])).digest('hex'));
+  assert.equal(hasPortableFork(db,'t'),true);
   db.prepare('UPDATE message_delivery SET payload=?').run(JSON.stringify({text:forkText+'!',parts:[]}));
   assert.equal(openFirst(db,'t'),null);
+  assert.equal(hasPortableFork(db,'t'),false);
   db.prepare('UPDATE message_delivery SET payload=?').run(JSON.stringify({text:'hello',parts:[]}));
   db.prepare('UPDATE thread_open_first SET delivery_hash=?').run(deliveryHash('hello'));
   db.exec("UPDATE human_thread_open_records SET context_kind='fresh'");

@@ -15,7 +15,7 @@ import type { SessionId, TaskId } from './ids.ts';
  * artifact = 任务/会话的产出物（issue #216 P2）：列、按 id 读、登记外部引用；
  * files = 只读浏览会话工作空间（复用 WorkspaceFilesService 的路径与 workspace.files.read 校验）。
  */
-export type ToolScope = 'bot' | 'task:read' | 'task:log:write' | 'task:status:write' | 'agent:message' | 'memory' | 'context' | 'task:create' | 'connector' | 'git' | 'session:control' | 'workspace:delegate' | 'delegation:report' | 'project' | 'artifact' | 'files' | 'project:read' | 'project:task-write' | 'project:asset-write' | 'project:worktree-open' | 'project:message-send' | 'project:candidate-import' | 'project:repo-read' | 'thread:open';
+export type ToolScope = 'bot' | 'task:read' | 'task:log:write' | 'task:status:write' | 'agent:message' | 'memory' | 'context' | 'task:create' | 'connector' | 'git' | 'session:control' | 'workspace:delegate' | 'delegation:report' | 'project' | 'artifact' | 'files' | 'project:read' | 'project:task-write' | 'project:asset-write' | 'project:worktree-open' | 'project:message-send' | 'project:candidate-import' | 'project:repo-read' | 'thread:open' | 'thread:open-receipt';
 
 /**
  * 项目会话的显式授权对应的工具 scope：**故意不在默认授权里**，也不和旧工具共用。
@@ -46,8 +46,10 @@ export const PROJECT_SESSION_TOOL_SCOPES: readonly ToolScope[] = [
 export const WORKSPACE_REPORT_SCOPE = 'delegation:report' as const;
 /** Explicitly issued only after server-side thread execution authorization. */
 export const THREAD_OPEN_TOOL_SCOPE = 'thread:open' as const;
+/** Read only receipts belonging to the original grant and request. */
+export const THREAD_OPEN_RECEIPT_TOOL_SCOPE = 'thread:open-receipt' as const;
 
-export const TOOL_SCOPES: readonly ToolScope[] = ['bot', 'task:read', 'task:log:write', 'task:status:write', 'agent:message', 'memory', 'context', 'task:create', 'connector', 'git', 'session:control', 'workspace:delegate', WORKSPACE_REPORT_SCOPE, THREAD_OPEN_TOOL_SCOPE, 'project', 'artifact', 'files', ...PROJECT_SESSION_TOOL_SCOPES];
+export const TOOL_SCOPES: readonly ToolScope[] = ['bot', 'task:read', 'task:log:write', 'task:status:write', 'agent:message', 'memory', 'context', 'task:create', 'connector', 'git', 'session:control', 'workspace:delegate', WORKSPACE_REPORT_SCOPE, THREAD_OPEN_TOOL_SCOPE, THREAD_OPEN_RECEIPT_TOOL_SCOPE, 'project', 'artifact', 'files', ...PROJECT_SESSION_TOOL_SCOPES];
 
 /**
  * 派工提案的专用 scope：**故意不在默认授权里**。
@@ -75,6 +77,7 @@ export const RESTRICTED_CHILD_EXCLUDED_SCOPES: readonly ToolScope[] = [
   'project',
   'workspace:delegate',
   THREAD_OPEN_TOOL_SCOPE,
+  THREAD_OPEN_RECEIPT_TOOL_SCOPE,
   ...PROJECT_SESSION_TOOL_SCOPES
 ];
 

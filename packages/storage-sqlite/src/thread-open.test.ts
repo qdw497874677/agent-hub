@@ -49,6 +49,26 @@ test('late failure rolls back both the thread and explicit creation evidence', (
   db.close();
 });
 
+test('pending intent and frozen fork commit atomically and cannot be mutated',()=>{
+  const db=new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE human_threads(id TEXT PRIMARY KEY,account_id TEXT,project_id TEXT,created_at INTEGER);
+    CREATE TABLE human_thread_bindings(id TEXT,thread_id TEXT,session_id TEXT); CREATE TABLE sessions(id TEXT,status TEXT);
+    CREATE TABLE message_delivery(session_id TEXT,state TEXT); CREATE TABLE fork_evidence(thread_id TEXT);
+    INSERT INTO human_threads VALUES('root','a','p',0);`);
+  const s=createSqliteThreadOpen(db),author={kind:'agent' as const,id:'a',sourceSessionId:'s',sourceTurnId:'turn',sourceDeliveryId:'d',grantId:'g'};
+  const input={accountId:'a',actorScope:JSON.stringify(['agent','s','turn','d','g']),requestKey:'k',source:{kind:'session' as const,id:'s'},sourceSessionId:'s',sourceThreadId:'root',threadId:'t',projectId:'p',workspaceId:'ws',workerId:'w',root:'/w',agentId:'a',model:'m',position:'topLevel' as const,contextKind:'fork' as const,semanticHash:'hash',now:1,fence:()=>true,commit:()=>{db.prepare('INSERT INTO fork_evidence VALUES(?)').run('t');return true;}};
+  const intent={messageId:'k',text:'private task',author};
+  db.exec("CREATE TRIGGER reject_intent BEFORE INSERT ON thread_open_pending_first BEGIN SELECT RAISE(ABORT,'intent failure'); END");
+  assert.throws(()=>s.createPending(input,intent),/intent failure/);
+  for(const table of ['human_thread_open_records','thread_open_agent_quota','thread_open_pending_first','fork_evidence']) assert.equal(Number(db.prepare(`SELECT count(*) n FROM ${table}`).get()!.n),0);
+  assert.equal(Number(db.prepare("SELECT count(*) n FROM human_threads WHERE id='t'").get()!.n),0);
+  db.exec('DROP TRIGGER reject_intent');assert.equal(s.createPending(input,intent).kind,'accepted');
+  assert.deepEqual(s.pendingFirst('t'),intent);assert.throws(()=>db.exec("UPDATE thread_open_pending_first SET text='changed'"),/immutable pending first/);
+  assert.throws(()=>db.exec('DELETE FROM thread_open_pending_first'),/immutable pending first/);
+  assert.equal(s.createPending({...input,threadId:'another',commit:()=>{throw Error('unexpected replay commit');}},intent).kind,'replay');
+  db.close();
+});
+
 test('agent limits are atomic, replay-safe, scope-bound and fail closed',()=>{
   const db=new DatabaseSync(':memory:');
   db.exec(`PRAGMA foreign_keys=ON;

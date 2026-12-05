@@ -78,14 +78,16 @@ export function createThreadOpenForkBridge(store:Pick<SqliteStore,'db'|'sessions
       const fence=await authority(actor,f,t,false,'open'),p=policy(f,t);
       if(!fence||!creation.fence()||t.projectId!==f.source.projectId||t.workerId!==f.source.workerId||t.workspaceId!==f.source.workspaceId)return failure();
       const explicit=actor.kind==='human'&&sameRecipient(f,t);
-      if(!explicit&&options.text!==undefined)return consentRequired();
       if(!p)return failure();
+      if(!explicit&&actor.kind==='human'&&options.text!==undefined)return consentRequired();
       const preview=createThreadForkService<ThreadOpenActor,ThreadOpenSourceRef>({...common,
         resolve:async(a,r)=>(await resolve(a,r))?.source??null,resolveFrozen:async(a,s)=>(await resolve(a,refOf(a,s)))?.source??null,
         authorize:async()=>fence()&&creation.fence()&&policy(f,t)===p,attempt:async()=> 'none',
       });
-      const projection=options.text===undefined?null:await preview.prepare(actor,f,t,options.text);
-      if(options.text!==undefined&&projection?.kind!=='portable')return failure();
+      // Agent requests await separate human consent. Do not read or compose
+      // history until the persisted target is explicitly authorized.
+      const projection=options.text===undefined||!explicit?null:await preview.prepare(actor,f,t,options.text);
+      if(explicit&&options.text!==undefined&&projection?.kind!=='portable')return failure();
       const live=()=>fence()&&creation.fence()&&policy(f,t)===p&&base.revalidate(f);
       if(!live())return failure();
       let used=false;

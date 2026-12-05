@@ -64,13 +64,43 @@ test('agent may open pending but cannot authorize disclosure; human consent and 
   const policies={resolveSource:async()=>({projectId:'p',sessionId:'s',threadId:'source',workspaceId:'ws',workerId:'w',root:'/work',agentId:'a',model:'m',fence:()=>active}),attestAgent:async()=>ok(()=>active),authorizeFirstTurn:async()=>()=>active,authorizeTargetRead:async()=>()=>active,targetWindow:async()=>16000,historyPolicy:()=>null};
   const bridge=createThreadOpenForkBridge(store,{now:()=>100},policies);
   const c:ForkCreation={accountId:'u',actorScope:JSON.stringify(['agent','s','turn','d','grant']),requestKey:'k',source:{kind:'session',id:'s'},sourceSessionId:'s',sourceThreadId:'source',threadId:'target',projectId:'p',workspaceId:'ws',workerId:'w',root:'/work',agentId:'a',model:'m',position:'topLevel',contextKind:'fork',semanticHash:'h',now:1,fence:()=>active};
-  const rejected=await bridge.plan(agent,c.source,c,{text:'task'});assert.equal(rejected.ok,false);
+  const requested=await bridge.plan(agent,c.source,c,{text:'task'});assert.ok(requested.ok);if(requested.ok){assert.equal(requested.value.contextState,'pending');assert.equal(requested.value.deliveryText,undefined);}
   const pending=await bridge.plan(agent,c.source,c,{});assert.ok(pending.ok);if(!pending.ok)return;
   assert.equal(store.threadLaunch.open.createEmpty({...c,fence:pending.value.fence,commit:pending.value.commit}).kind,'accepted');
   const record=store.threadLaunch.open.byThread('target')!;
   assert.equal((await bridge.planFirst(agent,record,'task')).ok,false);assert.equal((await bridge.consent(agent,'target')).ok,false);
   assert.equal((await bridge.consent(actor,'target')).ok,true);const admitted=await bridge.planFirst(agent,record,'task');assert.ok(admitted.ok);
   active=false;if(admitted.ok)assert.equal(admitted.value.fence(),false);
+});
+
+test('agent fork and send remains pending without disclosure for either position until separate consent, with live revocation',async t=>{
+  const dir=mkdtempSync('/dev/shm/thread-fork-pending-'),store=openSqliteStore(join(dir,'test.db'));
+  t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  store.db.exec(`PRAGMA foreign_keys=OFF;
+    INSERT INTO sessions(id,task_id,agent_id,model,origin_kind,status,last_seq,turn,options,option_spec,worker_id,origin_project_id,created_at,updated_at,workspace_id,created_by) VALUES('s',NULL,'a','m','fresh','done',2,1,'{}','[]','w','p',1,1,'ws','u');
+    INSERT INTO human_threads VALUES('source','u','p',1);
+    INSERT INTO human_thread_bindings VALUES('b','source','s','u','p','ws','w','/work','a','m','{}');
+    INSERT INTO journal(session_id,seq,type,payload,at,turn) VALUES('s',1,'prompt','{"kind":"prompt","text":"sensitive prior","promptActor":"account","author":{"id":"u","name":"U"}}',1,1),('s',2,'ended','{"kind":"ended","deliveryId":"d","outcome":"done"}',2,1);
+    INSERT INTO message_delivery(id,session_id,seq,kind,payload,state,attempt,next_at,created_at,updated_at) VALUES('d','s',1,'prompt','{"text":"sensitive prior","parts":[]}','delivered',1,0,1,1);`);
+  let reads=0,rule='v1';const history=store.agentHandoffs.historyFor;
+  const bridgeStore={...store,agentHandoffs:{...store.agentHandoffs,historyFor:(...args:Parameters<typeof history>)=>{reads++;return history(...args);}}};
+  const agent:ThreadOpenActor={kind:'agent',principal,sourceSessionId:'s',sourceTurnId:'turn',sourceDeliveryId:'d',grantId:'grant'};
+  const policies={resolveSource:async()=>({projectId:'p',sessionId:'s',threadId:'source',workspaceId:'ws',workerId:'w',root:'/work',agentId:'a',model:'m',fence:()=>true}),attestAgent:async()=>ok(()=>true),authorizeFirstTurn:async()=>()=>true,authorizeTargetRead:async()=>()=>true,targetWindow:async()=>16000,historyPolicy:()=>rule||null};
+  const bridge=createThreadOpenForkBridge(bridgeStore,{now:()=>100},policies);
+  for(const position of ['topLevel','child'] as const){
+    const threadId=`target-${position}`;
+    const creation:ForkCreation={accountId:'u',actorScope:JSON.stringify(['agent','s','turn','d','grant']),requestKey:threadId,source:{kind:'session',id:'s'},sourceSessionId:'s',sourceThreadId:'source',threadId,projectId:'p',workspaceId:'ws',workerId:'w',root:'/work',agentId:'other',model:'m2',position,contextKind:'fork',semanticHash:threadId,now:1,fence:()=>true};
+    rule='';assert.equal((await bridge.plan(agent,creation.source,creation,{text:'task'})).ok,false);rule='v1';
+    const before=reads,planned=await bridge.plan(agent,creation.source,creation,{text:'task'});assert.ok(planned.ok);if(!planned.ok)continue;
+    assert.equal(planned.value.contextState,'pending');assert.equal(planned.value.deliveryText,undefined);assert.equal(reads,before);
+    assert.equal(store.threadLaunch.open.createEmpty({...creation,fence:planned.value.fence,commit:planned.value.commit}).kind,'accepted');
+    const record=store.threadLaunch.open.byThread(threadId)!;assert.equal((await bridge.planFirst(agent,record,'task')).ok,false);assert.equal(reads,before);
+    assert.equal((await bridge.consent(agent,threadId)).ok,false);assert.equal((await bridge.consent(actor,threadId)).ok,true);
+    const ready=await bridge.planFirst(agent,record,'task');assert.ok(ready.ok);if(!ready.ok)continue;
+    assert.match(ready.value.deliveryText!,/sensitive prior/);assert.match(ready.value.deliveryText!,/task/);assert.equal(ready.value.fence(),true);
+    store.db.prepare('UPDATE human_thread_fork_consent SET revoked_at=? WHERE thread_id=?').run(100,threadId);
+    assert.equal(ready.value.fence(),false);assert.equal((await bridge.planFirst(agent,record,'task')).ok,false);
+  }
 });
 
 test('agent pending fork accepts consenting owner human first turn and guards human provenance across restart and expiry',async t=>{

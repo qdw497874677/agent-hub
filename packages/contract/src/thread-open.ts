@@ -17,6 +17,8 @@ export interface OpenThreadReceipt {
   threadId: string;
   position: OpenThreadPosition;
   contextState: OpenThreadContextState;
+  /** A task was reserved by its Agent. Consent is not a dispatch receipt. */
+  firstTurnPending?: 'consent';
   /** Admission only. This receipt cannot establish that the agent has run. */
   firstTurn?: { turnId: string; deliveryId: string; state: 'accepted' };
 }
@@ -26,4 +28,6 @@ export interface EmptyThreadDto {
   agentId: string; model: string; canSend: boolean; title?: string;
   /** Only provided for a proven explicit fork; not evidence of execution or consent. */
   context?: 'fork';
+  /** The caller may review consent but cannot replace this reserved task. */
+  pendingAgentFirst?: true;
 }

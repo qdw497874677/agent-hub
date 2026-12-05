@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { ThreadDetailsDto, ThreadDetailsInclude, ThreadDetailsRelation, ThreadDetailsRepo, ThreadDetailsSubject } from '@agent-hub/contract';
 import { formatRoute } from '../../shell/route.ts';
@@ -10,6 +10,7 @@ import { developmentServicesApi } from '../../shell/api/development-services.ts'
 import { useOpenWorkspaceResource, WorkspaceResourceContext } from '../../atoms/workspace-resource-context.ts';
 import { threadRequest } from './thread-draft-storage.ts';
 import { ThreadAutomationSection, ThreadScriptSection } from './thread-detail-actions.tsx';
+import { ThreadOpenRelations } from './thread-open-relations.tsx';
 
 const action = 'inline-flex min-h-11 items-center rounded-sm text-left text-sub text-link hover:underline focus-visible:outline-ring';
 const secondary = 'break-words text-meta text-secondary';
@@ -121,6 +122,8 @@ function BoundBody({ accountId, subject, sessionId, bindingId, knownTitle, onBro
   const [include, setInclude] = useState(() => readPrefs(prefKey));
   const [editingItems, setEditingItems] = useState(false);
   const [destination, setDestination] = useState<Destination | null>(null);
+  const [removedDestination, setRemovedDestination] = useState(false);
+  const removedNotice = useRef<HTMLParagraphElement>(null);
   const [revoked, setRevoked] = useState(false);
   const client = useQueryClient();
   const key = ['thread-details', accountId, subject.kind, subject.id, sessionId, bindingId];
@@ -155,6 +158,19 @@ function BoundBody({ accountId, subject, sessionId, bindingId, knownTitle, onBro
   const targets = environment.data?.repoTargets ?? summary.data?.repoTargets ?? [];
   const repos = useQueries({ queries: targets.map(target => ({ ...options, queryKey: [...key, 'repo', target.workspaceId],
     queryFn: ({ signal }: { signal: AbortSignal }) => read(new URLSearchParams({ section: 'repo', workspaceId: target.workspaceId }), signal), enabled })) });
+  // A successful scoped response without the target is an authoritative removal, not a loading state.
+  // Clear the destination too: otherwise it could silently reopen if that target later reappears.
+  const destinationRemoved = !!destination?.member && (
+    (environment.data?.repoTargets !== undefined && !environment.data.repoTargets.some(t => t.workspaceId === destination.member)) ||
+    repos.some((q, i) => targets[i]?.workspaceId === destination.member && q.data?.repositories !== undefined
+      && !q.data.repositories.some(r => r.workspaceId === destination.member))
+  );
+  useEffect(() => {
+    if (destinationRemoved) { setDestination(null); setRemovedDestination(true); }
+  }, [destinationRemoved]);
+  useEffect(() => {
+    if (removedDestination) removedNotice.current?.focus();
+  }, [removedDestination]);
   if (revoked) return <p role="status" className={`${secondary} py-3`}>当前对话详情不可用，请重新确认访问权限。</p>;
   if (summary.isError || !summary.data && !summary.isPending) return <p role="status" className={`${secondary} py-3`}>无法读取当前对话详情。 <button type="button" className={action} onClick={() => void summary.refetch()}>重试</button></p>;
   const d: Partial<DetailsData> = { ...summary.data, ...environment.data, ...services.data, ...extras.reduce<Partial<DetailsData>>((all, q) => ({ ...all, ...q.data }), {}),
@@ -162,16 +178,18 @@ function BoundBody({ accountId, subject, sessionId, bindingId, knownTitle, onBro
   const env = d.environment;
   const browse = (tab: FilesTab, repo?: ThreadDetailsRepo) => {
     if (!env) return;
+    setRemovedDestination(false);
     // Passing the explicit workspace ID even for a single repo is valid: Files ignores member for single-repo Sessions.
     const target = { sessionId: env.sessionId, workspaceId: repo?.workspaceId ?? env.workspaceId ?? null, member: repo?.workspaceId ?? null, tab };
     if (!onBrowse?.(target)) setDestination(target);
   };
-  if (destination && env?.sessionId === destination.sessionId && (!destination.member || d.repositories?.some(r => r.workspaceId === destination.member))) {
+  if (destination && !destinationRemoved && env?.sessionId === destination.sessionId && (!destination.member || d.repositories?.some(r => r.workspaceId === destination.member))) {
     return <div><button type="button" className={action} onClick={() => setDestination(null)}>← 返回详情</button><div className="flex h-[50dvh] min-h-48 flex-col">
       <BoundFiles key={JSON.stringify([destination, env.root, env.workspaceId, env.workerId])} target={destination} environment={env}/>
     </div></div>;
   }
   return <>
+    {removedDestination && <p ref={removedNotice} tabIndex={-1} role="status" className={`${secondary} py-3 focus-visible:outline-ring`}>仓库已不可用，已返回对话详情。</p>}
     {knownTitle && <Group title="当前对话"><p className="break-words text-sub text-primary">{knownTitle}</p></Group>}
     {summary.isPending && <p role="status" className={`${secondary} py-3`}>正在读取对话信息…</p>}
     {enabled && environment.isPending && <Group title="工作环境"><p role="status" className={secondary}>正在读取…</p></Group>}
@@ -187,6 +205,7 @@ function BoundBody({ accountId, subject, sessionId, bindingId, knownTitle, onBro
       {targets.length > 1 && <p className={secondary}>浏览其他仓库不会切换当前执行目录。</p>}
       {targets.map((target, i) => {
         const q = repos[i], repo = q?.data?.repositories?.find(r => r.workspaceId === target.workspaceId);
+        if (q?.data?.repositories && !repo) return <p key={target.workspaceId} role="status" className={`${secondary} pt-2`}>仓库已不可用</p>;
         return repo ? <Repo key={target.workspaceId} repo={repo} browse={tab => browse(tab, repo)} retry={() => void q?.refetch()} /> : <div key={target.workspaceId} className="pt-2"><h4 className="break-all text-sub font-medium">{target.name}</h4>
           {q?.isError ? <p className={secondary}>读取失败。 <button type="button" className={action} onClick={() => void q.refetch()}>重试</button></p> : <p role="status" className={secondary}>正在读取…</p>}</div>;
       })}
@@ -198,6 +217,7 @@ function BoundBody({ accountId, subject, sessionId, bindingId, knownTitle, onBro
     {env && onServices && <button type="button" className={action} onClick={onServices}>打开开发服务工作台</button>}
     {d.automationThreadId && <ThreadAutomationSection threadId={d.automationThreadId} accountId={accountId}/>}
     {d.relations && <Relations rows={d.relations}/>}
+    {enabled && subject.kind === 'thread' && <ThreadOpenRelations accountId={accountId} threadId={subject.id}/>}
     {include.includes('tasks') && !!d.tasks?.length && <Group title="任务">{d.tasks.map((t, i) => <p key={i} className={secondary}>{t.label} · {states[t.status] ?? t.status}</p>)}</Group>}
     {include.includes('limits') && !!d.limits?.length && <Group title="用量限制">{d.limits.map((l, i) => <p key={i} className={secondary}>{l.label}：剩余 {l.remaining}{l.total !== undefined && ` / ${l.total}`}{l.resetsAt !== undefined && ` · ${localTime(l.resetsAt)} 重置`}</p>)}</Group>}
     {include.includes('context') && d.context && <Group title="上下文"><p className={secondary}>{d.context.usedTokens !== null && `已使用 ${d.context.usedTokens.toLocaleString()} · `}窗口 {d.context.windowTokens.toLocaleString()} tokens</p></Group>}

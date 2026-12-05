@@ -1,4 +1,4 @@
-import { err, forbidden, ok, THREAD_OPEN_TOOL_SCOPE, TOOL_SCOPES, type DomainError, type GrantActor, type Principal, type Result, type Session, type ToolContext, type ToolScope } from '@agent-hub/domain';
+import { err, forbidden, ok, THREAD_OPEN_TOOL_SCOPE, THREAD_OPEN_RECEIPT_TOOL_SCOPE, TOOL_SCOPES, type DomainError, type GrantActor, type Principal, type Result, type Session, type ToolContext, type ToolScope } from '@agent-hub/domain';
 import type { createThreadOpenAgentEvidence } from '@agent-hub/storage-sqlite';
 import type { ThreadOpenActor, ThreadOpenSource } from './thread-open.ts';
 
@@ -22,9 +22,9 @@ export function createThreadOpenAgentAuthority(deps:{
 }) {
   const deny=()=>err(forbidden('无法证明当前执行的授权'));
   const enabled=(id:string)=>deps.policy.getGlobal()&&deps.policy.getPersonal(id)==='inherit';
-  const validGrant=(id:string,sessionId:string,accountId:string,workerId:string,ctx?:ToolContext)=>{
+  const validGrant=(id:string,sessionId:string,accountId:string,workerId:string,scope:ToolScope,ctx?:ToolContext)=>{
     const g=deps.evidence.grant(id);
-    return !!g && g.sessionId===sessionId && g.workerId===workerId && g.taskId==='' && g.revokedAt===null && g.expiresAt>deps.now() && Array.isArray(g.scopes) && g.scopes.includes(THREAD_OPEN_TOOL_SCOPE) && g.actor?.via==='web' && g.actor.userId===accountId && (!ctx || (ctx.grant.id===g.id && ctx.grant.sessionId===g.sessionId && ctx.grant.workerId===g.workerId && ctx.grant.taskId===null && ctx.grant.tokenHash===g.tokenHash && ctx.grant.scopes.includes(THREAD_OPEN_TOOL_SCOPE) && ctx.grant.actor?.via==='web' && ctx.grant.actor.userId===accountId));
+    return !!g && g.sessionId===sessionId && g.workerId===workerId && g.taskId==='' && g.revokedAt===null && g.expiresAt>deps.now() && Array.isArray(g.scopes) && g.scopes.includes(scope) && g.actor?.via==='web' && g.actor.userId===accountId && (!ctx || (ctx.grant.id===g.id && ctx.grant.sessionId===g.sessionId && ctx.grant.workerId===g.workerId && ctx.grant.taskId===null && ctx.grant.tokenHash===g.tokenHash && ctx.grant.scopes.includes(scope) && ctx.grant.actor?.via==='web' && ctx.grant.actor.userId===accountId));
   };
   async function eligible(session:SessionRef,actor?:GrantActor) {
     if(session.taskId!==null || !actor || actor.via!=='web' || !actor.userId || !enabled(actor.userId))return false;
@@ -36,7 +36,8 @@ export function createThreadOpenAgentAuthority(deps:{
   }
   async function resolve(ctx:ToolContext,key?:string):Promise<Agent|null> {
     const version=deps.evidence.version(), b=deps.evidence.binding(String(ctx.grant.sessionId));
-    if(!b||!enabled(b.accountId)||!validGrant(ctx.grant.id,b.sessionId,b.accountId,b.workerId,ctx))return null;
+    const scope=key===undefined?THREAD_OPEN_TOOL_SCOPE:THREAD_OPEN_RECEIPT_TOOL_SCOPE;
+    if(!b||(key===undefined&&!enabled(b.accountId))||!validGrant(ctx.grant.id,b.sessionId,b.accountId,b.workerId,scope,ctx))return null;
     const live=key===undefined?deps.evidence.active(b.sessionId):null;
     const prior=key===undefined?null:deps.evidence.receipt(b.accountId,b.sessionId,ctx.grant.id,key);
     if(key===undefined && (!live||!deps.currentDispatch(live)))return null;
@@ -44,26 +45,27 @@ export function createThreadOpenAgentAuthority(deps:{
     const p=await deps.loadPrincipal(b.accountId);
     if(!p||p.via||p.user.id!==b.accountId||p.user.disabledAt!==null||p.user.deletedAt!==null)return null;
     const allowed=await deps.checkBinding(b,live?.deliveryId);
-    if(!allowed.ok||!allowed.value()||deps.evidence.version()!==version||!enabled(b.accountId)||!validGrant(ctx.grant.id,b.sessionId,b.accountId,b.workerId,ctx)||(live&&!deps.currentDispatch(live)))return null;
+    if(!allowed.ok||!allowed.value()||deps.evidence.version()!==version||(key===undefined&&!enabled(b.accountId))||!validGrant(ctx.grant.id,b.sessionId,b.accountId,b.workerId,scope,ctx)||(live&&!deps.currentDispatch(live)))return null;
     return {kind:'agent',principal:p,sourceSessionId:b.sessionId,sourceTurnId:(live??prior!).turnId,sourceDeliveryId:(live??prior!).deliveryId,grantId:ctx.grant.id};
   }
   async function attestAgent(actor:Agent,source:ThreadOpenSource,operation:'open'|'receipt'|'first-turn'|'dispatch'):Promise<Result<()=>boolean,DomainError>> {
     const version=deps.evidence.version(), b=deps.evidence.binding(actor.sourceSessionId);
-    if(!b||actor.principal.via||b.accountId!==actor.principal.user.id||!enabled(b.accountId)||!validGrant(actor.grantId,b.sessionId,b.accountId,b.workerId)||source.sessionId!==b.sessionId||source.threadId!==b.threadId||source.projectId!==b.projectId||source.workspaceId!==b.workspaceId||source.workerId!==b.workerId||source.root!==b.root||source.agentId!==b.agentId||source.model!==b.model)return deny();
+    const scope=operation==='receipt'?THREAD_OPEN_RECEIPT_TOOL_SCOPE:THREAD_OPEN_TOOL_SCOPE;
+    if(!b||actor.principal.via||b.accountId!==actor.principal.user.id||(operation!=='receipt'&&!enabled(b.accountId))||!validGrant(actor.grantId,b.sessionId,b.accountId,b.workerId,scope)||source.sessionId!==b.sessionId||source.threadId!==b.threadId||source.projectId!==b.projectId||source.workspaceId!==b.workspaceId||source.workerId!==b.workerId||source.root!==b.root||source.agentId!==b.agentId||source.model!==b.model)return deny();
     const live=operation==='receipt'?null:deps.evidence.active(b.sessionId);
     if(operation==='receipt'?!deps.evidence.hasReceipt(b.accountId,b.sessionId,actor.sourceTurnId,actor.sourceDeliveryId,actor.grantId):(!live||live.turnId!==actor.sourceTurnId||live.deliveryId!==actor.sourceDeliveryId||!deps.currentDispatch(live)))return deny();
     const p=await deps.loadPrincipal(b.accountId);
     if(!p||p.via||p.user.id!==b.accountId||p.user.disabledAt!==null||p.user.deletedAt!==null)return deny();
     const allowed=await deps.checkBinding(b,live?.deliveryId);
     if(!allowed.ok)return deny();
-    const fence=()=>deps.evidence.version()===version && enabled(b.accountId) && validGrant(actor.grantId,b.sessionId,b.accountId,b.workerId) && allowed.value() && source.fence() && (!live||deps.currentDispatch(live));
+    const fence=()=>deps.evidence.version()===version && (operation==='receipt'||enabled(b.accountId)) && validGrant(actor.grantId,b.sessionId,b.accountId,b.workerId,scope) && allowed.value() && source.fence() && (!live||deps.currentDispatch(live));
     return fence()?ok(fence):deny();
   }
   return {
     actorFor:(ctx:ToolContext)=>resolve(ctx),
     receiptActorFor:(ctx:ToolContext,key:string)=>resolve(ctx,key),
     attestAgent,
-    extraScopes:async(session:SessionRef,actor?:GrantActor):Promise<readonly ToolScope[]>=>await eligible(session,actor)?[THREAD_OPEN_TOOL_SCOPE]:[],
+    extraScopes:async(session:SessionRef,actor?:GrantActor):Promise<readonly ToolScope[]>=>await eligible(session,actor)?[THREAD_OPEN_TOOL_SCOPE,THREAD_OPEN_RECEIPT_TOOL_SCOPE]:[],
     scopeCap:async(session:SessionRef,actor?:GrantActor):Promise<readonly ToolScope[]|null>=>await eligible(session,actor)?null:TOOL_SCOPES.filter(s=>s!==THREAD_OPEN_TOOL_SCOPE)
   };
 }

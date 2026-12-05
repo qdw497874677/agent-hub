@@ -1,6 +1,6 @@
 import type { Hono } from 'hono';
 import type { ThreadDetailsDto, ThreadDetailsInclude, ThreadDetailsSection, ThreadDetailsSubject } from '@agent-hub/contract';
-import { asSessionId, asTaskId, asWorkspaceId, authorizeProject, authorizeSession, groupSessionRoot, projectForSessionFiles, projectOfSessionOrigin, workerReader, type Deps, type GitWorkflowService, type Principal, type SessionId, type WorkerMetrics, type WorkspaceFilesService } from '@agent-hub/domain';
+import { asSessionId, asTaskId, asWorkspaceId, authorizeProject, authorizeSession, groupMemberRoot, groupSessionRoot, projectForSessionFiles, projectOfSessionOrigin, usableByProject, workerReader, type Deps, type GitWorkflowService, type Principal, type SessionId, type WorkerMetrics, type WorkspaceFilesService } from '@agent-hub/domain';
 import { createSqliteThreadDetailRelations, type LaunchBinding, type SqliteStore } from '@agent-hub/storage-sqlite';
 import type { PrincipalOf } from './auth.ts';
 import type { createDevelopmentServices } from './development-services.ts';
@@ -47,22 +47,40 @@ export function createThreadDetailsService(deps:Deps, store:SqliteStore, sources
   type Access = NonNullable<Awaited<ReturnType<typeof access>>>;
   // Worker reads may cross many journal writes. Pin only the resources and authority
   // used for this disclosure, not SQLite's process-wide total_changes().
-  async function scope({actor,binding,session,project,raw,shared}: Access, selectedWorkspace?:string) {
+  async function scope({actor,binding,session,project,raw,shared}: Access, selectedWorkspace?:string, coreOnly=false) {
     const base = [actor.user.id, actor.user.role, actor.user.clusterAdmin, actor.user.teamId, actor.customRole, actor.grants, shared, raw, binding];
     if (!raw) return JSON.stringify(base);
-    const group=session.groupId ? await deps.workspaceGroups.byId(session.groupId) : null;
+    const group=!coreOnly && session.groupId ? await deps.workspaceGroups.byId(session.groupId) : null;
     const selectedId=selectedWorkspace
       ? (group ? group.members.find(m=>m.workspaceId===selectedWorkspace)?.workspaceId : session.workspaceId===selectedWorkspace ? session.workspaceId : null)
       : null;
-    const spaceIds=selectedWorkspace ? (selectedId ? [selectedId] : []) : group?.members.map(m=>m.workspaceId) ?? (session.workspaceId ? [session.workspaceId] : []);
+    const spaceIds=coreOnly ? [] : selectedWorkspace ? (selectedId ? [selectedId] : []) : group?.members.map(m=>m.workspaceId) ?? (session.workspaceId ? [session.workspaceId] : []);
     const spaces=await Promise.all(spaceIds.map(async id=>{
       const w=await deps.workspaces.byId(id);
       return w && [id,w.projectId,w.teamId,w.workerId,w.groupId,w.state,w.ownerTaskId,w.path,w.kind,w.repoUrl,await deps.workspaces.linksOf(id)];
     }));
     return JSON.stringify([...base, await deps.access!.context(), project.id,project.teamId,project.createdBy,project.members,project.repos,
-      session.id,session.originProjectId,session.taskId,session.createdBy,session.workerId,session.workspaceId,session.agentId,session.agentSessionRef,
-      group && [group.id,group.workerId,group.root,group.layout,group.members,group.primaryWorkspaceId,group.primaryRepoId],spaces,
+      session.id,session.originProjectId,session.taskId,session.createdBy,session.workerId,session.workspaceId,session.groupId,session.agentId,session.agentSessionRef,
+      ...(coreOnly ? [] : [group && [group.id,group.workerId,group.root,group.layout,group.members,group.primaryWorkspaceId,group.primaryRepoId],spaces]),
       session.workerId ? await deps.access!.worker(session.workerId) : null]);
+  }
+  // A missing or undisclosable selected repository is indistinguishable from an
+  // arbitrary id. Binding inconsistency, however, invalidates the whole subject.
+  async function repoTarget({actor,binding,session,project,raw}:Access, workspaceId:string) {
+    if (binding && (binding.workspaceId!==session.workspaceId || binding.workerId!==session.workerId)) return {kind:'binding' as const};
+    if (!raw || !sources.files || !sources.git || !(await authorizeProject(deps.access!,actor,project,'workspace.files.read')).ok) return {kind:'empty' as const};
+    if (session.workerId && !await (await workerReader(deps.access!,actor))(session.workerId)) return {kind:'empty' as const};
+    if ((await projectForSessionFiles(deps,session))?.id!==project.id) return {kind:'empty' as const};
+    const group=session.groupId ? await deps.workspaceGroups.byId(session.groupId) : null;
+    if (session.groupId && (!group || group.projectId!==project.id || group.workerId!==session.workerId)) return {kind:'empty' as const};
+    if (group && binding && binding.root!==groupSessionRoot(group)) return {kind:'binding' as const};
+    const member=group?.members.find(m=>m.workspaceId===workspaceId);
+    if (group ? !member : session.workspaceId!==workspaceId) return {kind:'empty' as const};
+    const ws=await deps.workspaces.byId(asWorkspaceId(workspaceId));
+    if (!ws || ws.state==='removed' || ws.workerId!==session.workerId || !(await usableByProject(deps,ws,project.id))) return {kind:'empty' as const};
+    if (group && (ws.groupId!==group.id || ws.path!==groupMemberRoot(group,ws.id))) return {kind:'empty' as const};
+    if (!group && binding && binding.root!==ws.path) return {kind:'binding' as const};
+    return {kind:'visible' as const,ws,member,group};
   }
   return { async read(principal:Principal|null,subject:ThreadDetailsSubject,include:ReadonlySet<ThreadDetailsInclude>,section?:ThreadDetailsSection,workspaceId?:string):Promise<ThreadDetailsDto|null> {
     if (!principal || !deps.access) return null;
@@ -70,14 +88,28 @@ export function createThreadDetailsService(deps:Deps, store:SqliteStore, sources
     if (!seen) return null;
     const {actor,binding,session,project,raw} = seen;
     const result:ThreadDetailsDto = {subject,...(binding?{automationThreadId:binding.threadId}:{})};
-    const initial = await scope(seen,section==='repo'?workspaceId:undefined);
+    let repoWasVisible=false;
+    let initial = await scope(seen,section==='repo'?workspaceId:undefined);
+    const initialCore = section==='repo' ? await scope(seen,workspaceId,true) : null;
     const finish = async () => {
       // Cover concurrent revocation during this short local recheck only.
       // Never hold this fence across a filesystem scan or another Worker call.
       for (let pass=0; pass<2; pass++) {
         const version=store.threadLaunch.version();
         const current = await access(principal,subject);
-        if (!current || await scope(current,section==='repo'?workspaceId:undefined)!==initial) return null;
+        if (!current) return null;
+        const next=await scope(current,section==='repo'?workspaceId:undefined);
+        if (section==='repo' && (repoWasVisible || current.raw)) {
+          const target=await repoTarget(current,workspaceId!);
+          if (target.kind==='binding' || (repoWasVisible && target.kind==='empty' && next===initial)) return null;
+        }
+        if (next!==initial) {
+          if (section!=='repo' || await scope(current,workspaceId,true)!==initialCore || (await repoTarget(current,workspaceId!)).kind!=='empty') return null;
+          result.repositories=[];
+          repoWasVisible=false;
+          initial=next;
+          continue;
+        }
         // Relations can be in a different project. Original access does not cover it.
         for (const r of result.relations??[]) {
           const target=await deps.sessions.byId(asSessionId(r.sessionId));
@@ -91,7 +123,7 @@ export function createThreadDetailsService(deps:Deps, store:SqliteStore, sources
       }
       return null;
     };
-    if (!raw) return section==='repo' ? null : finish();
+    if (!raw) { if (section==='repo') result.repositories=[]; return finish(); }
     const ownBinding = store.threadLaunch.bySession(session.id);
     const sameThread = async (id:string) => !!ownBinding && store.threadLaunch.bySession(id)?.threadId===ownBinding.threadId;
     if (!section || section==='summary') {
@@ -111,18 +143,12 @@ export function createThreadDetailsService(deps:Deps, store:SqliteStore, sources
     }
     // No provider quota is inferred from token consumption.
     if (section==='repo') {
-      if (!sources.files || !sources.git || !(await authorizeProject(deps.access,actor,project,'workspace.files.read')).ok) return null;
-      if ((await projectForSessionFiles(deps,session))?.id!==project.id) return null;
-      const group=session.groupId ? await deps.workspaceGroups.byId(session.groupId) : null;
-      if (session.groupId && (!group || group.projectId!==project.id)) return null;
-      const member=group?.members.find(m=>m.workspaceId===workspaceId);
-      if (group ? !member : session.workspaceId!==workspaceId) return null;
-      const ws=await deps.workspaces.byId(asWorkspaceId(workspaceId!));
-      if (!ws || ws.state==='removed') return null;
-      const actual=group ? groupSessionRoot(group) : ws.path;
-      const worker=group ? group.workerId : ws.workerId;
-      if (binding && (binding.root!==actual || binding.workspaceId!==session.workspaceId || binding.workerId!==worker)) return null;
-      result.repositories=await projectThreadDetailsRepos({subject:actor,session,project,files:sources.files,git:sources.git,workspaces:deps.workspaces,
+      const target=await repoTarget(seen,workspaceId!);
+      if (target.kind==='binding') return null;
+      if (target.kind==='empty') { result.repositories=[]; return finish(); }
+      repoWasVisible=true;
+      const {ws,member,group}=target;
+      result.repositories=await projectThreadDetailsRepos({subject:actor,session,project,files:sources.files!,git:sources.git!,workspaces:deps.workspaces,
         selected:{member:member ? {workspaceId:member.workspaceId,name:member.name,state:member.state,...(member.repoId ? {repoId:member.repoId}:{})} : {workspaceId:ws.id,name:'',state:'ready'},grouped:!!group}});
       return finish();
     }

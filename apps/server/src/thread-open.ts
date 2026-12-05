@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { OpenThreadInput, OpenThreadReceipt, OpenThreadSource } from '@agent-hub/contract';
 import { asSessionId, conflict, err, forbidden, invalid, ok, type Deps, type DomainError, type Principal, type Result } from '@agent-hub/domain';
 import type { SqliteStore } from '@agent-hub/storage-sqlite';
 import type { ThreadLaunchService } from './thread-launch.ts';
@@ -15,7 +16,7 @@ export type ThreadOpenSource = {
   workerId:string; root:string; agentId:string; model:string; fence:()=>boolean;
 };
 
-export type ThreadOpenSourceRef = {kind:'thread'|'session';id:string};
+export type ThreadOpenSourceRef = OpenThreadSource;
 export type ThreadOpenPolicies = {
   resolveSource:(actor:ThreadOpenActor,source:ThreadOpenSourceRef)=>Promise<ThreadOpenSource|null>;
   attestAgent:(actor:Extract<ThreadOpenActor,{kind:'agent'}>,source:ThreadOpenSource,operation:'open'|'receipt'|'first-turn'|'dispatch')=>Promise<Result<()=>boolean,DomainError>>;
@@ -26,7 +27,7 @@ export type ThreadOpenPolicies = {
 type Records = SqliteStore['threadLaunch']['open'];
 type StoredRecord=NonNullable<ReturnType<Records['byThread']>>;
 type FirstAuthor=Parameters<Records['firstTurn']>[0]['author'];
-type OpenInput = {requestKey:string;source:ThreadOpenSourceRef;position:'topLevel'|'child';context:{kind:'fresh'}|{kind:'fork';turnId?:string};firstTurn:{kind:'none'}|{kind:'send';text:string};target?:{agentId:string;model?:string};title?:string};
+type OpenInput = OpenThreadInput;
 const validId=(s:string)=>/^[a-zA-Z0-9_.:-]{1,128}$/.test(s);
 const denied=()=>forbidden('无权访问来源或线程');
 const scope=(actor:ThreadOpenActor)=>actor.kind==='human'?'human':JSON.stringify(['agent',actor.sourceSessionId,actor.sourceTurnId,actor.sourceDeliveryId,actor.grantId]);
@@ -46,10 +47,13 @@ export function createThreadOpenService(records:Records,policies:ThreadOpenPolic
     }
     return value.fence()?value:null;
   }
-  function receipt(record:StoredRecord) {
+  function receipt(record:StoredRecord):OpenThreadReceipt|null {
     const first=records.first(record.threadId);
-    return {threadId:record.threadId,position:record.position,contextState:record.contextKind==='fork'?(fork?.contextState(record.threadId)??'unavailable' as const):'fresh' as const,...(first?{firstTurn:{turnId:first.turnId,deliveryId:first.deliveryId,state:'accepted' as const}}:{})};
+    const pending=records.pending(record.threadId);
+    if (records.hasPending(record.threadId) && (!pending || (!first && !records.pendingFirst(record.threadId)))) return null;
+    return {threadId:record.threadId,position:record.position,contextState:record.contextKind==='fork'?(fork?.contextState(record.threadId)??'unavailable' as const):'fresh' as const,...(first?{firstTurn:{turnId:first.turnId,deliveryId:first.deliveryId,state:'accepted' as const}}:pending?{firstTurnPending:'consent' as const}:{})};
   }
+  function receiptResult(record:StoredRecord) {const value=receipt(record);return value?ok({receipt:value}):err(conflict('首轮证据不完整'));}
   function author(actor:ThreadOpenActor):FirstAuthor { return actor.kind==='human'?{kind:'human',id:actor.principal.user.id}:{kind:'agent',id:actor.principal.user.id,sourceSessionId:actor.sourceSessionId,sourceTurnId:actor.sourceTurnId,sourceDeliveryId:actor.sourceDeliveryId,grantId:actor.grantId}; }
   function firstHash(messageId:string,text:string,a:FirstAuthor) {return createHash('sha256').update(JSON.stringify([messageId,text,a])).digest('hex');}
   async function prepare(actor:ThreadOpenActor,record:StoredRecord,messageId:string,text:string,fence:()=>boolean) {
@@ -60,7 +64,7 @@ export function createThreadOpenService(records:Records,policies:ThreadOpenPolic
     return ok({threadId:record.threadId,accountId:record.accountId,bindingId:`binding_${randomUUID()}`,session:result.value.session,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,messageId,text,author:author(actor),event,now:now(),fence});
   }
   function publish(r:ReturnType<Records['firstTurn']>) { if (r.kind==='accepted') stream.publish({sessionId:asSessionId(r.receipt.sessionId),seq:r.seq,event:r.event,status:r.status}); }
-  return {
+  const service = {
     async open(actor:ThreadOpenActor,input:OpenInput) {
       if (!validId(input.requestKey)||!validId(input.source.id)||(input.title!==undefined && input.title.length>200)) return err(invalid('创建参数不合法'));
       if (input.context.kind==='fork' && !fork) return err(conflict('该创建模式尚未启用'));
@@ -71,7 +75,7 @@ export function createThreadOpenService(records:Records,policies:ThreadOpenPolic
       if (prior) {
         const readable=await policies.authorizeTargetRead(actor,prior);
         if (!readable || !readable() || prior.projectId!==source.projectId || prior.sourceSessionId!==source.sessionId || prior.sourceThreadId!==(source.threadId??null) || !source.fence()) return err(denied());
-        return prior.semanticHash===hash?ok({receipt:receipt(prior)}):err(conflict('请求键已用于不同创建意图'));
+        return prior.semanticHash===hash?receiptResult(prior):err(conflict('请求键已用于不同创建意图'));
       }
       if (input.position==='child'&&!source.threadId) return err(conflict('来源没有可验证的父线程'));
       const agentId=input.target?.agentId??source.agentId;
@@ -84,17 +88,28 @@ export function createThreadOpenService(records:Records,policies:ThreadOpenPolic
       const plan=input.context.kind==='fork'?await fork!.plan(actor,input.source,creation,{...(input.context.turnId?{turnId:input.context.turnId}:{}),...(input.firstTurn.kind==='send'?{text:input.firstTurn.text}:{})}):null;
       if (plan && !plan.ok) return plan;
       const forkPlan=plan?.ok?plan.value:null;
+      if (forkPlan && forkPlan.contextState==='pending' && forkPlan.deliveryText!==undefined) return err(conflict('分叉计划不一致'));
       const fencedCreation={...creation,fence:()=>source.fence() && (!forkPlan || forkPlan.fence()),...(forkPlan?{commit:forkPlan.commit}:{})};
       if (input.firstTurn.kind==='send') {
         const write=await policies.authorizeFirstTurn(actor,creation);
-        if (!write) return err(denied());
+        if (!write || !write()) return err(denied());
+        if (forkPlan?.contextState==='pending') {
+          if (actor.kind!=='agent') return err(conflict('历史尚未获本人明确授权'));
+          const result=records.createPending({...fencedCreation,fence:()=>fencedCreation.fence()&&write()}, {messageId:input.requestKey,text:input.firstTurn.text,author:author(actor) as Extract<FirstAuthor,{kind:'agent'}>});
+          if (result.kind==='replay') {
+            const readable=await policies.authorizeTargetRead(actor,result.record);
+            if (!readable?.() || !source.fence() || result.record.projectId!==source.projectId || result.record.sourceSessionId!==source.sessionId || result.record.sourceThreadId!==(source.threadId??null)) return err(denied());
+          }
+          return result.kind==='accepted'||result.kind==='replay'?receiptResult(result.record):err(conflict('创建意图或授权已变化'));
+        }
+        if (forkPlan && (forkPlan.contextState!=='portable'||typeof forkPlan.deliveryText!=='string')) return err(conflict('分叉计划不完整'));
         const prepared=await prepare(actor,{...creation,createdAt:creation.now,parentThreadId:input.position==='child'?source.threadId??null:null},input.requestKey,input.firstTurn.text,()=>source.fence()&&write()&&(!forkPlan||forkPlan.fence()));
         if (!prepared.ok) return prepared;
         const admitted=records.createWithFirst(fencedCreation,{...prepared.value,...(forkPlan?.deliveryText?{deliveryText:forkPlan.deliveryText}:{})});
-        if (admitted.kind==='accepted' && 'event' in admitted) { publish(admitted); return ok({receipt:receipt(records.byThread(creation.threadId)!)}); }
+        if (admitted.kind==='accepted' && 'event' in admitted) { publish(admitted); return receiptResult(records.byThread(creation.threadId)!); }
         if (admitted.kind==='replay' && 'record' in admitted) {
           const readable=await policies.authorizeTargetRead(actor,admitted.record);
-          if (readable?.() && source.fence() && admitted.record.projectId===source.projectId && admitted.record.sourceSessionId===source.sessionId && admitted.record.sourceThreadId===(source.threadId??null)) return ok({receipt:receipt(admitted.record)});
+          if (readable?.() && source.fence() && admitted.record.projectId===source.projectId && admitted.record.sourceSessionId===source.sessionId && admitted.record.sourceThreadId===(source.threadId??null)) return receiptResult(admitted.record);
         }
         return err(conflict('创建意图或授权已变化'));
       }
@@ -103,7 +118,7 @@ export function createThreadOpenService(records:Records,policies:ThreadOpenPolic
         const prior=result.record, readable=await policies.authorizeTargetRead(actor,prior);
         if (!readable || !readable() || !source.fence() || prior.projectId!==source.projectId || prior.sourceSessionId!==source.sessionId || prior.sourceThreadId!==(source.threadId??null)) return err(denied());
       }
-      return result.kind==='accepted'||result.kind==='replay'?ok({receipt:receipt(result.record)}):err(conflict('创建意图或授权已变化'));
+      return result.kind==='accepted'||result.kind==='replay'?receiptResult(result.record):err(conflict('创建意图或授权已变化'));
     },
     async receipt(actor:ThreadOpenActor,requestKey:string,sourceRef:ThreadOpenSourceRef) {
       if (!validId(requestKey)||!validId(sourceRef.id)) return err(invalid('收据参数不合法'));
@@ -115,7 +130,7 @@ export function createThreadOpenService(records:Records,policies:ThreadOpenPolic
         if (!readable || !readable() || prior.projectId!==source.projectId || prior.sourceSessionId!==source.sessionId || prior.sourceThreadId!==(source.threadId??null)) return err(denied());
       }
       if (!source.fence()) return err(conflict('授权已变化'));
-      return ok({receipt:prior?receipt(prior):null});
+      return prior?receiptResult(prior):ok({receipt:null});
     },
     async consentFork(actor:ThreadOpenActor,threadId:string) {
       if (!validId(threadId)||!fork) return err(conflict('分叉上下文不可用'));
@@ -124,27 +139,17 @@ export function createThreadOpenService(records:Records,policies:ThreadOpenPolic
       return fork.consent(actor,threadId);
     },
     async firstTurn(actor:ThreadOpenActor,threadId:string,input:{messageId:string;text:string}) {
-      if (!validId(threadId)||!validId(input.messageId)||!input.text.trim()||input.text.length>32000) return err(invalid('首条消息不合法'));
-      const record=records.byThread(threadId); if (!record || record.accountId!==actor.principal.user.id) return err(denied());
-      const source=await sourceFor(actor,record.source,'first-turn');
-      const allowed=await policies.authorizeFirstTurn(actor,record);
-      if (!source || !allowed || source.projectId!==record.projectId || source.sessionId!==record.sourceSessionId || (source.threadId??null)!==record.sourceThreadId) return err(denied());
-      const fence=()=>source.fence()&&allowed();
-      const previous=records.first(threadId);
-      if (previous) {
-        const readable=await policies.authorizeTargetRead(actor,record);
-        if (!readable?.() || !fence()) return err(denied());
-        return previous.semanticHash===firstHash(input.messageId,input.text,author(actor))?ok({receipt:{threadId,turnId:previous.turnId,deliveryId:previous.deliveryId,state:'accepted' as const}}):err(conflict('首轮已被占用'));
-      }
-      if (record.contextKind==='fork'&&!fork) return err(conflict('分叉上下文不可用'));
-      const plan=record.contextKind==='fork'?await fork!.planFirst(actor,record,input.text):null;
-      if (plan&&!plan.ok) return plan;
-      const forkPlan=plan?.ok?plan.value:null;
-      const prepared=await prepare(actor,record,input.messageId,input.text,()=>fence()&&(!forkPlan||forkPlan.fence())); if (!prepared.ok) return prepared;
-      const admitted=records.firstTurn({...prepared.value,...(forkPlan?{deliveryText:forkPlan.deliveryText,commit:forkPlan.commit}:{})});
-      if (admitted.kind==='accepted') publish(admitted);
-      if (admitted.kind==='accepted'||admitted.kind==='replay') return ok({receipt:{threadId,turnId:admitted.receipt.turnId,deliveryId:admitted.receipt.deliveryId,state:'accepted' as const}});
-      return err(conflict('首轮已被占用或授权已变化'));
+      return admitFirst(actor,threadId,input);
+    },
+    async continueFirst(actor:ThreadOpenActor,requestKey:string,sourceRef:ThreadOpenSourceRef) {
+      if (actor.kind!=='agent' || !validId(requestKey) || !validId(sourceRef.id)) return err(denied());
+      const source=await sourceFor(actor,sourceRef,'first-turn'); if(!source) return err(denied());
+      const record=records.find(actor.principal.user.id,scope(actor),sourceRef,requestKey);
+      if (!record || record.projectId!==source.projectId || record.sourceSessionId!==source.sessionId || record.sourceThreadId!==(source.threadId??null)) return err(denied());
+      const readable=await policies.authorizeTargetRead(actor,record);
+      const intent=records.pending(record.threadId);
+      if (!readable?.() || !source.fence() || !intent || firstHash(intent.messageId,intent.text,intent.author)!==firstHash(requestKey,intent.text,author(actor))) return err(denied());
+      return admitFirst(actor,record.threadId,{messageId:intent.messageId,text:intent.text},'continue-reserved');
     },
     async firstTurnReceipt(actor:ThreadOpenActor,threadId:string,messageId:string) {
       if (!validId(threadId)||!validId(messageId)) return err(invalid('收据参数不合法'));
@@ -156,6 +161,45 @@ export function createThreadOpenService(records:Records,policies:ThreadOpenPolic
       return ok({receipt:first?.messageId===messageId?{threadId,turnId:first.turnId,deliveryId:first.deliveryId,state:'accepted' as const}:null});
     }
   };
+  async function admitFirst(actor:ThreadOpenActor,threadId:string,input:{messageId:string;text:string},mode:'user-input'|'continue-reserved'='user-input') {
+      if (!validId(threadId)||!validId(input.messageId)||!input.text.trim()||input.text.length>32000) return err(invalid('首条消息不合法'));
+      const record=records.byThread(threadId); if (!record || record.accountId!==actor.principal.user.id) return err(denied());
+      const source=await sourceFor(actor,record.source,'first-turn');
+      const allowed=await policies.authorizeFirstTurn(actor,record);
+      if (!source || !allowed || source.projectId!==record.projectId || source.sessionId!==record.sourceSessionId || (source.threadId??null)!==record.sourceThreadId) return err(denied());
+      const fence=()=>source.fence()&&allowed();
+      if (!fence()) return err(denied());
+      if (mode!=='continue-reserved' && records.hasPending(threadId)) return err(conflict('首轮已预留，必须显式继续原请求'));
+      const previous=records.first(threadId);
+      if (previous) {
+        const readable=await policies.authorizeTargetRead(actor,record);
+        if (!readable?.() || !fence()) return err(denied());
+        return previous.semanticHash===firstHash(input.messageId,input.text,author(actor))?ok({receipt:{threadId,turnId:previous.turnId,deliveryId:previous.deliveryId,state:'accepted' as const}}):err(conflict('首轮已被占用'));
+      }
+      if (record.contextKind==='fork'&&!fork) return err(conflict('分叉上下文不可用'));
+      const plan=record.contextKind==='fork'?await fork!.planFirst(actor,record,input.text):null;
+      if (plan&&!plan.ok) {
+        const raced=records.first(threadId);
+        if (raced && raced.semanticHash===firstHash(input.messageId,input.text,author(actor))) {
+          const readable=await policies.authorizeTargetRead(actor,record);
+          if (readable?.() && fence()) return ok({receipt:{threadId,turnId:raced.turnId,deliveryId:raced.deliveryId,state:'accepted' as const}});
+        }
+        return plan;
+      }
+      const forkPlan=plan?.ok?plan.value:null;
+      if (forkPlan && (forkPlan.contextState!=='portable' || typeof forkPlan.deliveryText!=='string')) return err(conflict('历史尚未获本人明确授权'));
+      const prepared=await prepare(actor,record,input.messageId,input.text,()=>fence()&&(!forkPlan||forkPlan.fence())); if (!prepared.ok) return prepared;
+      const admitted=records.firstTurn({...prepared.value,...(forkPlan?{deliveryText:forkPlan.deliveryText,commit:forkPlan.commit}:{})});
+      if (admitted.kind==='accepted') publish(admitted);
+      if (admitted.kind==='accepted'||admitted.kind==='replay') return ok({receipt:{threadId,turnId:admitted.receipt.turnId,deliveryId:admitted.receipt.deliveryId,state:'accepted' as const}});
+      const raced=records.first(threadId);
+      if (raced && raced.semanticHash===firstHash(input.messageId,input.text,author(actor))) {
+        const readable=await policies.authorizeTargetRead(actor,record);
+        if (readable?.() && fence()) return ok({receipt:{threadId,turnId:raced.turnId,deliveryId:raced.deliveryId,state:'accepted' as const}});
+      }
+      return err(conflict('首轮已被占用或授权已变化'));
+  }
+  return service;
 }
 export type ThreadOpenService=ReturnType<typeof createThreadOpenService>;
 

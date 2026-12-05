@@ -51,9 +51,43 @@ for (const width of [1280, 390]) test(`普通对话 /fork 真实网页与 ACP ${
     const { receipt: source } = await body<{ receipt: LaunchReceipt }>(await post('/api/threads/launch', { ...draft, draftId, revision: saved.draft.revision, commandId: draftId }), 202);
     await expect.poll(async () => (await get<Entry[]>(`/api/sessions/${source.sessionId}/events`)).filter(entry => entry.event.kind === 'ended' && entry.event.deliveryId === source.deliveryId).map(entry => entry.event.outcome), { timeout: 60_000 }).toEqual(['done']);
 
+    const emptyTitle = `空子对话 ${randomUUID()}`;
+    const activeTitle = `活跃子对话 ${randomUUID()}`;
+    const activeText = `CHILD_FIRST_${randomUUID()}`;
+    const openChild = async (title: string, firstTurn: { kind: 'none' } | { kind: 'send'; text: string }) => {
+      const { receipt } = await body<{ receipt: { threadId: string; firstTurn?: { deliveryId: string } } }>(await post('/api/threads/open', {
+        requestKey: randomUUID(), source: { kind: 'thread', id: source.threadId }, position: 'child', context: { kind: 'fresh' }, firstTurn, title
+      }), 202);
+      return receipt;
+    };
+    const emptyChild = await openChild(emptyTitle, { kind: 'none' });
+    const activeChild = await openChild(activeTitle, { kind: 'send', text: activeText });
+    const { thread: childThread } = await get<{ thread: { sessionId: string } }>(`/api/threads/${activeChild.threadId}`);
+    await expect.poll(async () => (await get<Entry[]>(`/api/sessions/${childThread.sessionId}/events`)).filter(entry => entry.event.kind === 'ended' && entry.event.deliveryId === activeChild.firstTurn!.deliveryId).map(entry => entry.event.outcome), { timeout: 60_000 }).toEqual(['done']);
+    const childList = await get<{ children: { threadId: string; title: string; state: string }[] }>(`/api/threads/${source.threadId}/children`);
+    expect(childList.children).toEqual(expect.arrayContaining([
+      expect.objectContaining({ threadId: emptyChild.threadId, title: emptyTitle, state: 'empty' }),
+      expect.objectContaining({ threadId: activeChild.threadId, title: activeText, state: 'active' })
+    ]));
     await page.goto(`/#/threads/${source.threadId}`);
     const messageText = (text: string) => page.getByTestId('msg-user').getByText(text, { exact: true });
     await expect(messageText(sourceText)).toBeVisible();
+    await expect(page.getByText('历史交接', { exact: true })).toHaveCount(0);
+    const checkChildLink = async (title: string, threadId: string, empty: boolean) => {
+      const button = page.getByRole('button', { name: '对话详情' });
+      await expect(button).toHaveCount(1);
+      await button.click();
+      const link = page.getByRole('region', { name: '子对话' }).getByRole('link', { name: title, exact: true });
+      await expect(link).toHaveAttribute('href', `#/threads/${threadId}`);
+      await link.click();
+      await expect(page).toHaveURL(new RegExp(`#/threads/${threadId}$`));
+      if (empty) await expect(page.getByText('开始对话', { exact: true })).toBeVisible();
+      else await expect(messageText(activeText)).toBeVisible({ timeout: 60_000 });
+      await page.goto(`/#/threads/${source.threadId}`);
+      await expect(messageText(sourceText)).toBeVisible();
+    };
+    await checkChildLink(emptyTitle, emptyChild.threadId, true);
+    await checkChildLink(activeText, activeChild.threadId, false);
     const input = page.getByLabel('继续对话', { exact: true });
     let posts = 0;
     let receiptGets = 0;
@@ -109,9 +143,11 @@ for (const width of [1280, 390]) test(`普通对话 /fork 真实网页与 ACP ${
     await page.getByRole('textbox', { name: '消息', exact: true }).fill(firstText);
     await page.getByRole('button', { name: '发送', exact: true }).click();
     await expect(messageText(firstText)).toBeVisible({ timeout: 60_000 });
-    const { thread: active } = await get<{ thread: { sessionId: string } }>(`/api/threads/${forkId}`);
+    const { thread: active } = await get<{ thread: { sessionId: string; forkContext?: string } }>(`/api/threads/${forkId}`);
     expect(active.sessionId).toBeTruthy();
     expect(active.sessionId).not.toBe(source.sessionId);
+    expect(active.forkContext).toBe('portable');
+    await expect(page.getByText(/历史交接 · 历史以文本交接，不是运行时原生复制。/)).toBeVisible();
     await expect.poll(() => rows<PromptLog>(prompts).filter(row => row.text.includes(firstText)), { timeout: 60_000 }).toHaveLength(1);
     const delivered = rows<PromptLog>(prompts).filter(row => row.text.includes(firstText));
     expect(delivered[0]!.text.split(firstText)).toHaveLength(2);
@@ -121,6 +157,7 @@ for (const width of [1280, 390]) test(`普通对话 /fork 真实网页与 ACP ${
     await expect(messageText(firstText)).toBeVisible({ timeout: 60_000 });
     await page.reload();
     await expect(messageText(firstText)).toBeVisible({ timeout: 60_000 });
+    await expect(page.getByText(/历史交接 · 历史以文本交接，不是运行时原生复制。/)).toBeVisible();
     expect(rows<PromptLog>(prompts).filter(row => row.text.includes(firstText))).toHaveLength(1);
   } finally {
     stopFakeWorker();

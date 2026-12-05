@@ -13,6 +13,7 @@ export type EmptyThreadCreation = {
 export type ExplicitThreadRecord = Omit<EmptyThreadCreation,'fence'|'now'|'commit'> & {createdAt:number;parentThreadId:string|null};
 export type FirstAuthor = {kind:'human';id:string}|{kind:'agent';id:string;sourceSessionId:string;sourceTurnId:string;sourceDeliveryId:string;grantId:string};
 export type FirstAdmission = {threadId:string;accountId:string;bindingId:string;session:Session;turnId:string;deliveryId:string;messageId:string;text:string;deliveryText?:string;author:FirstAuthor;event:Extract<SessionEvent,{kind:'prompt'}>;now:number;fence:()=>boolean;commit?:()=>boolean};
+export type PendingFirstIntent = {messageId:string;text:string;author:Extract<FirstAuthor,{kind:'agent'}>};
 export const firstSemantics=(messageId:string,text:string,author:FirstAuthor)=>createHash('sha256').update(JSON.stringify([messageId,text,author])).digest('hex');
 export type AgentOpenLimits={maxDepth:number;maxSourceConcurrent:number;maxAccountConcurrent:number;maxPerTurn:number};
 export const DEFAULT_AGENT_OPEN_LIMITS:Readonly<AgentOpenLimits>=Object.freeze({maxDepth:4,maxSourceConcurrent:4,maxAccountConcurrent:16,maxPerTurn:4});
@@ -36,6 +37,10 @@ export function openFirstEvidence(db:DatabaseSync,threadId:string) {
       if (r.context_kind!=='fork' && r.context_kind!=='fresh') return null;
       const author:FirstAuthor=r.author_kind==='human'?{kind:'human',id:String(r.author_id)}:{kind:'agent',id:String(r.author_id),sourceSessionId:String(r.source_session_id),sourceTurnId:String(r.source_turn_id),sourceDeliveryId:String(r.source_delivery_id),grantId:String(r.grant_id)};
       if (author.kind==='human' ? (r.source_session_id!==null||r.source_turn_id!==null||r.source_delivery_id!==null||r.grant_id!==null) : (!r.source_session_id||!r.source_turn_id||!r.source_delivery_id||!r.grant_id||r.source_kind!=='session'||r.source_id!==author.sourceSessionId||r.open_source_session!==author.sourceSessionId)) return null;
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_open_pending_first'").get()) {
+        const pending=db.prepare('SELECT * FROM thread_open_pending_first WHERE thread_id=?').get(threadId);
+        if (pending && (author.kind!=='agent' || r.context_kind!=='fork' || pending.author_id!==author.id || pending.source_session_id!==author.sourceSessionId || pending.source_turn_id!==author.sourceTurnId || pending.source_delivery_id!==author.sourceDeliveryId || pending.grant_id!==author.grantId || pending.message_id!==r.message_id || pending.text!==event.text || pending.semantic_hash!==r.semantic_hash || r.actor_scope!==JSON.stringify(['agent',author.sourceSessionId,author.sourceTurnId,author.sourceDeliveryId,author.grantId]))) return null;
+      }
       if (event.kind!=='prompt' || typeof event.text!=='string' || event.clientMessageId!==r.message_id || typeof delivery.text!=='string' || createHash('sha256').update(delivery.text).digest('hex')!==r.delivery_hash || !Array.isArray(delivery.parts) || delivery.parts.length ||
           (r.context_kind==='fresh' && delivery.text!==event.text) || (author.kind==='human'?(event.promptActor!=='account'||event.author?.id!==author.id):(event.promptActor!=='system'||event.author!=null)) || firstSemantics(String(r.message_id),event.text,author)!==r.semantic_hash) return null;
     } catch { return null; }
@@ -68,6 +73,13 @@ export function createSqliteThreadOpen(db:DatabaseSync,saveSession?:(session:Ses
     thread_id TEXT PRIMARY KEY REFERENCES human_thread_open_records(thread_id), account_id TEXT NOT NULL,
     source_session_id TEXT NOT NULL, source_thread_id TEXT, source_turn_id TEXT NOT NULL, source_delivery_id TEXT NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS thread_open_pending_first (
+    thread_id TEXT PRIMARY KEY REFERENCES human_thread_open_records(thread_id), message_id TEXT NOT NULL, text TEXT NOT NULL,
+    author_id TEXT NOT NULL, source_session_id TEXT NOT NULL, source_turn_id TEXT NOT NULL, source_delivery_id TEXT NOT NULL, grant_id TEXT NOT NULL,
+    semantic_hash TEXT NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS thread_open_pending_first_immutable_update BEFORE UPDATE ON thread_open_pending_first BEGIN SELECT RAISE(ABORT,'immutable pending first'); END;
+  CREATE TRIGGER IF NOT EXISTS thread_open_pending_first_immutable_delete BEFORE DELETE ON thread_open_pending_first BEGIN SELECT RAISE(ABORT,'immutable pending first'); END;
   CREATE INDEX IF NOT EXISTS thread_open_agent_quota_account ON thread_open_agent_quota(account_id,thread_id);
   CREATE INDEX IF NOT EXISTS thread_open_agent_quota_source ON thread_open_agent_quota(account_id,source_session_id,thread_id);
   CREATE INDEX IF NOT EXISTS thread_open_agent_quota_parent ON thread_open_agent_quota(account_id,source_thread_id,thread_id);
@@ -98,10 +110,20 @@ export function createSqliteThreadOpen(db:DatabaseSync,saveSession?:(session:Ses
       ON t.id=r.thread_id AND t.account_id=r.account_id AND t.project_id=r.project_id WHERE r.thread_id=?`).get(threadId));
   }
   const first=(threadId:string)=>openFirstEvidence(db,threadId);
+  const hasPending=(threadId:string)=>!!db.prepare('SELECT 1 FROM thread_open_pending_first WHERE thread_id=?').get(threadId);
+  function pending(threadId:string):PendingFirstIntent|null {
+    const r=db.prepare('SELECT * FROM thread_open_pending_first WHERE thread_id=?').get(threadId), o=byThread(threadId);
+    if (!r || !o || o.contextKind!=='fork' || o.source.kind!=='session' || o.accountId!==r.author_id || o.requestKey!==r.message_id || o.source.id!==r.source_session_id) return null;
+    const author:PendingFirstIntent['author']={kind:'agent',id:String(r.author_id),sourceSessionId:String(r.source_session_id),sourceTurnId:String(r.source_turn_id),sourceDeliveryId:String(r.source_delivery_id),grantId:String(r.grant_id)};
+    const messageId=String(r.message_id),text=String(r.text);
+    if (!text.trim() || text.length>32000 || o.actorScope!==JSON.stringify(['agent',author.sourceSessionId,author.sourceTurnId,author.sourceDeliveryId,author.grantId]) || firstSemantics(messageId,text,author)!==r.semantic_hash) return null;
+    return {messageId,text,author};
+  }
   function admitFirst(input:FirstAdmission,checked=false) {
     if (!checked && !input.fence()) return {kind:'changed' as const};
     const old=first(input.threadId);
     const hash=firstSemantics(input.messageId,input.text,input.author);
+    if (hasPending(input.threadId)) { const intent=pending(input.threadId); if (!intent || firstSemantics(intent.messageId,intent.text,intent.author)!==hash) return {kind:'conflict' as const}; }
     if (old) return old.semanticHash===hash?{kind:'replay' as const,receipt:old}:{kind:'conflict' as const};
     if (db.prepare('SELECT 1 FROM thread_open_first WHERE thread_id=?').get(input.threadId)) return {kind:'conflict' as const};
     const o=byThread(input.threadId), s=input.session;
@@ -166,7 +188,15 @@ export function createSqliteThreadOpen(db:DatabaseSync,saveSession?:(session:Ses
       return {kind:'accepted' as const,record:byThread(input.threadId)!};
   }
   const rollbackFirst=Symbol('rollback first admission');
-  return {find,byThread,first,hasExplicit:(threadId:string)=>!!db.prepare('SELECT 1 FROM human_thread_open_records WHERE thread_id=? UNION ALL SELECT 1 FROM thread_open_first WHERE thread_id=? LIMIT 1').get(threadId,threadId),createEmpty:(input:EmptyThreadCreation)=>{try{return inTransaction(db,()=>{const created=createEmpty(input);if(created.kind==='accepted' && input.commit && !input.commit())throw rollbackFirst;return created;});}catch(e){if(e===rollbackFirst)return {kind:'changed' as const};throw e;}},
+  return {find,byThread,first,pending,hasPending,pendingFirst:(threadId:string)=>!db.prepare('SELECT 1 FROM thread_open_first WHERE thread_id=?').get(threadId)?pending(threadId):null,hasExplicit:(threadId:string)=>!!db.prepare('SELECT 1 FROM human_thread_open_records WHERE thread_id=? UNION ALL SELECT 1 FROM thread_open_first WHERE thread_id=? LIMIT 1').get(threadId,threadId),createEmpty:(input:EmptyThreadCreation)=>{try{return inTransaction(db,()=>{const created=createEmpty(input);if(created.kind==='accepted' && input.commit && !input.commit())throw rollbackFirst;return created;});}catch(e){if(e===rollbackFirst)return {kind:'changed' as const};throw e;}},
+    createPending:(input:EmptyThreadCreation,intent:PendingFirstIntent)=>{try{return inTransaction(db,()=>{
+      if (input.contextKind!=='fork' || intent.author.kind!=='agent' || intent.author.id!==input.accountId || input.actorScope!==JSON.stringify(['agent',intent.author.sourceSessionId,intent.author.sourceTurnId,intent.author.sourceDeliveryId,intent.author.grantId]) || input.requestKey!==intent.messageId || !intent.text.trim() || intent.text.length>32000 || !input.commit) return {kind:'conflict' as const};
+      const created=createEmpty(input); if(created.kind!=='accepted') return created;
+      if (!input.commit()) throw rollbackFirst;
+      const a=intent.author; db.prepare('INSERT INTO thread_open_pending_first VALUES(?,?,?,?,?,?,?,?,?)').run(input.threadId,intent.messageId,intent.text,a.id,a.sourceSessionId,a.sourceTurnId,a.sourceDeliveryId,a.grantId,firstSemantics(intent.messageId,intent.text,a));
+      if (!pending(input.threadId)) throw rollbackFirst;
+      return created;
+    });}catch(e){if(e===rollbackFirst)return {kind:'changed' as const};throw e;}},
     firstTurn:(input:FirstAdmission)=>{try{return inTransaction(db,()=>{const admitted=admitFirst(input);if(admitted.kind==='accepted' && input.commit && !input.commit())throw rollbackFirst;return admitted;});}catch(e){if(e===rollbackFirst)return {kind:'changed' as const};throw e;}},
     createWithFirst:(input:EmptyThreadCreation,admission:FirstAdmission)=>{ try { return inTransaction(db,()=>{
       if (input.threadId!==admission.threadId || input.accountId!==admission.accountId) throw new Error('thread open first mismatch');
