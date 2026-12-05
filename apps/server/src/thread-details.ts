@@ -1,4 +1,5 @@
 import type { Hono } from 'hono';
+import { createHmac, randomBytes } from 'node:crypto';
 import type { ThreadDetailsDto, ThreadDetailsInclude, ThreadDetailsSection, ThreadDetailsSubject } from '@agent-hub/contract';
 import { asSessionId, asTaskId, asWorkspaceId, authorizeProject, authorizeSession, groupMemberRoot, groupSessionRoot, projectForSessionFiles, projectOfSessionOrigin, usableByProject, workerReader, type Deps, type GitWorkflowService, type Principal, type SessionId, type WorkerMetrics, type WorkspaceFilesService } from '@agent-hub/domain';
 import { createSqliteThreadDetailRelations, type LaunchBinding, type SqliteStore } from '@agent-hub/storage-sqlite';
@@ -27,6 +28,9 @@ const sections = new Set<ThreadDetailsSection>(['summary','environment','repo','
 
 export function createThreadDetailsService(deps:Deps, store:SqliteStore, sources:Sources) {
   const directRelations = createSqliteThreadDetailRelations(store.db);
+  // Per-process and scoped to the reader and subject: this is a consistency token,
+  // not an authorization credential and never a disclosure of binding fields.
+  const scopeKey = randomBytes(32);
   async function access(principal:Principal, subject:ThreadDetailsSubject) {
     if (!deps.access || principal.via || !validId(subject.id)) return null;
     const actor = await loadActor(store.users,store.access,principal.user.id,principal.loginId);
@@ -45,6 +49,8 @@ export function createThreadDetailsService(deps:Deps, store:SqliteStore, sources
     return {actor,binding,session,project,raw,shared};
   }
   type Access = NonNullable<Awaited<ReturnType<typeof access>>>;
+  const detailsScope = (subject:ThreadDetailsSubject, seen:Access) => createHmac('sha256',scopeKey)
+    .update(JSON.stringify([seen.actor.user.id,subject.kind,subject.id,seen.binding ?? null,seen.session.id])).digest('base64url');
   // Worker reads may cross many journal writes. Pin only the resources and authority
   // used for this disclosure, not SQLite's process-wide total_changes().
   async function scope({actor,binding,session,project,raw,shared}: Access, selectedWorkspace?:string, coreOnly=false) {
@@ -82,12 +88,20 @@ export function createThreadDetailsService(deps:Deps, store:SqliteStore, sources
     if (!group && binding && binding.root!==ws.path) return {kind:'binding' as const};
     return {kind:'visible' as const,ws,member,group};
   }
-  return { async read(principal:Principal|null,subject:ThreadDetailsSubject,include:ReadonlySet<ThreadDetailsInclude>,section?:ThreadDetailsSection,workspaceId?:string):Promise<ThreadDetailsDto|null> {
+  return { async read(principal:Principal|null,subject:ThreadDetailsSubject,include:ReadonlySet<ThreadDetailsInclude>,section?:ThreadDetailsSection,workspaceId?:string,expectedScope?:string,expected?:{binding?:string;session?:string}):Promise<ThreadDetailsDto|null> {
     if (!principal || !deps.access) return null;
     const seen = await access(principal,subject);
     if (!seen) return null;
+    // Otherwise a shared-only reader could probe hidden binding/session IDs by
+    // comparing success and failure, even though the values are not returned.
+    const matchesExpected = (value:Access) => !expected || (value.raw &&
+      (expected.binding===undefined || expected.binding===value.binding?.bindingId) &&
+      (expected.session===undefined || expected.session===value.session.id));
+    if (!matchesExpected(seen)) return null;
+    const token = section ? detailsScope(subject,seen) : undefined;
+    if (section && expectedScope!==undefined && expectedScope!==token) return null;
     const {actor,binding,session,project,raw} = seen;
-    const result:ThreadDetailsDto = {subject,...(binding?{automationThreadId:binding.threadId}:{})};
+    const result:ThreadDetailsDto = {subject,...(binding?{automationThreadId:binding.threadId}:{}),...(token?{detailsScope:token}:{})};
     let repoWasVisible=false;
     let initial = await scope(seen,section==='repo'?workspaceId:undefined);
     const initialCore = section==='repo' ? await scope(seen,workspaceId,true) : null;
@@ -98,6 +112,8 @@ export function createThreadDetailsService(deps:Deps, store:SqliteStore, sources
         const version=store.threadLaunch.version();
         const current = await access(principal,subject);
         if (!current) return null;
+        if (!matchesExpected(current)) return null;
+        if (token && detailsScope(subject,current)!==token) return null;
         const next=await scope(current,section==='repo'?workspaceId:undefined);
         if (section==='repo' && (repoWasVisible || current.raw)) {
           const target=await repoTarget(current,workspaceId!);
@@ -205,7 +221,12 @@ export function installThreadDetailsRoutes(app:Hono<any>,service:ReturnType<type
     if(includes.some(i=>!optional.has(i as ThreadDetailsInclude)))return c.json({error:{code:'invalid',message:'未知的详情选项'}},400);
     const section=c.req.query('section'), workspaceId=c.req.query('workspaceId');
     if ((section!==undefined && !sections.has(section as ThreadDetailsSection)) || (section==='repo' ? !workspaceId || !validId(workspaceId) : workspaceId!==undefined)) return c.json({error:{code:'invalid',message:'未知的详情分段或工作区'}},400);
-    const result=await service.read(principal,{kind,id:c.req.param('id')},new Set(includes as ThreadDetailsInclude[]),section as ThreadDetailsSection | undefined,workspaceId);
+    const expectedScope=c.req.header('x-hub-details-scope');
+    if (section && section!=='summary' && !expectedScope) return c.json({error:{code:'invalid',message:'缺少详情范围'}},400);
+    const expectedBinding=section==='summary'?c.req.header('x-hub-expected-binding'):undefined;
+    const expectedSession=section==='summary'?c.req.header('x-hub-expected-session'):undefined;
+    const expected=expectedBinding!==undefined || expectedSession!==undefined ? {binding:expectedBinding,session:expectedSession} : undefined;
+    const result=await service.read(principal,{kind,id:c.req.param('id')},new Set(includes as ThreadDetailsInclude[]),section as ThreadDetailsSection | undefined,workspaceId,expectedScope,expected);
     return result?c.json(result):c.json({error:{code:'not_found',message:'对话详情不可用'}},404);
   });
 }

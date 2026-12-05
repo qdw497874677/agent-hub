@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { applyEvent, type Session, type SessionEvent } from '@agent-hub/domain';
+import type { Session, SessionEvent } from '@agent-hub/domain';
 import { inTransaction } from './tx.ts';
+import { writeThreadFirst, type FirstPrincipal } from './thread-first-writer.ts';
 
 export type OpenSource = {kind:'thread'|'session'; id:string};
 export type EmptyThreadCreation = {
@@ -12,7 +13,7 @@ export type EmptyThreadCreation = {
 };
 export type ExplicitThreadRecord = Omit<EmptyThreadCreation,'fence'|'now'|'commit'> & {createdAt:number;parentThreadId:string|null};
 export type FirstAuthor = {kind:'human';id:string}|{kind:'agent';id:string;sourceSessionId:string;sourceTurnId:string;sourceDeliveryId:string;grantId:string};
-export type FirstAdmission = {threadId:string;accountId:string;bindingId:string;session:Session;turnId:string;deliveryId:string;messageId:string;text:string;deliveryText?:string;author:FirstAuthor;event:Extract<SessionEvent,{kind:'prompt'}>;now:number;fence:()=>boolean;commit?:()=>boolean};
+export type FirstAdmission = {threadId:string;accountId:string;principal:FirstPrincipal;bindingId:string;session:Session;turnId:string;deliveryId:string;messageId:string;text:string;deliveryText?:string;author:FirstAuthor;event:Extract<SessionEvent,{kind:'prompt'}>;now:number;fence:()=>boolean;commit?:()=>boolean};
 export type PendingFirstIntent = {messageId:string;text:string;author:Extract<FirstAuthor,{kind:'agent'}>};
 export const firstSemantics=(messageId:string,text:string,author:FirstAuthor)=>createHash('sha256').update(JSON.stringify([messageId,text,author])).digest('hex');
 export type AgentOpenLimits={maxDepth:number;maxSourceConcurrent:number;maxAccountConcurrent:number;maxPerTurn:number};
@@ -132,14 +133,8 @@ export function createSqliteThreadOpen(db:DatabaseSync,saveSession?:(session:Ses
         db.prepare('SELECT 1 FROM sessions WHERE id=?').get(s.id) || db.prepare('SELECT 1 FROM human_thread_bindings WHERE thread_id=?').get(o.threadId) ||
         input.author.id!==input.accountId || input.event.text!==input.text || input.event.clientMessageId!==input.messageId ||
          (input.author.kind!=='human' && input.author.kind!=='agent') || (input.author.kind==='human' ? input.event.promptActor!=='account'||input.event.author?.id!==input.accountId : o.source.kind!=='session'||o.source.id!==input.author.sourceSessionId||input.event.promptActor!=='system'||!!input.event.author) || !saveSession) return {kind:'conflict' as const};
-    saveSession(s);
-    db.prepare('INSERT INTO human_thread_bindings VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(input.bindingId,o.threadId,s.id,o.accountId,o.projectId,o.workspaceId,o.workerId,o.root,o.agentId,o.model,JSON.stringify({}));
-    const next=applyEvent(s,input.event,input.now);
-    db.prepare('INSERT INTO journal(session_id,seq,type,payload,at,turn) VALUES(?,?,?,?,?,?)').run(s.id,next.lastSeq,'prompt',JSON.stringify(input.event),input.now,next.turn);
-    db.prepare('UPDATE sessions SET last_seq=?,turn=?,updated_at=?,status=? WHERE id=?').run(next.lastSeq,next.turn,input.now,next.status,s.id);
     const deliveryText=input.deliveryText??input.text;
-    db.prepare(`INSERT INTO message_delivery(id,session_id,seq,kind,payload,state,attempt,next_at,created_at,updated_at) VALUES(?,?,?,'prompt',?,'queued',0,?,?,?)`).run(input.deliveryId,s.id,next.lastSeq,JSON.stringify({text:deliveryText,parts:[]}),input.now,input.now,input.now);
-    db.prepare('INSERT INTO human_thread_turns VALUES(?,?,?,?,?,?)').run(input.turnId,o.threadId,input.bindingId,s.id,input.deliveryId,next.lastSeq);
+    const next=writeThreadFirst(db,saveSession,{session:s,threadId:o.threadId,bindingId:input.bindingId,turnId:input.turnId,deliveryId:input.deliveryId,accountId:o.accountId,projectId:o.projectId,workspaceId:o.workspaceId,workerId:o.workerId,root:o.root,agentId:o.agentId,model:o.model,options:{},event:input.event,deliveryText,now:input.now,principal:input.principal,actor:input.author,source:{sessionId:o.sourceSessionId,threadId:o.sourceThreadId,context:o.contextKind??'fresh'}});
     const a=input.author;
     db.prepare('INSERT INTO thread_open_first VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(o.threadId,o.accountId,input.bindingId,s.id,input.turnId,input.deliveryId,next.lastSeq,input.messageId,hash,createHash('sha256').update(deliveryText).digest('hex'),a.kind,a.id,a.kind==='agent'?a.sourceSessionId:null,a.kind==='agent'?a.sourceTurnId:null,a.kind==='agent'?a.sourceDeliveryId:null,a.kind==='agent'?a.grantId:null);
     return {kind:'accepted' as const,receipt:first(o.threadId)!,event:input.event,status:next.status,seq:next.lastSeq};

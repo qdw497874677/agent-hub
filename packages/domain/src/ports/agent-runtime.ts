@@ -108,6 +108,8 @@ export type RuntimeBranchStartResult =
 /** 新增一个 agent = 实现这一个端口 + 填一张能力矩阵。 */
 export interface AgentRuntime {
   readonly descriptor: AgentDescriptor;
+  /** Native prompt observation correlates onStarted to the exact delivery, not a generic event. */
+  readonly correlatedTurnStarted?: true;
   start(spec: StartSpec): Promise<Result<RuntimeSession, DomainError>>;
   startBranchAttempt?(spec: StartSpec): Promise<RuntimeBranchStartResult>;
 }

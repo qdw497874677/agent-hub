@@ -61,7 +61,8 @@ export function createThreadOpenService(records:Records,policies:ThreadOpenPolic
     if (!result.ok) return result;
     if (result.value.root!==record.root || !fence()) return err(conflict('落点或授权已变化'));
     const event=actor.kind==='human'?{kind:'prompt' as const,text,promptActor:'account' as const,clientMessageId:messageId,author:{id:actor.principal.user.id,name:actor.principal.user.displayName}}:{kind:'prompt' as const,text,promptActor:'system' as const,clientMessageId:messageId};
-    return ok({threadId:record.threadId,accountId:record.accountId,bindingId:`binding_${randomUUID()}`,session:result.value.session,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,messageId,text,author:author(actor),event,now:now(),fence});
+    const user=actor.principal.user;
+    return ok({threadId:record.threadId,accountId:record.accountId,principal:{id:user.id,email:user.email,name:user.displayName??user.email,role:user.role,teamId:user.teamId??null},bindingId:`binding_${randomUUID()}`,session:result.value.session,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,messageId,text,author:author(actor),event,now:now(),fence});
   }
   function publish(r:ReturnType<Records['firstTurn']>) { if (r.kind==='accepted') stream.publish({sessionId:asSessionId(r.receipt.sessionId),seq:r.seq,event:r.event,status:r.status}); }
   const service = {

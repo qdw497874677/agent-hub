@@ -26,7 +26,7 @@ test('managed FIFO uses fenced grants, immutable receipts and strict terminal ev
   const receipt={threadId:'thread',bindingId:'b1',turnId:'t1',sessionId:'s1',deliveryId:'d1',draftId:'draft',commandId:'first',revision:1};
   const binding={threadId:'thread',bindingId:'b1',sessionId:'s1',accountId:'alice',projectId:'p',workspaceId:'ws',workerId:'worker',root:'/root',agentId:'agent',model:'m1',options:{}};
   drafts.put('alice','draft',0,body);
-  const first=launch.admit({version:launch.version(),accountId:'alice',body,receipt,binding,candidate:s,event:{kind:'prompt',text:'first',promptActor:'account',clientMessageId:'first',author:{id:'alice',name:'Alice'}},now:1,enroll:dispatch.enroll}); assert.equal(first.kind,'accepted');
+  const first=launch.admit({version:launch.version(),accountId:'alice',principal:{id:'alice',email:'a@example.test',name:'Alice',role:'owner',teamId:'team'},body,receipt,binding,candidate:s,event:{kind:'prompt',text:'first',promptActor:'account',clientMessageId:'first',author:{id:'alice',name:'Alice'}},now:1,enroll:dispatch.enroll}); assert.equal(first.kind,'accepted');
   assert.equal(dispatch.allows('s1','d1'),true);
   const intent:ManagedThreadIntent={accountId:'alice',threadId:'thread',projectId:'p',messageId:'second',turnId:'t2',deliveryId:'d2',text:'hello',agentId:'other',model:'m2',disclosure:{mode:'only-this',sourceSessionId:null,sourceBindingId:null,sourceCursor:null,policyId:null,recipientScope:'private',historyHash:null},explicitHistoryConsent:false};
   assert.equal(dispatch.submit(intent,()=>false).kind,'changed');

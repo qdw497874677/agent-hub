@@ -32,17 +32,31 @@ test('an independent Thread invite reveals no project or machine, and revocation
   const service = createThreadDetailsService(deps, store, {
     current:id=>createSqliteThreadTurns(store.db).byThread(id),
     shared:id=>id==='t', canonical,
-    grant:(account,id)=> { observeRead(); return account==='reader' && id==='t' && invited ? {projectId:'p',teamId:'team',canRead:true} : null; },
+    grant:(account,id)=> { observeRead(); return (account==='owner' || account==='reader' && invited) && id==='t' ? {projectId:'p',teamId:'team',canRead:true} : null; },
   });
   const app = new Hono(); installThreadDetailsRoutes(app,service,()=>reader);
-  const get = (url:string, account='reader') => app.request(url, { headers:{'x-hub-expected-account':account} });
+  const ownerApp = new Hono(); installThreadDetailsRoutes(ownerApp,service,()=>owner);
+  const pinned=(who:'owner'|'reader', binding:string, session:string) => (who==='owner'?ownerApp:app).request('/api/threads/t/details?section=summary',{
+    headers:{'x-hub-expected-account':who,'x-hub-expected-binding':binding,'x-hub-expected-session':session},
+  });
+  let token='';
+  const get = (url:string, account='reader', scope=token) => app.request(url, { headers:{'x-hub-expected-account':account,...(scope?{'x-hub-details-scope':scope}:{})} });
   const response = await get('/api/threads/t/details?include=tasks,limits,context,load');
   assert.equal(response.status,200);
   assert.equal(response.headers.get('cache-control'),'no-store');
   assert.deepEqual(await response.json(), {subject:{kind:'thread',id:'t'},automationThreadId:'t'});
+  const summary=await get('/api/threads/t/details?section=summary');
+  assert.equal(summary.status,200);
+  const summaryBody=await summary.json() as any; token=summaryBody.detailsScope;
+  assert.match(token,/^[A-Za-z0-9_-]{43}$/);
+  assert.deepEqual(Object.keys(summaryBody).sort(),['automationThreadId','detailsScope','subject']);
+  assert.equal(JSON.stringify(summaryBody).includes('/secret/checkout'),false);
+  assert.equal((await pinned('owner','b','s')).status,200);
+  assert.equal((await pinned('reader','b','s')).status,404);
+  assert.equal((await pinned('reader','wrong','wrong')).status,404);
   const invitedRepo=await get('/api/threads/t/details?section=repo&workspaceId=unknown');
   assert.equal(invitedRepo.status,200);
-  assert.deepEqual(await invitedRepo.json(),{subject:{kind:'thread',id:'t'},automationThreadId:'t',repositories:[]});
+  assert.deepEqual(await invitedRepo.json(),{subject:{kind:'thread',id:'t'},automationThreadId:'t',detailsScope:token,repositories:[]});
   assert.equal((await get('/api/sessions/s/details')).status,404);
   assert.equal((await get('/api/threads/t/details','owner')).status,403);
   // An unrelated event arriving during a read must not masquerade as revocation.
@@ -50,6 +64,40 @@ test('an independent Thread invite reveals no project or machine, and revocation
   let reads = 0;
   observeRead = () => { if (++reads===1) store.db.exec('INSERT INTO unrelated_activity VALUES (1)'); };
   assert.equal((await get('/api/threads/t/details')).status,200);
+  // Switch the real current binding after the initial access resolved it. The
+  // final access must reject that in-flight response even for a shared reader.
+  store.db.exec(`INSERT INTO sessions(id,agent_id,model,origin_kind,status,last_seq,created_at,updated_at,created_by,origin_project_id) VALUES('s2','agent','model','root','running',0,1,1,'owner','p');
+    INSERT INTO human_thread_bindings VALUES('b2','t','s2','owner','p','w2','worker2','/secret/new','agent','model','{}');
+    INSERT INTO human_thread_managed VALUES('t','owner','p','b','turn','s','d',1);`);
+  for (const query of ['summary','environment','services','optional&include=context','repo&workspaceId=unknown']) {
+    store.db.exec("UPDATE human_thread_managed SET binding_id='b',session_id='s' WHERE thread_id='t'");
+    observeRead=()=>{};
+    token=(await (await get('/api/threads/t/details?section=summary','reader','')).json() as any).detailsScope;
+    reads=0;
+    observeRead=()=>{if (++reads===1) store.db.exec("UPDATE human_thread_managed SET binding_id='b2',session_id='s2' WHERE thread_id='t'");};
+    assert.equal((await get(`/api/threads/t/details?section=${query}`)).status,404,query);
+  }
+  observeRead=()=>{};
+  assert.equal((await pinned('owner','b','s')).status,404); // first summary, no scope, stale host binding
+  assert.equal((await pinned('owner','b2','s')).status,404);
+  assert.equal((await pinned('owner','b','s2')).status,404);
+  assert.equal((await pinned('owner','b2','s2')).status,200);
+  assert.equal((await pinned('reader','b2','s2')).status,404);
+  for (const query of ['summary','environment','services','optional&include=context','repo&workspaceId=unknown']) {
+    assert.equal((await get(`/api/threads/t/details?section=${query}`)).status,404,query);
+  }
+  const refreshed=await get('/api/threads/t/details?section=summary','reader','');
+  assert.equal(refreshed.status,200);
+  const fresh=await refreshed.json() as any;
+  assert.notEqual(fresh.detailsScope,token);
+  assert.deepEqual(Object.keys(fresh).sort(),['automationThreadId','detailsScope','subject']);
+  assert.equal(JSON.stringify(fresh).includes('/secret/new'),false);
+  token=fresh.detailsScope;
+  assert.equal((await get('/api/threads/t/details?section=services')).status,200);
+  assert.equal((await get('/api/threads/t/details?section=services','reader','')).status,400);
+  store.db.exec("UPDATE human_thread_managed SET binding_id='b',session_id='s' WHERE thread_id='t'");
+  const restored=await get('/api/threads/t/details?section=summary','reader','');
+  token=(await restored.json() as any).detailsScope;
   reads = 0;
   observeRead = () => { if (++reads===2) invited=false; };
   assert.equal((await get('/api/threads/t/details')).status,404);
@@ -92,8 +140,10 @@ test('section reads isolate slow repositories, reject arbitrary targets and rech
   const workspaces={...world.deps.workspaces,byId:async(id:typeof spaces[number]['id'])=>{calls.push(`workspace:${id}`);return world.deps.workspaces.byId(id);},linksOf:async(id:typeof spaces[number]['id'])=>{calls.push(`links:${id}`);return world.deps.workspaces.linksOf(id);}};
   const service=createThreadDetailsService({...world.deps,access,workspaces},store,{current:()=>undefined,canonical:()=>false,shared:()=>false,grant:()=>null,files:files as never,git:git as never});
   const app=new Hono(); installThreadDetailsRoutes(app,service,()=>owner);
-  const get=(query='')=>app.request(`/api/sessions/${made.value.id}/details${query}`,{headers:{'x-hub-expected-account':'owner'}});
+  let token='';
+  const get=(query='')=>app.request(`/api/sessions/${made.value.id}/details${query}`,{headers:{'x-hub-expected-account':'owner',...(token?{'x-hub-details-scope':token}:{})}});
   const summary=await get('?section=summary'); assert.equal(summary.status,200); assert.ok(!calls.some(c=>c==='context' || c.startsWith('git:')));
+  token=(await summary.json() as any).detailsScope;
   const environment=await get('?section=environment'); assert.equal(environment.status,200);
   const env=await environment.json() as any; assert.deepEqual(env.repoTargets,members.map(({workspaceId,name})=>({workspaceId,name}))); assert.equal(env.repositories,undefined);
   calls.length=0;
@@ -109,7 +159,7 @@ test('section reads isolate slow repositories, reject arbitrary targets and rech
   assert.ok(!calls.includes(`workspace:${spaces[0]!.id}`)); assert.ok(!calls.includes(`links:${spaces[0]!.id}`));
   calls.length=0;
   const unknown=await get('?section=repo&workspaceId=unknown'); assert.equal(unknown.status,200);
-  assert.deepEqual(await unknown.json(),{subject:{kind:'session',id:made.value.id},repositories:[]});
+  assert.deepEqual(await unknown.json(),{subject:{kind:'session',id:made.value.id},detailsScope:token,repositories:[]});
   assert.ok(!calls.some(c=>c==='context' || c.startsWith('git:') || c.startsWith('changes:')));
   await store.users.save({...owner.user,disabledAt:2}); release(); assert.equal((await blocked).status,404);
   await store.users.save(owner.user);
@@ -123,12 +173,12 @@ test('section reads isolate slow repositories, reject arbitrary targets and rech
   const disappearing=get(`?section=repo&workspaceId=${spaces[0]!.id}`); await startedAgain;
   await world.deps.workspaces.save({...spaces[0]!,state:'removed',updatedAt:2});
   releaseAgain(); const emptied=await disappearing; assert.equal(emptied.status,200);
-  assert.deepEqual(await emptied.json(),{subject:{kind:'session',id:made.value.id},repositories:[]});
+  assert.deepEqual(await emptied.json(),{subject:{kind:'session',id:made.value.id},detailsScope:token,repositories:[]});
   await world.deps.workspaces.save({...spaces[0]!,updatedAt:3}); git.state=oldState;
   await world.deps.workspaces.save({...spaces[1]!,state:'removed',updatedAt:2});
   calls.length=0;
   const missing=await get(`?section=repo&workspaceId=${spaces[1]!.id}`);
-  assert.equal(missing.status,200); assert.deepEqual(await missing.json(),{subject:{kind:'session',id:made.value.id},repositories:[]});
+  assert.equal(missing.status,200); assert.deepEqual(await missing.json(),{subject:{kind:'session',id:made.value.id},detailsScope:token,repositories:[]});
   assert.ok(!calls.some(c=>c==='context' || c.startsWith('git:') || c.startsWith('changes:')));
   await world.deps.workspaces.save({...spaces[1]!,updatedAt:3});
   failFast=true;

@@ -1016,6 +1016,22 @@ test('thread runtime proof requires committed started receipt on exact live disp
   } finally {for(const done of started)done(false);await h.stop(...wires);}
 });
 
+test('turn started agent capability is scoped to the live worker registration and preserves legacy query', async () => {
+  const h=await harness({gateway:{echoMs:0},authenticate:async({workerId})=>({ok:true,via:'credential',enrollment:{workerId,enrolledBy:'test',createdAt:1}}),onTurnStarted:async()=>true,onTurnReceipt:async()=>true,onTurnReceiptRefused:async()=>true});
+  const descriptor={id:asAgentId('capable'),label:'Capable',capabilities:capabilityMatrix(Object.fromEntries(CAPABILITY_NAMES.map(name=>[name,available])) as Record<CapabilityName,Capability>),models:['m'],defaultModel:'m',options:[]};
+  const caps=['turn_receipt_v1','turn_started_v1',WORKER_CAPABILITY_DURABLE_DELIVERY,WORKER_CAPABILITY_SESSION_START_READY];
+  const wires:Wire[]=[];
+  try {
+    const old=await h.connect('worker',{agents:[agentToDto(descriptor)],capabilities:caps});wires.push(old);
+    const supports=h.gateway.gateway.supportsWorkerTurnStarted!;
+    assert.equal(supports('worker'),true);assert.equal(supports('worker','capable'),false);
+    const current=await h.connect('worker',{agents:[agentToDto(descriptor)],turnStartedAgents:['capable','unregistered'],capabilities:caps});wires.push(current);
+    assert.equal(supports('worker'),true);assert.equal(supports('worker','capable'),true);assert.equal(supports('worker','unregistered'),false);assert.equal(supports('worker','other'),false);
+    const replacement=await h.connect('worker',{agents:[agentToDto(descriptor)],capabilities:caps});wires.push(replacement);
+    assert.equal(supports('worker'),true);assert.equal(supports('worker','capable'),false);
+  } finally {await h.stop(...wires);}
+});
+
 test('turn model wire lowering is bound to current eligible socket and hides head proof', async () => {
   const h = await harness({ gateway: { echoMs: 0 },
     authenticate: async ({ workerId }) => ({ ok: true, via: 'credential', enrollment: { workerId, enrolledBy: 'tester', createdAt: 1 } }),

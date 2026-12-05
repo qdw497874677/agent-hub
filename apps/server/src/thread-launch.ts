@@ -147,7 +147,7 @@ export function createThreadLaunchService(deps: Inputs, store: Pick<SqliteStore,
           const receipt={threadId:`thread_${randomUUID()}`,bindingId:`binding_${randomUUID()}`,turnId:`turn_${randomUUID()}`,sessionId:session.id,deliveryId:`dlv_${randomUUID()}`,draftId,commandId,revision};
           const binding={threadId:receipt.threadId,bindingId:receipt.bindingId,sessionId:session.id,accountId:actor.user.id,projectId:body.projectId,workspaceId:body.workspaceId,workerId:body.workerId,root:placed.value.root,agentId:body.agentId,model:body.model,options:body.options};
           const event={kind:'prompt' as const,text:body.text,promptActor:'account' as const,clientMessageId:commandId,author:{id:actor.user.id,name:actor.user.displayName}};
-          const admitted=records.admit({version,accountId:actor.user.id,body,receipt,binding,candidate:session,event,now:deps.now(),enroll});
+          const admitted=records.admit({version,accountId:actor.user.id,principal:{id:actor.user.id,email:actor.user.email,name:actor.user.displayName??actor.user.email,role:actor.user.role,teamId:actor.user.teamId??null},body,receipt,binding,candidate:session,event,now:deps.now(),enroll});
           if (admitted.kind==='changed') return null;
           if (admitted.kind==='conflict') return err(changed());
           if (admitted.kind==='accepted') deps.stream.publish({sessionId:session.id,seq:admitted.seq,event:admitted.event,status:admitted.status});

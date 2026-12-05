@@ -168,7 +168,7 @@ export interface NodeGateway {
   /** Synchronous proof of a committed started receipt on the live dispatch/socket; never inferred from readiness. */
   isTurnDispatchActive?(input:{sessionId:SessionId;workerId:string;startAttemptId:string;dispatchAttemptId:string;deliveryId:string}):boolean;
   /** Authenticated live Worker negotiated the committed started-receipt protocol. */
-  supportsWorkerTurnStarted?(workerId:string):boolean;
+  supportsWorkerTurnStarted?(workerId:string, agentId?:string):boolean;
   supportsTurnModel?(sessionId: SessionId, workerId: string, startAttemptId: string): boolean;
   supportsTeamThreadEnvironment?(environment: TeamThreadEnvironment, workspaceRoot: string): boolean;
   supportsTeamThreadGeneration?(sessionId: SessionId, workerId: string, startAttemptId: string, environment: TeamThreadEnvironment, workspaceRoot: string): boolean;

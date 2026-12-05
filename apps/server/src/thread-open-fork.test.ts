@@ -124,7 +124,7 @@ test('agent pending fork accepts consenting owner human first turn and guards hu
   const plan=await bridge.planFirst(actor,record,'human task');assert.ok(plan.ok);if(!plan.ok)return;
   const original=await store.sessions.byId(asSessionId('s'));assert.ok(original);
   const session={...original,id:asSessionId('target-session'),agentId:asAgentId('a'),lastSeq:0 as typeof original.lastSeq,turn:0,status:'stopped' as const};
-  const admitted=store.threadLaunch.open.firstTurn({threadId:'target',accountId:'u',bindingId:'target-binding',session,turnId:'target-turn',deliveryId:'target-delivery',messageId:'msg',text:'human task',deliveryText:plan.value.deliveryText,author:{kind:'human',id:'u'},event:{kind:'prompt',text:'human task',promptActor:'account',clientMessageId:'msg',author:{id:'u',name:'U'}},now,fence:plan.value.fence,commit:plan.value.commit});
+  const admitted=store.threadLaunch.open.firstTurn({threadId:'target',accountId:'u',principal:{id:'u',email:'u@example.test',name:'U',role:'owner',teamId:'team'},bindingId:'target-binding',session,turnId:'target-turn',deliveryId:'target-delivery',messageId:'msg',text:'human task',deliveryText:plan.value.deliveryText,author:{kind:'human',id:'u'},event:{kind:'prompt',text:'human task',promptActor:'account',clientMessageId:'msg',author:{id:'u',name:'U'}},now,fence:plan.value.fence,commit:plan.value.commit});
   assert.equal(admitted.kind,'accepted');
   let first=store.threadLaunch.open.first('target')!;assert.equal(first.authorKind,'human');assert.equal(first.authorId,'u');assert.equal(first.sourceSessionId,null);assert.equal(first.grantId,null);assert.equal(first.text,'human task');assert.match(first.deliveryText,/sensitive prior/);
   const journal=store.db.prepare("SELECT payload FROM journal WHERE session_id='target-session'").all();assert.equal(journal.length,1);assert.doesNotMatch(String(journal[0]!.payload),/sensitive prior/);
@@ -151,8 +151,12 @@ test('normal first delivery keeps journal private and checks live dispatch conse
   const result=await bridge.plan(actor,creation.source,creation,{text:'actual task'}); assert.ok(result.ok);if(!result.ok)return;
   const original=await store.sessions.byId(asSessionId('s'));assert.ok(original);
   const session={...original,id:asSessionId('target-session'),agentId:asAgentId('a'),lastSeq:0 as typeof original.lastSeq,turn:0,status:'stopped' as const};
-  const admission=store.threadLaunch.open.createWithFirst({...creation,fence:result.value.fence,commit:result.value.commit},{threadId:'target',accountId:'u',bindingId:'target-binding',session,turnId:'target-turn',deliveryId:'target-delivery',messageId:'msg',text:'actual task',deliveryText:result.value.deliveryText,author:{kind:'human',id:'u'},event:{kind:'prompt',text:'actual task',promptActor:'account',clientMessageId:'msg',author:{id:'u',name:'U'}},now,fence:result.value.fence});
+  const admission=store.threadLaunch.open.createWithFirst({...creation,fence:result.value.fence,commit:result.value.commit},{threadId:'target',accountId:'u',principal:{id:'u',email:'u@example.test',name:'U',role:'owner',teamId:'team'},bindingId:'target-binding',session,turnId:'target-turn',deliveryId:'target-delivery',messageId:'msg',text:'actual task',deliveryText:result.value.deliveryText,author:{kind:'human',id:'u'},event:{kind:'prompt',text:'actual task',promptActor:'account',clientMessageId:'msg',author:{id:'u',name:'U'}},now,fence:result.value.fence});
   assert.equal(admission.kind,'accepted');
+  const provenance=store.db.prepare("SELECT * FROM session_provenance WHERE session_id='target-session'").get()!;
+  assert.equal(provenance.via,'fork');assert.equal(provenance.parent_session,'s');assert.equal(provenance.parent_seq,2);
+  const audit=store.db.prepare("SELECT detail FROM audit_log WHERE action='session.created' AND target='target-session'").get()!;
+  assert.match(String(audit.detail),new RegExp(String(provenance.id)));assert.doesNotMatch(String(audit.detail),/sensitive prior|actual task/);
   const record=store.threadLaunch.open.byThread('target')!,first=store.threadLaunch.open.first('target')!;
   assert.equal(first.text,'actual task');assert.match(first.deliveryText,/sensitive prior/);assert.match(first.deliveryText,/actual task/);
   assert.equal(Number(store.db.prepare("SELECT count(*) AS n FROM journal WHERE session_id='target-session'").get()!.n),1);

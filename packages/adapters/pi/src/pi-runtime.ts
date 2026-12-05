@@ -642,6 +642,7 @@ export function createPiRuntime(options: PiRuntimeOptions = {}): AgentRuntime {
     (builtinMcp ??= execProbe(command, ['--version'], 15_000).then((r) => r.kind === 'ok' && piHasBuiltinMcp(r.stdout)));
 
   return {
+    correlatedTurnStarted: true,
     descriptor: piDescriptorFor(
       options.models ?? [],
       options.defaultModel ?? ''

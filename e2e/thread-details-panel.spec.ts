@@ -155,9 +155,11 @@ test('受邀只读者的对话详情不访问原会话、项目、机器或全�
   const account = (await (await page.request.get('/api/auth/state')).json()).user as { id: string };
   const threadId = 'details-invited-reader';
   const subject = { kind: 'thread', id: threadId };
+  const detailsScope = `scope:${threadId}`;
   const base = `/api/threads/${threadId}`;
   const forbidden: string[] = [];
   const headers: string[] = [];
+  const detailHeaders: { section: string; scope?: string; binding?: string; session?: string }[] = [];
   page.on('request', request => {
     const path = new URL(request.url()).pathname;
     if (/^\/api\/(?:sessions|projects|workers|workspaces|development-services)(\/|$)/.test(path)) forbidden.push(path);
@@ -167,8 +169,10 @@ test('受邀只读者的对话详情不访问原会话、项目、机器或全�
     if (path === base) return route.fulfill({ json: { thread: { threadId, projectId: 'private-project', sessionId: 'private-session', bindingId: 'hidden-binding', managed: true, collaborative: true, canSend: false, agentId: FAKE_AGENT_ID, model: '' } } });
     if (path.endsWith('/events')) return route.fulfill({ json: { events: [], nextCursor: 0, hasMore: false } });
     if (path.endsWith('/details')) {
-      headers.push(route.request().headers()['x-hub-expected-account'] ?? '');
-      return route.fulfill({ json: { subject, automationThreadId: threadId } });
+      const h = route.request().headers(), section = new URL(route.request().url()).searchParams.get('section') ?? '';
+      headers.push(h['x-hub-expected-account'] ?? '');
+      detailHeaders.push({ section, scope: h['x-hub-details-scope'], binding: h['x-hub-expected-binding'], session: h['x-hub-expected-session'] });
+      return route.fulfill({ json: { subject, detailsScope, automationThreadId: threadId } });
     }
     if (path.endsWith('/automations')) return route.fulfill({ json: { capabilities: { create: false }, automations: [
       { id: 'a', name: '本对话的每日检查', cron: '0 8 * * *', timeZone: 'UTC', enabled: true, capabilities: { run: false, pause: false, resume: false } }
@@ -182,6 +186,8 @@ test('受邀只读者的对话详情不访问原会话、项目、机器或全�
   await expect(panel.getByRole('button', { name: /暂停|立即运行|添加自动化|在 Hub 中查看文件/ })).toHaveCount(0);
   await expect(panel.getByText(/private-project|private-session|hidden-binding|自定义显示项目/)).toHaveCount(0);
   expect(new Set(headers)).toEqual(new Set([account.id]));
+  expect(detailHeaders.find(h => h.section === 'summary')).toMatchObject({ binding: undefined, session: undefined, scope: undefined });
+  await expect.poll(() => detailHeaders.some(h => h.section === 'services' && h.scope === detailsScope)).toBe(true);
   expect(forbidden).toEqual([]);
 });
 
@@ -195,12 +201,13 @@ for (const width of [1600, 390]) {
       try {
         const { project, session } = await createSession(page, baseURL!, root);
         const subject = { kind: 'session', id: session.id };
+        const detailsScope = `scope:${session.id}`;
         const sections: string[] = [];
         await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
           const section = new URL(route.request().url()).searchParams.get('section') ?? '';
           sections.push(section);
           if (section === 'summary') await gate;
-          return route.fulfill({ json: { subject } }).catch(() => {});
+          return route.fulfill({ json: { subject, detailsScope } }).catch(() => {});
         });
         await page.goto(`/#/p/${project.id}/focus/${session.id}`);
         const panel = await openThreadDetails(page);
@@ -220,21 +227,22 @@ for (const width of [1600, 390]) {
       try {
         const { project, session } = await createSession(page, baseURL!, root);
         const subject = { kind: 'session', id: session.id };
+        const detailsScope = `scope:${session.id}`;
         const seen: string[] = [];
         let fastAttempts = 0;
         await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
           const params = new URL(route.request().url()).searchParams;
           const section = params.get('section') ?? '';
           seen.push(`${section}:${params.get('workspaceId') ?? ''}`);
-          if (section === 'summary') return route.fulfill({ json: { subject, relations: [{ kind: 'side-chat', sessionId: 'visible', projectId: project.id, label: '可见侧聊', status: 'idle' }] } });
-          if (section === 'environment') return route.fulfill({ json: { subject, environment: { sessionId: session.id, projectId: project.id, root }, repoTargets: [{ workspaceId: 'slow', name: '慢仓' }, { workspaceId: 'fast', name: '快仓' }] } });
-          if (section === 'services') return route.fulfill({ json: { subject, services: [] } });
-          if (section === 'repo' && params.get('workspaceId') === 'slow') { await slow; return route.fulfill({ json: { subject, repositories: [{ workspaceId: 'slow', name: '慢仓', state: 'ready', branch: 'slow-branch' }] } }).catch(() => {}); }
+          if (section === 'summary') return route.fulfill({ json: { subject, detailsScope, relations: [{ kind: 'side-chat', sessionId: 'visible', projectId: project.id, label: '可见侧聊', status: 'idle' }] } });
+          if (section === 'environment') return route.fulfill({ json: { subject, detailsScope, environment: { sessionId: session.id, projectId: project.id, root }, repoTargets: [{ workspaceId: 'slow', name: '慢仓' }, { workspaceId: 'fast', name: '快仓' }] } });
+          if (section === 'services') return route.fulfill({ json: { subject, detailsScope, services: [] } });
+          if (section === 'repo' && params.get('workspaceId') === 'slow') { await slow; return route.fulfill({ json: { subject, detailsScope, repositories: [{ workspaceId: 'slow', name: '慢仓', state: 'ready', branch: 'slow-branch' }] } }).catch(() => {}); }
           if (section === 'repo' && params.get('workspaceId') === 'fast') {
             if (++fastAttempts === 1) return route.fulfill({ status: 500, json: {} });
-            return route.fulfill({ json: { subject, repositories: [{ workspaceId: 'fast', name: '快仓', state: 'ready', branch: 'fast-branch' }] } });
+            return route.fulfill({ json: { subject, detailsScope, repositories: [{ workspaceId: 'fast', name: '快仓', state: 'ready', branch: 'fast-branch' }] } });
           }
-          return route.fulfill({ json: { subject } });
+          return route.fulfill({ json: { subject, detailsScope } });
         });
         await page.goto(`/#/p/${project.id}/focus/${session.id}`);
         const composer = page.getByTestId('composer-editor');
@@ -262,14 +270,15 @@ for (const width of [1600, 390]) {
       try {
         const { project, session } = await createSession(page, baseURL!, root);
         const subject = { kind: 'session', id: session.id };
+        const detailsScope = `scope:${session.id}`;
         await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
           const params = new URL(route.request().url()).searchParams;
           switch (params.get('section')) {
-            case 'summary': return route.fulfill({ json: { subject, relations: [{ kind: 'side-chat', sessionId: 'visible', projectId: project.id, label: '撤权前可见', status: 'idle' }] } });
-            case 'environment': return route.fulfill({ json: { subject, environment: { sessionId: session.id, projectId: project.id, root }, repoTargets: [{ workspaceId: 'slow', name: '撤权前仓库' }] } });
+            case 'summary': return route.fulfill({ json: { subject, detailsScope, relations: [{ kind: 'side-chat', sessionId: 'visible', projectId: project.id, label: '撤权前可见', status: 'idle' }] } });
+            case 'environment': return route.fulfill({ json: { subject, detailsScope, environment: { sessionId: session.id, projectId: project.id, root }, repoTargets: [{ workspaceId: 'slow', name: '撤权前仓库' }] } });
             case 'services': await revoked; return route.fulfill({ status: 403, json: {} }).catch(() => {});
-            case 'repo': await slow; return route.fulfill({ json: { subject, repositories: [{ workspaceId: 'slow', name: '撤权前仓库', state: 'ready', branch: '迟到分支' }] } }).catch(() => {});
-            default: return route.fulfill({ json: { subject } });
+            case 'repo': await slow; return route.fulfill({ json: { subject, detailsScope, repositories: [{ workspaceId: 'slow', name: '撤权前仓库', state: 'ready', branch: '迟到分支' }] } }).catch(() => {});
+            default: return route.fulfill({ json: { subject, detailsScope } });
           }
         });
         await page.goto(`/#/p/${project.id}/focus/${session.id}`);
@@ -289,17 +298,18 @@ for (const width of [1600, 390]) {
       try {
         const { project, session, group, workerId, gone, kept } = await createGroupSession(page, baseURL!, root);
         const subject = { kind: 'session', id: session.id };
+        const detailsScope = `scope:${session.id}`;
         let revalidating = false;
         let delayed = false;
         await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
           const params = new URL(route.request().url()).searchParams;
-          if (params.get('section') === 'environment') return route.fulfill({ json: { subject, environment: { sessionId: session.id, projectId: project.id, root: group.root, workerId }, repoTargets: [{ workspaceId: gone, name: '原仓库名称' }, { workspaceId: kept, name: '保留仓库' }] } });
-          if (params.get('section') === 'repo' && params.get('workspaceId') === gone) return route.fulfill({ json: { subject, repositories: revalidating ? [] : [{ workspaceId: gone, name: '原仓库名称', state: 'ready', branch: '旧分支' }] } });
+          if (params.get('section') === 'environment') return route.fulfill({ json: { subject, detailsScope, environment: { sessionId: session.id, projectId: project.id, root: group.root, workerId }, repoTargets: [{ workspaceId: gone, name: '原仓库名称' }, { workspaceId: kept, name: '保留仓库' }] } });
+          if (params.get('section') === 'repo' && params.get('workspaceId') === gone) return route.fulfill({ json: { subject, detailsScope, repositories: revalidating ? [] : [{ workspaceId: gone, name: '原仓库名称', state: 'ready', branch: '旧分支' }] } });
           if (params.get('section') === 'repo' && params.get('workspaceId') === kept) {
             if (revalidating) { delayed = true; await gate; }
-            return route.fulfill({ json: { subject, repositories: [{ workspaceId: kept, name: '保留仓库', state: 'ready', branch: revalidating ? '新分支' : '保留分支' }] } }).catch(() => {});
+            return route.fulfill({ json: { subject, detailsScope, repositories: [{ workspaceId: kept, name: '保留仓库', state: 'ready', branch: revalidating ? '新分支' : '保留分支' }] } }).catch(() => {});
           }
-          return route.fulfill({ json: { subject } });
+          return route.fulfill({ json: { subject, detailsScope } });
         });
         await page.goto(`/#/p/${project.id}/focus/${session.id}`);
         const panel = await openThreadDetails(page);
@@ -331,20 +341,21 @@ for (const width of [1600, 390]) {
       try {
         const { project, session, group, workerId, gone, kept } = await createGroupSession(page, baseURL!, root);
         const subject = { kind: 'session', id: session.id };
+        const detailsScope = `scope:${session.id}`;
         let revalidating = false, repoStarted = false, repoReturned = false;
         await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
           const params = new URL(route.request().url()).searchParams;
           if (params.get('section') === 'environment') {
             if (revalidating) await environmentGate;
-            return route.fulfill({ json: { subject, environment: { sessionId: session.id, projectId: project.id, root: group.root, workerId },
+            return route.fulfill({ json: { subject, detailsScope, environment: { sessionId: session.id, projectId: project.id, root: group.root, workerId },
               repoTargets: [...(revalidating ? [] : [{ workspaceId: gone, name: '旧仓库目标' }]), { workspaceId: kept, name: '仍可见仓库' }] } }).catch(() => {});
           }
           if (params.get('section') === 'repo' && params.get('workspaceId') === gone) {
             if (revalidating) { repoStarted = true; await repoGate; repoReturned = true; }
-            return route.fulfill({ json: { subject, repositories: [{ workspaceId: gone, name: '旧仓库目标', state: 'ready', branch: revalidating ? '迟到的分支' : '旧分支' }] } }).catch(() => {});
+            return route.fulfill({ json: { subject, detailsScope, repositories: [{ workspaceId: gone, name: '旧仓库目标', state: 'ready', branch: revalidating ? '迟到的分支' : '旧分支' }] } }).catch(() => {});
           }
-          if (params.get('section') === 'repo' && params.get('workspaceId') === kept) return route.fulfill({ json: { subject, repositories: [{ workspaceId: kept, name: '仍可见仓库', state: 'ready', branch: '可见分支' }] } });
-          return route.fulfill({ json: { subject } });
+          if (params.get('section') === 'repo' && params.get('workspaceId') === kept) return route.fulfill({ json: { subject, detailsScope, repositories: [{ workspaceId: kept, name: '仍可见仓库', state: 'ready', branch: '可见分支' }] } });
+          return route.fulfill({ json: { subject, detailsScope } });
         });
         await page.goto(`/#/p/${project.id}/focus/${session.id}`);
         const panel = await openThreadDetails(page);
@@ -365,6 +376,84 @@ for (const width of [1600, 390]) {
         await expect(panel.getByText(/旧仓库目标|旧分支|迟到的分支/)).toHaveCount(0);
         await expect(git.getByText('可见分支')).toBeVisible();
       } finally { releaseEnvironment(); releaseRepo(); stopFakeWorker(); rmSync(root, { recursive: true, force: true }); }
+    });
+    test('绑定切换后旧服务与可选字段迟到，不混入新详情', async ({ page }) => {
+      await loginByApi(page);
+      const account = (await (await page.request.get('/api/auth/state')).json()).user as { id: string };
+      await page.addInitScript(id => localStorage.setItem(`agent-hub.thread-details.items.v1:${encodeURIComponent(id)}`, JSON.stringify(['tasks'])), account.id);
+      const threadId = `scope-binding-${width}`, subject = { kind: 'thread', id: threadId }, base = `/api/threads/${threadId}`;
+      let generation = 'a', oldServices = false, oldOptional = false, returned = 0;
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const reads: { section: string; scope?: string; binding?: string; session?: string }[] = [];
+      await page.route(`**${base}**`, async route => {
+        const url = new URL(route.request().url()), path = url.pathname;
+        if (path === base) return route.fulfill({ json: { thread: { threadId, projectId: 'project', sessionId: `session-${generation}`, bindingId: `binding-${generation}`, managed: true, collaborative: true, canSend: false, agentId: FAKE_AGENT_ID, model: '' } } });
+        if (path.endsWith('/events')) return route.fulfill({ json: { events: [], nextCursor: 0, hasMore: false } });
+        if (path.endsWith('/details')) {
+          const section = url.searchParams.get('section') ?? '', h = route.request().headers();
+          const supplied = h['x-hub-details-scope'], binding = h['x-hub-expected-binding'];
+          reads.push({ section, scope: supplied, binding, session: h['x-hub-expected-session'] });
+          const expected = `scope-${generation}`;
+          if (binding && binding !== `binding-${generation}` || supplied && supplied !== expected || section !== 'summary' && supplied !== expected) return route.fulfill({ status: 404, json: {} });
+          const current = generation;
+          if (section === 'services' && current === 'a') { oldServices = true; await gate; returned++; }
+          if (section === 'optional' && current === 'a') { oldOptional = true; await gate; returned++; }
+          if (section === 'environment') return route.fulfill({ json: { subject, detailsScope: `scope-${current}`, environment: { sessionId: `session-${current}`, bindingId: `binding-${current}`, projectId: 'project', root: `/root-${current}` } } }).catch(() => {});
+          if (section === 'services') return route.fulfill({ json: { subject, detailsScope: `scope-${current}`, services: [{ id: `service-${current}`, name: `服务-${current}`, port: 3000, workerId: 'worker', workspaceId: 'workspace', openable: false }] } }).catch(() => {});
+          if (section === 'optional') return route.fulfill({ json: { subject, detailsScope: `scope-${current}`, tasks: [{ label: `任务-${current}`, status: 'open' }] } }).catch(() => {});
+          return route.fulfill({ json: { subject, detailsScope: `scope-${current}` } }).catch(() => {});
+        }
+        if (path.endsWith('/automations')) return route.fulfill({ json: { capabilities: { create: false }, automations: [] } });
+        return route.fulfill({ status: 403, json: {} });
+      });
+      try {
+        await page.goto(`/#/threads/${threadId}`);
+        let panel = await openThreadDetails(page);
+        await expect(panel.getByText('/root-a')).toBeVisible();
+        await expect.poll(() => oldServices && oldOptional).toBe(true);
+        generation = 'b';
+        await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+        await expect(panel).toHaveCount(0);
+        panel = await openThreadDetails(page);
+        await expect(panel.getByText('/root-b')).toBeVisible();
+        await expect(panel.getByText('服务-b · :3000')).toBeVisible();
+        await expect(panel.getByText('任务-b · 开放')).toBeVisible();
+        release();
+        await expect.poll(() => returned).toBe(2);
+        await expect(panel.getByText(/服务-a|任务-a|root-a/)).toHaveCount(0);
+        await expect(panel.getByText('服务-b · :3000')).toBeVisible();
+        expect(reads.every(r => r.binding === undefined)).toBe(true);
+        expect(reads.every(r => r.session === undefined)).toBe(true);
+        expect(reads.filter(r => r.section !== 'summary').every(r => r.scope === 'scope-a' || r.scope === 'scope-b')).toBe(true);
+        await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')));
+        await expect.poll(() => reads.some(r => r.section === 'summary' && r.scope === 'scope-b')).toBe(true);
+      } finally { release(); }
+    });
+    test('服务端返回不同 scope 时不显示该段并清空详情', async ({ page, baseURL }) => {
+      const root = mkdtempSync(join(tmpdir(), 'details-scope-mismatch-'));
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      try {
+        const { project, session } = await createSession(page, baseURL!, root);
+        const subject = { kind: 'session', id: session.id }, calls: { section: string; scope?: string; expectedSession?: string }[] = [];
+        await page.route(`**/api/sessions/${session.id}/details?*`, async route => {
+          const section = new URL(route.request().url()).searchParams.get('section') ?? '', h = route.request().headers();
+          calls.push({ section, scope: h['x-hub-details-scope'], expectedSession: h['x-hub-expected-session'] });
+          if (section === 'services') { await gate; return route.fulfill({ json: { subject, detailsScope: 'scope-b', services: [{ id: 'wrong', name: '跨代服务', port: 3000, workerId: 'w', workspaceId: 'x', openable: false }] } }).catch(() => {}); }
+          if (section === 'summary') return route.fulfill({ json: { subject, detailsScope: 'scope-a', relations: [{ kind: 'side-chat', sessionId: 'visible', projectId: project.id, label: '旧代内容', status: 'idle' }] } });
+          if (section === 'environment') return route.fulfill({ json: { subject, detailsScope: 'scope-a', environment: { sessionId: session.id, projectId: project.id, root } } });
+          return route.fulfill({ json: { subject, detailsScope: 'scope-a' } });
+        });
+        await page.goto(`/#/p/${project.id}/focus/${session.id}`);
+        const panel = await openThreadDetails(page);
+        await expect(panel.getByText('旧代内容')).toBeVisible();
+        expect(calls.find(c => c.section === 'summary')).toMatchObject({ scope: undefined, expectedSession: session.id });
+        await expect.poll(() => calls.some(c => c.section === 'services' && c.scope === 'scope-a')).toBe(true);
+        release();
+        await expect(panel.getByText('当前对话详情不可用，请重新确认访问权限。')).toBeVisible();
+        await expect(panel.getByText(/跨代服务|旧代内容/)).toHaveCount(0);
+      } finally { release(); rmSync(root, { recursive: true, force: true }); }
     });
   });
 }

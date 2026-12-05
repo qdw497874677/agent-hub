@@ -117,6 +117,8 @@ export const workerHelloSchema = z.object({
   capabilities: z.array(z.string().max(64)).max(32).optional(),
   /** Agent ids whose branch start returns exact runtime attestation on this connection. */
   branchAttemptAgents: z.array(id).max(256).optional(),
+  /** Runtime adapters with native, delivery-correlated onStarted observation. */
+  turnStartedAgents: z.array(id).max(256).optional(),
   /** 上次断线期间 outbox 满了丢掉的帧数（ADR 0030 D1）；hub 记日志并在界面上提示。 */
   dropped: z.number().int().nonnegative().optional(),
   /** releases 布局下刚换上的新版本（ADR 0030 D2）：等 hub 观察后下发 update_commit / update_abort。 */

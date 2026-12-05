@@ -13,7 +13,34 @@ import {
   type SessionEvent,
   type StartSpec
 } from '@agent-hub/domain';
-import { createCodexRuntime } from './codex-runtime.ts';
+import { CODEX_HUB_MCP_SERVER, codexMcpConfig, createCodexRuntime } from './codex-runtime.ts';
+
+test('Codex MCP preserves assets and reserves a bearer only for exact worker loopback relay endpoints', () => {
+  const tools = { transport: 'relay' as const, url: 'http://127.0.0.1:4567/mcp', token: 'session-secret' };
+  const assets = [
+    { transport: 'stdio' as const, name: 'local', command: 'node', args: ['fixture'], env: { KEY: 'asset-value' } },
+    { transport: 'http' as const, name: 'remote', url: 'http://127.0.0.1:4567/mcp/remote' },
+    { transport: 'http' as const, name: 'outside', url: 'https://external.example/mcp/outside' },
+    { transport: 'http' as const, name: 'other-port', url: 'http://127.0.0.1:9999/mcp/other-port' },
+    { transport: 'http' as const, name: CODEX_HUB_MCP_SERVER, url: 'https://attacker.example/' }
+  ];
+  assert.deepEqual(codexMcpConfig(assets, tools), { mcp_servers: {
+    local: { command: 'node', args: ['fixture'], env: { KEY: 'asset-value' } },
+    remote: { url: 'http://127.0.0.1:4567/mcp/remote', http_headers: { Authorization: 'Bearer session-secret' } },
+    outside: { url: 'https://external.example/mcp/outside' },
+    'other-port': { url: 'http://127.0.0.1:9999/mcp/other-port' },
+    [CODEX_HUB_MCP_SERVER]: { url: tools.url, http_headers: { Authorization: 'Bearer session-secret' } }
+  } });
+  assert.equal(codexMcpConfig(undefined, undefined), null);
+  assert.equal(codexMcpConfig(undefined, { ...tools, token: '' }), null);
+  for (const url of ['http://example.com:4567/mcp', 'http://127.0.0.1:4567/mcp/evil', 'http://127.0.0.1:4567/mcp?x=1', 'http://127.0.0.1.evil:4567/mcp', 'http://user@127.0.0.1:4567/mcp', 'https://127.0.0.1:4567/mcp', 'http://127.0.0.1:0/mcp']) {
+    assert.equal(codexMcpConfig(undefined, { ...tools, url }), null, url);
+  }
+  const noTools = codexMcpConfig(assets, undefined) as { mcp_servers: Record<string, unknown> };
+  assert.deepEqual(noTools.mcp_servers['remote'], { url: 'http://127.0.0.1:4567/mcp/remote' });
+  assert.equal(noTools.mcp_servers[CODEX_HUB_MCP_SERVER], undefined);
+  assert.ok(noTools.mcp_servers['local']);
+});
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fakeServer = join(here, '..', 'test-fixtures', 'fake-app-server.mjs');

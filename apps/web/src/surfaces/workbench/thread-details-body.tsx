@@ -20,6 +20,8 @@ type Env = NonNullable<ThreadDetailsDto['environment']>;
 type Destination = { tab: FilesTab; sessionId: string; workspaceId: string | null; member: string | null };
 type Props = {
   subject: ThreadDetailsSubject; accountId: string; sessionId: string; bindingId?: string;
+  /** Only raw-session-authorized hosts may supply real, independently known IDs; never placeholders. */
+  expectedSessionId?: string; expectedBindingId?: string;
   /** Already visible, authorized host title; never use a cached details response here. */
   knownTitle?: string;
   /** Host must confirm the exact destination; it never switches the execution binding. */
@@ -114,10 +116,11 @@ function BoundFiles({ target, environment }: { target: Destination; environment:
   </WorkspaceResourceContext.Provider></QueryClientProvider>;
 }
 export function ThreadDetailsBody(props: Props) {
-  return <BoundBody key={JSON.stringify([props.accountId, props.subject, props.sessionId, props.bindingId])} {...props} />;
+  return <BoundBody key={JSON.stringify([props.accountId, props.subject, props.sessionId, props.bindingId, props.expectedSessionId, props.expectedBindingId])} {...props} />;
 }
-type DetailsData = ThreadDetailsDto & { repoTargets?: { workspaceId: string; name: string }[] };
-function BoundBody({ accountId, subject, sessionId, bindingId, knownTitle, onBrowse, onWorkspace, onServices, onSessionChanges, sessionChangeCount, onSessionDetails }: Props) {
+type DetailsData = ThreadDetailsDto;
+let nextDetailsInstance = 0;
+function BoundBody({ accountId, subject, sessionId, bindingId, expectedSessionId, expectedBindingId, knownTitle, onBrowse, onWorkspace, onServices, onSessionChanges, sessionChangeCount, onSessionDetails }: Props) {
   const prefKey = `agent-hub.thread-details.items.v1:${encodeURIComponent(accountId)}`;
   const [include, setInclude] = useState(() => readPrefs(prefKey));
   const [editingItems, setEditingItems] = useState(false);
@@ -126,7 +129,10 @@ function BoundBody({ accountId, subject, sessionId, bindingId, knownTitle, onBro
   const removedNotice = useRef<HTMLParagraphElement>(null);
   const [revoked, setRevoked] = useState(false);
   const client = useQueryClient();
-  const key = ['thread-details', accountId, subject.kind, subject.id, sessionId, bindingId];
+  const scope = useRef<string | null>(null);
+  // A remount must never inherit a previous instance's authorized data while obtaining a new scope.
+  const [instance] = useState(() => ++nextDetailsInstance);
+  const key = ['thread-details', accountId, subject.kind, subject.id, sessionId, bindingId, instance];
   useEffect(() => {
     if (revoked) {
       void client.cancelQueries({ queryKey: key });
@@ -136,15 +142,28 @@ function BoundBody({ accountId, subject, sessionId, bindingId, knownTitle, onBro
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [revoked, client]);
   const read = async (params: URLSearchParams, signal: AbortSignal) => {
+    const expectedScope = scope.current;
+    const isSummary = params.get('section') === 'summary';
+    if (!expectedScope && !isSummary) throw new Error('unavailable');
+    // UI IDs can be placeholders: only explicitly authorized host expectations are sent for Threads.
+    const expectedSession = subject.kind === 'session' ? subject.id : expectedSessionId;
+    const expectedHost = isSummary ? {
+      ...(expectedSession ? { 'X-Hub-Expected-Session': expectedSession } : {}),
+      ...(subject.kind === 'thread' && expectedBindingId ? { 'X-Hub-Expected-Binding': expectedBindingId } : {})
+    } : {};
     const { status, data } = await threadRequest<DetailsData>(`/api/${subject.kind === 'thread' ? 'threads' : 'sessions'}/${encodeURIComponent(subject.id)}/details?${params}`,
-      { signal, headers: { 'X-Hub-Expected-Account': accountId } });
+      { signal, headers: { 'X-Hub-Expected-Account': accountId, ...expectedHost, ...(expectedScope ? { 'X-Hub-Details-Scope': expectedScope } : {}) } });
+    if (signal.aborted) throw new Error('unavailable');
     if (!signal.aborted && (status === 401 || status === 403 || status === 404
       || status === 200 && (data.subject?.kind !== subject.kind || data.subject.id !== subject.id)
+      || status === 200 && (typeof data.detailsScope !== 'string' || !data.detailsScope || !!expectedScope && data.detailsScope !== expectedScope)
       || status === 200 && (data.environment && (data.environment.sessionId !== sessionId || bindingId && data.environment.bindingId !== bindingId)
         || subject.kind === 'thread' && data.automationThreadId && data.automationThreadId !== subject.id))) setRevoked(true);
     if (status !== 200 || data.subject?.kind !== subject.kind || data.subject.id !== subject.id
+      || typeof data.detailsScope !== 'string' || !data.detailsScope || !!expectedScope && data.detailsScope !== expectedScope
       || data.environment && (data.environment.sessionId !== sessionId || bindingId && data.environment.bindingId !== bindingId)
       || subject.kind === 'thread' && data.automationThreadId && data.automationThreadId !== subject.id) throw new Error('unavailable');
+    if (!expectedScope) scope.current = data.detailsScope;
     return data;
   };
   const options = { gcTime: 0, staleTime: 0, retry: false, refetchInterval: 15_000, refetchOnWindowFocus: 'always' as const };

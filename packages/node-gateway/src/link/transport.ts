@@ -330,6 +330,7 @@ export function installTransport(ctx: LinkCtx): Transport {
       ctx.droppedReported = ctx.dropped;
       const trial = options.trialUpdate?.() ?? null;
       const branchAttemptAgents = options.runtimes.filter((runtime) => typeof runtime.startBranchAttempt === 'function' && allowsFor(runtime.descriptor.capabilities, 'branch_at_turn')).map((runtime) => runtime.descriptor.id);
+      const turnStartedAgents = options.runtimes.filter(runtime => runtime.correlatedTurnStarted === true).map(runtime => runtime.descriptor.id);
       // hello 必须是第一帧：先于补发的积压事件，server 才知道这些事件是谁的。
       handlers?.captureHello();
       current.send(
@@ -369,6 +370,7 @@ export function installTransport(ctx: LinkCtx): Transport {
             ...(branchAttemptAgents.length > 0 ? [WORKER_CAPABILITY_BRANCH_ATTEMPT] : [])
           ],
           ...(branchAttemptAgents.length > 0 ? { branchAttemptAgents } : {}),
+          ...(turnStartedAgents.length > 0 ? { turnStartedAgents } : {}),
           ...(ctx.droppedReported > 0 ? { dropped: ctx.droppedReported } : {}),
           ...(trial ? { update: { id: trial.id, phase: 'trial' as const, inventory: trial.inventory } } : {})
         } satisfies WorkerToServer)

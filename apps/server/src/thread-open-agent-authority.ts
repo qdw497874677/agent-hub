@@ -18,7 +18,7 @@ export function createThreadOpenAgentAuthority(deps:{
   /** Must synchronously prove the current gateway connection and exact active dispatch. */
   currentDispatch:(active:Active)=>boolean;
   /** Pre-issuance protocol eligibility, not a substitute for currentDispatch. */
-  supportsStarted?:(workerId:string)=>boolean;
+  supportsStarted?:(workerId:string,agentId:string)=>boolean;
 }) {
   const deny=()=>err(forbidden('无法证明当前执行的授权'));
   const enabled=(id:string)=>deps.policy.getGlobal()&&deps.policy.getPersonal(id)==='inherit';
@@ -29,10 +29,10 @@ export function createThreadOpenAgentAuthority(deps:{
   async function eligible(session:SessionRef,actor?:GrantActor) {
     if(session.taskId!==null || !actor || actor.via!=='web' || !actor.userId || !enabled(actor.userId))return false;
     const version=deps.evidence.version(), b=deps.evidence.binding(String(session.id));
-    if(!b||b.accountId!==actor.userId||b.workerId!==session.workerId||!['codex','pi'].includes(b.agentId)||deps.supportsStarted?.(b.workerId)!==true)return false;
+    if(!b||b.accountId!==actor.userId||b.workerId!==session.workerId||deps.supportsStarted?.(b.workerId,b.agentId)!==true)return false;
     const p=await deps.loadPrincipal(actor.userId);if(!p||p.via||p.user.id!==actor.userId||p.user.disabledAt!==null||p.user.deletedAt!==null)return false;
     const allowed=await deps.checkBinding(b);
-    return allowed.ok && allowed.value() && enabled(actor.userId) && deps.supportsStarted?.(b.workerId)===true && deps.evidence.version()===version;
+    return allowed.ok && allowed.value() && enabled(actor.userId) && deps.supportsStarted?.(b.workerId,b.agentId)===true && deps.evidence.version()===version;
   }
   async function resolve(ctx:ToolContext,key?:string):Promise<Agent|null> {
     const version=deps.evidence.version(), b=deps.evidence.binding(String(ctx.grant.sessionId));

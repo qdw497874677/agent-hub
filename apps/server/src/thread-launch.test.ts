@@ -48,6 +48,10 @@ test('atomic first launch, semantic replay across connections and restart; reads
   const r=value(a).receipt; assert.deepEqual(value(b).receipt,r);
   assert.match(r.threadId,/^thread_/);
   assert.deepEqual(counts(f.store),[1,1,1,1,1,1,1]);
+  const provenance=f.store.db.prepare('SELECT * FROM session_provenance WHERE session_id=?').get(r.sessionId)!;
+  assert.equal(provenance.actor_kind,'user'); assert.equal(provenance.actor_id,'alice'); assert.equal(provenance.backfilled,0);
+  const audit=f.store.db.prepare("SELECT * FROM audit_log WHERE action='session.created' AND target=?").get(r.sessionId)!;
+  assert.match(String(audit.detail),new RegExp(String(provenance.id))); assert.doesNotMatch(String(audit.detail),/hello/);
   assert.equal(f.frames.length+other.frames.length,1);
   assert.deepEqual(f.dispatched,[]); assert.deepEqual(other.dispatched,[]);
   assert.equal(f.drafts.get('alice','draft')?.acceptedRevision,1);
@@ -66,6 +70,7 @@ test('atomic first launch, semantic replay across connections and restart; reads
   assert.ok(!conflict.ok && conflict.error.code==='conflict');
   assert.equal(f.drafts.get('alice','draft')?.body.text,'new text');
   assert.deepEqual(counts(peer),[1,1,1,1,1,1,1]);
+  assert.equal(Number(f.store.db.prepare("SELECT count(*) n FROM audit_log WHERE action='session.created' AND target=?").get(r.sessionId)!.n),1);
   const reopened=openSqliteStore(f.path); try { const fresh=runtime(reopened); assert.deepEqual(value(await fresh.service.receipt(alice,'draft')).receipt,r); assert.deepEqual(fresh.dispatched,[]); assert.equal((await reopened.deliveries.byId(r.deliveryId))?.attempt,0); } finally { reopened.close(); }
 });
 
@@ -75,6 +80,8 @@ test('a late transaction failure rolls back session, turn, delivery and draft ma
   f.store.db.exec("CREATE TRIGGER fail_thread_receipt BEFORE INSERT ON human_thread_launch_receipts BEGIN SELECT RAISE(ABORT, 'simulated crash'); END");
   await assert.rejects(f.service.launch(alice,{draftId:'draft',commandId:'first',revision:1,...f.body}),/simulated crash/);
   assert.deepEqual(counts(f.store),[0,0,0,0,0,0,0]);
+  assert.equal(Number(f.store.db.prepare('SELECT count(*) n FROM session_provenance').get()!.n),0);
+  assert.equal(Number(f.store.db.prepare("SELECT count(*) n FROM audit_log WHERE action='session.created'").get()!.n),0);
   assert.equal(f.drafts.get('alice','draft')?.acceptedRevision,null);
   f.store.db.exec('DROP TRIGGER fail_thread_receipt');
   const accepted=value(await f.service.launch(alice,{draftId:'draft',commandId:'retry',revision:1,...f.body}));

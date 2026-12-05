@@ -905,7 +905,7 @@ const threadToolPolicy = createSqliteThreadToolPolicy(store.db);
 const threadOpenPrincipal = (id: string) => loadActor(store.users, store.access, id, 'thread-open');
 const threadAgentAuthority = createThreadOpenAgentAuthority({
   evidence: createThreadOpenAgentEvidence(store.db), policy: threadToolPolicy, now: deps.now,
-  supportsStarted: worker => serverGateway?.gateway.supportsWorkerTurnStarted?.(worker) === true,
+  supportsStarted: (worker, agent) => serverGateway?.gateway.supportsWorkerTurnStarted?.(worker, agent) === true,
   loadPrincipal: threadOpenPrincipal, checkBinding: threadLaunch.check,
   currentDispatch: createThreadOpenRuntimeProof({
     isTurnDispatchActive: tuple => serverGateway?.gateway.isTurnDispatchActive?.(tuple) === true

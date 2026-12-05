@@ -381,6 +381,7 @@ interface Registered {
   optionReceipt: boolean;
   branchAttempt: boolean;
   branchAttemptAgents: Set<string>;
+  turnStartedAgents: Set<string>;
   helloAgents: AgentDto[];
   /** Attempts sent on this connection only; never restored on reconnect. */
   branchAttempts: Map<string, { attemptId: string; sourceRef: string }>;
@@ -725,9 +726,9 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     const entry=online(input.workerId), start=starts.get(input.sessionId), dispatch=start?.receiptDispatch;
     return !!entry?.turnStarted && !!entry.socket && entry.socket.readyState===WebSocket.OPEN && !!start && start.socket===entry.socket && start.workerId===input.workerId && start.attemptId===input.startAttemptId && placement.get(input.sessionId)===input.workerId && supportsTurnReceipt(input.sessionId,input.workerId,input.startAttemptId) && !!dispatch?.started && dispatch.deliveryId===input.deliveryId && dispatch.dispatchAttemptId===input.dispatchAttemptId;
   }
-  function supportsWorkerTurnStarted(workerId:string):boolean {
+  function supportsWorkerTurnStarted(workerId:string,agentId?:string):boolean {
     const entry=online(workerId);
-    return !!entry?.turnStarted && !!entry.socket && entry.socket.readyState===WebSocket.OPEN && canInvoke(entry.capabilities,'sessions');
+    return !!entry?.turnStarted && (agentId===undefined || (entry.turnStartedAgents.has(agentId) && entry.helloAgents.some(agent=>agent.id===agentId) && entry.agents.some(agent=>agent.id===agentId))) && !!entry.socket && entry.socket.readyState===WebSocket.OPEN && canInvoke(entry.capabilities,'sessions');
   }
   function supportsTeamThreadEnvironment(environment: import('@agent-hub/domain').TeamThreadEnvironment, workspaceRoot: string): boolean {
     const entry = online(environment.workerId);
@@ -1567,6 +1568,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
           optionReceipt: frame.capabilities?.includes(WORKER_CAPABILITY_OPTION_RECEIPT) === true,
           branchAttempt: frame.capabilities?.includes(WORKER_CAPABILITY_BRANCH_ATTEMPT) === true,
           branchAttemptAgents: new Set(frame.branchAttemptAgents ?? []),
+          turnStartedAgents: new Set(frame.turnStartedAgents ?? []),
           helloAgents: frame.agents,
           branchAttempts: new Map(),
           projectGitBundleImport: frame.capabilities?.includes(WORKER_CAPABILITY_PROJECT_GIT_BUNDLE_IMPORT) === true,

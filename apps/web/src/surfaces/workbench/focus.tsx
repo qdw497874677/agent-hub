@@ -1688,7 +1688,9 @@ export function FocusView({
       </div>
     </div>
     {details.open && account && <ThreadDetailsPanel control={details} inline={splitAvailable && tab === 'chat'}>
-      <ThreadDetailsBody subject={detailsSubject} accountId={account.id} sessionId={detailsSession} bindingId={thread?.bindingId} knownTitle={detailsSession === session.id ? session.title || '对话' : '对话'}
+      <ThreadDetailsBody subject={detailsSubject} accountId={account.id} sessionId={detailsSession} bindingId={thread?.bindingId}
+        expectedSessionId={thread?.sessionId} expectedBindingId={thread?.bindingId}
+        knownTitle={detailsSession === session.id ? session.title || '对话' : '对话'}
         onBrowse={target => {
           if (target.sessionId !== session.id) return false;
           if (groupId !== null) {

@@ -1,9 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { applyEvent, type Session, type SessionEvent } from '@agent-hub/domain';
+import type { Session, SessionEvent } from '@agent-hub/domain';
 import { inTransaction } from './tx.ts';
 import { initializeThreadDraftSchema } from './thread-drafts.ts';
 import { createSqliteThreadOpen } from './thread-open.ts';
+import { writeThreadFirst, type FirstPrincipal } from './thread-first-writer.ts';
 
 export interface LaunchBody {
   text: string; projectId: string; workspaceId: string; workerId: string; agentId: string; model: string;
@@ -61,7 +62,7 @@ export function createThreadLaunch(db: DatabaseSync, saveSession: (session: Sess
     ownsDelivery(sessionId: string, deliveryId: string): boolean {
       return !!db.prepare('SELECT 1 FROM human_thread_turns WHERE session_id=? AND delivery_id=?').get(sessionId,deliveryId);
     },
-    admit(input: {version:string; accountId:string; body:LaunchBody; receipt:LaunchReceipt; binding:LaunchBinding; candidate:Session; event:Prompt; now:number; enroll?:(input:{accountId:string;projectId:string;receipt:LaunchReceipt;binding:LaunchBinding})=>void}) {
+    admit(input: {version:string; accountId:string; principal:FirstPrincipal; body:LaunchBody; receipt:LaunchReceipt; binding:LaunchBinding; candidate:Session; event:Prompt; now:number; enroll?:(input:{accountId:string;projectId:string;receipt:LaunchReceipt;binding:LaunchBinding})=>void}) {
       return inTransaction(db, () => {
         const { accountId, body, receipt:r, binding:b, candidate:s, event, now } = input;
         const semantic = digest(body);
@@ -79,14 +80,8 @@ export function createThreadLaunch(db: DatabaseSync, saveSession: (session: Sess
             db.prepare('SELECT 1 FROM sessions WHERE id=?').get(s.id)) return {kind:'conflict' as const};
         const marked = db.prepare('UPDATE human_thread_draft SET accepted_revision=? WHERE account_id=? AND draft_id=? AND revision=? AND accepted_revision IS NULL').run(r.revision,accountId,r.draftId,r.revision);
         if (Number(marked.changes) !== 1) return {kind:'conflict' as const};
-        saveSession(s);
         db.prepare('INSERT INTO human_threads VALUES(?,?,?,?)').run(r.threadId,accountId,body.projectId,now);
-        db.prepare('INSERT INTO human_thread_bindings VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(r.bindingId,r.threadId,s.id,accountId,body.projectId,body.workspaceId,body.workerId,b.root,body.agentId,body.model,JSON.stringify(body.options));
-        const next = applyEvent(s,event,now);
-        db.prepare('INSERT INTO journal(session_id,seq,type,payload,at,turn) VALUES(?,?,?,?,?,?)').run(s.id,next.lastSeq,'prompt',JSON.stringify(event),now,next.turn);
-        db.prepare('UPDATE sessions SET last_seq=?,turn=?,updated_at=?,status=? WHERE id=?').run(next.lastSeq,next.turn,now,next.status,s.id);
-        db.prepare(`INSERT INTO message_delivery(id,session_id,seq,kind,payload,state,attempt,next_at,created_at,updated_at) VALUES(?,?,?,'prompt',?,'queued',0,?,?,?)`).run(r.deliveryId,s.id,next.lastSeq,JSON.stringify({text:body.text,parts:[]}),now,now,now);
-        db.prepare('INSERT INTO human_thread_turns VALUES(?,?,?,?,?,?)').run(r.turnId,r.threadId,r.bindingId,s.id,r.deliveryId,next.lastSeq);
+        const next=writeThreadFirst(db,saveSession,{session:s,threadId:r.threadId,bindingId:r.bindingId,turnId:r.turnId,deliveryId:r.deliveryId,accountId,projectId:body.projectId,workspaceId:body.workspaceId,workerId:body.workerId,root:b.root,agentId:body.agentId,model:body.model,options:body.options,event,deliveryText:body.text,now,principal:input.principal,actor:{kind:'human'}});
         db.prepare('INSERT INTO human_thread_launch_receipts VALUES(?,?,?,?,?,?,?,?,?,?)').run(accountId,r.draftId,r.commandId,r.revision,r.threadId,r.bindingId,r.turnId,s.id,r.deliveryId,semantic);
         input.enroll?.({accountId,projectId:body.projectId,receipt:r,binding:b});
         return {kind:'accepted' as const,receipt:r,event,status:next.status,seq:next.lastSeq};

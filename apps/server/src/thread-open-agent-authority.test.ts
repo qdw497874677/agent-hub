@@ -20,7 +20,8 @@ test('live personal author, SQL dispatch and grant are required; historical rece
   const project=createProject({name:'p',now:1,teamId:'team',createdBy:alice.user.id});assert.ok(project.ok);await store.projects.save(project.value);
   const ws=newWorkspace({projectId:project.value.id,workerId:'w1',path:join(dir,'work'),kind:'long_lived',source:'linked',now:1});assert.ok(ws.ok);await store.workspaces.save(ws.value);
   const mem=inMemoryDeps();mem.agents.push({id:asAgentId('codex'),label:'Codex',models:['m1'],defaultModel:'m1',options:[],capabilities:{prompt:{state:'available'}} as AgentDescriptor['capabilities']});
-  mem.workers.push({workerId:'w1',label:'one',origin:'remote',state:'online',agentIds:['codex'],agentModels:[{agentId:'codex',models:['m1'],defaultModel:'m1',readiness:{state:'ready'}}]});
+  mem.agents.push({id:asAgentId('acp'),label:'ACP',models:['m1'],defaultModel:'m1',options:[],capabilities:{prompt:{state:'available'}} as AgentDescriptor['capabilities']});
+  mem.workers.push({workerId:'w1',label:'one',origin:'remote',state:'online',agentIds:['codex','acp'],agentModels:[{agentId:'codex',models:['m1'],defaultModel:'m1',readiness:{state:'ready'}},{agentId:'acp',models:['m1'],defaultModel:'m1',readiness:{state:'ready'}}]});
   const access=createAccessPolicy({users:store.users,settings:store.settings,enrollment:store.enrollment,gateway:mem.deps.gateway});
   const base={...mem.deps,projects:store.projects,sessions:store.sessions,workspaces:store.workspaces,tasks:store.tasks,access,queue:createSessionQueue(),now:Date.now};
   const launch=createThreadLaunchService(base,store,async()=>ok(null));
@@ -34,11 +35,13 @@ test('live personal author, SQL dispatch and grant are required; historical rece
   const ctx={grant,now:Date.now()},evidence=createThreadOpenAgentEvidence(store.db),policy=createSqliteThreadToolPolicy(store.db);
   let generation=true;
   let supported=true;
-  const authority=createThreadOpenAgentAuthority({evidence,policy,now:Date.now,loadPrincipal:id=>loadActor(store.users,store.access,id,'thread-tool'),checkBinding:launch.check,supportsStarted:()=>supported,currentDispatch:a=>generation&&a.startAttemptId==='start'&&a.dispatchAttemptId==='dispatch'&&a.deliveryId===r.deliveryId});
+  const authority=createThreadOpenAgentAuthority({evidence,policy,now:Date.now,loadPrincipal:id=>loadActor(store.users,store.access,id,'thread-tool'),checkBinding:launch.check,supportsStarted:(_worker,agent)=>supported&&agent!=='acp',currentDispatch:a=>generation&&a.startAttemptId==='start'&&a.dispatchAttemptId==='dispatch'&&a.deliveryId===r.deliveryId});
   assert.deepEqual(await authority.extraScopes(session,actor),[THREAD_OPEN_TOOL_SCOPE,THREAD_OPEN_RECEIPT_TOOL_SCOPE]);
   supported=false;assert.deepEqual(await authority.extraScopes(session,actor),[]);supported=true;
   store.db.prepare("UPDATE human_thread_bindings SET agent_id='acp' WHERE session_id=?").run(r.sessionId);store.db.prepare("UPDATE sessions SET agent_id='acp' WHERE id=?").run(r.sessionId);
   assert.deepEqual(await authority.extraScopes(session,actor),[]);
+  const arbitrary=createThreadOpenAgentAuthority({evidence,policy,now:Date.now,loadPrincipal:id=>loadActor(store.users,store.access,id,'thread-tool'),checkBinding:launch.check,supportsStarted:(_worker,agent)=>agent==='acp',currentDispatch:()=>false});
+  assert.deepEqual(await arbitrary.extraScopes(session,actor),[THREAD_OPEN_TOOL_SCOPE,THREAD_OPEN_RECEIPT_TOOL_SCOPE]);
   store.db.prepare("UPDATE human_thread_bindings SET agent_id='codex' WHERE session_id=?").run(r.sessionId);store.db.prepare("UPDATE sessions SET agent_id='codex' WHERE id=?").run(r.sessionId);
   assert.equal(await authority.actorFor(ctx),null); // queued is not proof
   assert.equal(await store.deliveries.claimSend(r.deliveryId,Date.now(),{workerId:'w1',startAttemptId:'start',dispatchAttemptId:'dispatch',afterSeq:1}),true);

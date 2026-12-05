@@ -57,6 +57,7 @@ export function createCodexRuntime(options: CodexRuntimeOptions = {}): AgentRunt
 
   return {
     descriptor,
+    correlatedTurnStarted: true,
     async start(spec: StartSpec): Promise<Result<RuntimeSession, DomainError>> {
       if (spec.provider !== undefined) {
         return failed(invalid('Codex 暂时不支持 hub 模型提供商，请用 opencode / pi'));
@@ -437,7 +438,7 @@ class CodexSession implements RuntimeSession {
       sandbox: this.settings.sandbox
     };
     if (this.settings.model !== '') params['model'] = this.settings.model;
-    const config = codexMcpConfig(spec.mcp, spec.tools?.token);
+    const config = codexMcpConfig(spec.mcp, spec.tools);
     if (config !== null) params['config'] = config;
     const instructions = developerInstructions(spec.assets);
     if (instructions !== '') params['developerInstructions'] = instructions;
@@ -715,11 +716,24 @@ function sandboxPolicyFor(sandbox: string): Record<string, unknown> {
   }
 }
 
+/** Reserved for the worker's own relay; an asset cannot override this entry. */
+export const CODEX_HUB_MCP_SERVER = 'agent-hub';
+
+/** Worker creates this exact loopback endpoint; never send the session bearer elsewhere. */
+function workerMcpUrl(value: string, path: string): boolean {
+  const match = /^http:\/\/127\.0\.0\.1:(\d{1,5})(\/[^?#]*)$/.exec(value);
+  if (!match || match[2] !== path) return false;
+  const port = Number(match[1]);
+  return port >= 1 && port <= 65535;
+}
+
 /** `thread/start.config.mcp_servers`：stdio 的 env 里是已展开的密钥，只进这个进程。 */
-function codexMcpConfig(mcp: readonly McpLaunch[] | undefined, token: string | undefined): Record<string, unknown> | null {
-  if (mcp === undefined || mcp.length === 0) return null;
+export function codexMcpConfig(mcp: readonly McpLaunch[] | undefined, tools: StartSpec['tools']): Record<string, unknown> | null {
   const servers: Record<string, unknown> = {};
-  for (const server of mcp) {
+  const token = tools?.token;
+  const relay = tools?.transport === 'relay' && token && workerMcpUrl(tools.url, '/mcp') ? tools.url : null;
+  for (const server of mcp ?? []) {
+    if (server.name === CODEX_HUB_MCP_SERVER) continue;
     if (server.transport === 'stdio') {
       servers[server.name] = {
         command: server.command,
@@ -730,9 +744,13 @@ function codexMcpConfig(mcp: readonly McpLaunch[] | undefined, token: string | u
     }
     servers[server.name] = {
       url: server.url,
-      ...(token === undefined || token === '' ? {} : { http_headers: { Authorization: `Bearer ${token}` } })
+      ...(!relay || server.url !== `${relay}/${encodeURIComponent(server.name)}` ? {} : { http_headers: { Authorization: `Bearer ${token}` } })
     };
   }
+  if (relay) {
+    servers[CODEX_HUB_MCP_SERVER] = { url: relay, http_headers: { Authorization: `Bearer ${token}` } };
+  }
+  if (Object.keys(servers).length === 0) return null;
   return { mcp_servers: servers };
 }
 
