@@ -107,6 +107,8 @@ export interface TurnHint {
   readonly detail: string;
   readonly stage: TurnHintStage;
   readonly phase: 'sending' | 'queued' | 'starting' | 'waiting' | 'writing' | 'tool' | 'tool-wait';
+  readonly seconds?: number;
+  readonly deliveryId?: string;
 }
 
 export interface TurnHintInput {
@@ -129,6 +131,10 @@ const RUNTIME_ACTIVITY: ReadonlySet<TurnPhase> = new Set<TurnPhase>(['writing', 
 
 export function turnHint({ pending, delivery, deliveries, progress, withdrawQueued = false, uncertainDeliveryIds = [], queueReason }: TurnHintInput): TurnHint | null {
   const allDeliveries = [...deliveries];
+  // The attested active delivery, not a later queued prompt, owns this clock.
+  if (progress?.deliveryId && progress.seconds !== null && allDeliveries.some(d => d.id === progress.deliveryId && d.state === 'sending') && !uncertainDeliveryIds.includes(progress.deliveryId)) {
+    return { text: progress.label, detail: progress.detail, stage: 'runtime', phase: progress.phase, seconds: progress.seconds, deliveryId: progress.deliveryId };
+  }
   // 1. 本地还有一条比 `delivery` 更晚的消息（没回执，或已有回执但还没写进对话）：
   //    当前这一句是它，运行时进度属于上一句，不能借来说它。
   const newest = pending[pending.length - 1];

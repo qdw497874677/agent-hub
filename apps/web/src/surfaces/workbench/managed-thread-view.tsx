@@ -9,8 +9,38 @@ export const choiceKey = (choice: Pick<ManagedChoice, 'agentId' | 'model'>) => J
 
 const labels: Record<string, string> = { prompt: '消息', steer: '补充当前轮', text: '回复', thinking: '思考', tool_call: '工具调用', tool_result: '工具结果', artifact: '产物', ended: '本轮结束', diagnostic: '提示', context_usage: '上下文', compaction: '上下文整理', approval: '审批记录', subagent: '子会话', unavailable: '记录不可显示' };
 
+/** Timing is an authorized server projection; a cursor association must be independently proven. */
+export interface ManagedTurnTiming {
+  active?: { turnId: string; startedAt: number };
+  latestCompleted?: { turnId: string; startedAt: number; endedAt: number };
+}
+
+function duration(startedAt: number, endedAt: number): string | null {
+  if (!Number.isSafeInteger(startedAt) || !Number.isSafeInteger(endedAt) || startedAt < 0 || endedAt < startedAt) return null;
+  const seconds = Math.floor((endedAt - startedAt) / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  const rest = seconds % 60;
+  return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}` : `${minutes}:${String(rest).padStart(2, '0')}`;
+}
+
+/** Local ticking is isolated from the timeline and composer; server polling owns the actual state. */
+function ManagedActiveTurn({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [startedAt]);
+  const elapsed = duration(startedAt, now);
+  return <div className="flex min-h-8 items-center gap-2 text-meta text-secondary">
+    <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+    <span>运行中</span>{elapsed !== null ? <span className="inline-block min-w-[8ch] tabular-nums">· 已用时 {elapsed}</span> : null}
+  </div>;
+}
+
 /** Event origin is never inferred from the currently selected draft recipient. */
-export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loading, error, onMore, onRetry, approval }: {
+export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loading, error, onMore, onRetry, approval, timing, completedEvent }: {
   events: readonly ManagedEvent[];
   sourceLabel: (event: ManagedEvent) => string | null;
   accountId: string;
@@ -20,12 +50,19 @@ export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loadi
   onMore: () => void;
   onRetry: () => void;
   approval?: (event: ManagedEvent) => ReactNode;
+  timing?: ManagedTurnTiming;
+  /** Only pass a cursor when it is proven to be the ended event for this exact turn. */
+  completedEvent?: { turnId: string; cursor: number };
 }) {
   const groups: ManagedEvent[] = [];
   let boundary = false;
   for (const item of events) {
     const kind = item.event.kind;
-    if (kind === 'ended') { boundary = true; continue; }
+    if (kind === 'ended') {
+      boundary = true;
+      if (timing?.latestCompleted?.turnId === completedEvent?.turnId && item.cursor === completedEvent?.cursor) groups.push(item);
+      continue;
+    }
     if (kind === 'context_usage') continue;
     const previous = groups.at(-1);
     if (!boundary && (kind === 'text' || kind === 'thinking') && typeof item.bindingId === 'string' && previous?.event.kind === kind && previous.bindingId === item.bindingId && previous.event.subagentId === item.event.subagentId && typeof previous.event.delta === 'string' && typeof item.event.delta === 'string') {
@@ -41,6 +78,11 @@ export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loadi
       const origin = sourceLabel(item);
       const author = event.author && typeof event.author === 'object' ? event.author as { id?: unknown; name?: unknown } : null;
       const authorLabel = author && typeof author.id === 'string' && author.id === accountId ? '你' : author && typeof author.name === 'string' && author.name.trim() ? author.name : '发送者';
+      if (kind === 'ended') {
+        const completed = timing?.latestCompleted;
+        const elapsed = completed ? duration(completed.startedAt, completed.endedAt) : null;
+        return elapsed === null ? null : <p key={item.cursor} className="min-h-8 text-meta text-tertiary tabular-nums">本轮结束 · 用时 {elapsed}</p>;
+      }
       if (kind === 'turn-not-sent') return <p key={item.cursor} role="status" className="text-meta text-secondary">{authorLabel}的排队消息未发送。{event.reason === 'author-or-environment-unavailable' ? '参与资格或执行环境已变化。' : null}</p>;
       if (kind === 'tool_call' || kind === 'tool_result') return <details key={item.cursor} className="text-meta text-secondary"><summary className="cursor-pointer">{labels[kind]}{typeof event.name === 'string' ? ` · ${event.name}` : ''}</summary>{details.slice(1).map((value, i) => <pre key={i} className="whitespace-pre-wrap break-words">{value}</pre>)}</details>;
       return <article key={item.cursor} className="rounded-md border border-hair bg-panel px-4 py-3">
@@ -49,6 +91,7 @@ export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loadi
         {kind === 'approval' ? approval?.(item) : null}
       </article>;
     })}
+    {timing?.active ? <ManagedActiveTurn key={timing.active.turnId} startedAt={timing.active.startedAt} /> : null}
     {loading ? <p role="status" className="text-sub text-secondary">正在读取对话…</p> : null}
     {error ? <p role="alert" className="text-sub text-secondary">{error} <button type="button" className="text-link underline" onClick={onRetry}>重试</button></p> : null}
     {!loading && !error && events.length === 0 ? <p className="text-sub text-tertiary">暂无对话记录。</p> : null}

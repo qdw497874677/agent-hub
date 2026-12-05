@@ -14,6 +14,7 @@ import {
   wsGroupRemove,
   wsNewWorktree,
   wsRunSetup,
+  wsRunProjectScript,
   wsClone,
   wsInspect,
   wsCheckRepo,
@@ -34,6 +35,7 @@ import {
   filesFind,
   filesHead,
   filesBranchBase,
+  filesCompareBranch,
   filesRestore,
   filesCheckpoint,
   filesDropRefs,
@@ -131,6 +133,11 @@ function serveWorkspaceGit(port: RpcPort, files: WorkerFiles | undefined, gitOpt
   port.handle(wsClone, async (input) => unwrapSettled(await need().clone(input)));
   port.handle(wsAddWorktree, async (input) => unwrapSettled(await need().addWorktree(input)));
   port.handle(wsRunSetup, async (input) => unwrap(await need().runSetup(input)));
+  port.handle(wsRunProjectScript, async (input) => {
+    const method = need().runProjectScript;
+    if (!method) throw new RpcFailure('unsupported', '不支持安全运行项目脚本');
+    return unwrap(await method(input));
+  });
   port.handle(wsStatus, async ({ path }) => unwrap(await need().status(path)));
   port.handle(wsSaveWip, async ({ path, message, auth }) => unwrap(await need().saveWip(path, message, auth)));
   port.handle(wsPreview, async ({ path, maxPatchBytes, redactSensitive }) => {
@@ -223,6 +230,7 @@ function serveWorkspaceBrowser(port: RpcPort, files: WorkerFiles | undefined): v
   port.handle(filesRestore, async ({ root, commit, safetyRef }) => unwrap(await need().restore(root, commit, safetyRef)));
   port.handle(filesHead, async ({ root }) => ({ head: unwrap(await need().head(root)) }));
   port.handle(filesBranchBase, async ({ root }) => unwrap(await need().branchBase(root)));
+  port.handle(filesCompareBranch, async ({ root, branch, expectedRepo }) => unwrap(await need().compareBranch!(root, branch, expectedRepo)));
   port.handle(filesWatch, async ({ watchId, root, paths }) => {
     watches.get(watchId)?.();
     const stop = unwrap(

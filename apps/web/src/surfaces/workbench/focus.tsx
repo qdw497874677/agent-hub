@@ -6,6 +6,8 @@ import { useCoordinators } from '../../shell/coordinators.ts';
 import { useDelegations } from '../../shell/delegations.ts';
 import { DelegationOriginBanner, DelegationPanel } from './delegation-panel.tsx';
 import { ManagedThreadChat } from './managed-thread-chat.tsx';
+import { ThreadDetailsButton, ThreadDetailsPanel, useThreadDetails } from './thread-details.tsx';
+import { ThreadDetailsBody } from './thread-details-body.tsx';
 import { AttentionAutoAck } from '../../atoms/attention.tsx';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ArtifactDto, AttachmentInputDto, CanvasDto, SessionDto } from '../../shell/api.ts';
@@ -48,8 +50,8 @@ import { WorkspaceSheet } from './workspace-sheet.tsx';
 import { gitApi } from '../../shell/api.ts';
 import { FileLinksContext, type FileLinks } from '../../atoms/file-links.tsx';
 import { useOpenWorkspaceResource } from '../../atoms/workspace-resource-context.ts';
-import { SESSION_TABS, readStoredTab, sessionTabLabel, storeTab, type SessionTab } from '../../atoms/session-tabs.ts';
-import { DevelopmentServicesButton, useDevelopmentServices } from './development-services.tsx';
+import { readStoredTab, sessionTabLabel, storeTab, type SessionTab } from '../../atoms/session-tabs.ts';
+import { useDevelopmentServices } from './development-services.tsx';
 import { RewindDialog } from '../../atoms/rewind-dialog.tsx';
 import { forkBlockedHint, inheritedBlocks, multipleAuthors, waitingForReply, type Block, type LiveSession, type StreamState } from '../../atoms/live.ts';
 import { ContextMeter } from '../../atoms/context-meter.tsx';
@@ -184,6 +186,9 @@ export function FocusView({
   documentTabs, globalNav, projectNav, streamState, documentHost, isOriginActive, initialTarget, directBotId, thread, legacyThread
 }: Props) {
   const account = useAccount();
+  const detailsSubject = thread ? { kind: 'thread' as const, id: thread.threadId } : { kind: 'session' as const, id: session.id };
+  const detailsSession = thread?.sessionId ?? session.id;
+  const details = useThreadDetails(JSON.stringify([account?.id, detailsSubject, detailsSession, thread?.bindingId]));
   const originLife = useRef<object | null>(null);
   const originToken = useMemo(() => ({}), [account?.id, canvas.project.id, documentHost, session.id]);
   useLayoutEffect(() => {
@@ -245,7 +250,6 @@ export function FocusView({
     return () => observer.disconnect();
   }, []);
   const splitAvailable = viewWidth >= 900;
-  const veryNarrow = viewWidth > 0 && viewWidth < 420;
   // #289：<360px 时标签入口和 ＋ 都在第一层，状态胶囊只留点，避免把会话标题挤成一个字。
   const tightHeader = viewWidth > 0 && viewWidth < 360;
   const splitChanges = splitAvailable && tab === 'changes' && !expandedChanges;
@@ -408,11 +412,11 @@ export function FocusView({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || tab === 'chat' || event.defaultPrevented || !viewRef.current?.contains(document.activeElement) || document.querySelector('[role="dialog"]')) return;
-      event.preventDefault(); setTab('chat'); (viewRef.current?.querySelector<HTMLButtonElement>(`#session-tab-${tab}`) ?? moreRef.current)?.focus();
+      event.preventDefault(); setTab('chat'); details.trigger.current?.focus();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [tab]);
+  }, [tab, details.trigger]);
   // 换会话：上一条会话的引用不该再往新草稿里写
   useEffect(() => {
     setQuote(null);
@@ -549,7 +553,6 @@ export function FocusView({
   const settle = settleGate({ settled, status });
   // 改名、分叉、收起、常驻、删除后的缓存改写：和侧栏行菜单是同一份（atoms/use-session-actions.ts）。
   const actions = useSessionActions(canvas.project.id);
-  const tabs = SESSION_TABS.filter((item) => item !== 'chat');
   const agentLabel = agent?.label ?? session.agentId;
   const lastSeq = live?.lastSeq ?? session.lastSeq;
   // 这一轮结束了、后台还在跑（会话保活）：块序列里还在陆续有东西来，就低调说一句。
@@ -689,7 +692,8 @@ export function FocusView({
       ? null
       : attention.data?.items.find((item) => item.sessionId === session.id && item.phase === 'needs_answer') ?? null;
   // 发了消息之后的那段空窗：说出「在启动 / 在等 / 在写 / 在用哪个工具」，秒数自己往前走。
-  const progress = useTurnProgress(session.id, blocks, turnRunning, agentLabel);
+  const uncertainDeliveryIds = uncertainTurnDeliveryIds(status, deliveriesBySeq.values(), live?.uncertainDeliveryIds);
+  const progress = useTurnProgress(session.id, blocks, turnRunning, agentLabel, deliveriesBySeq.values(), live?.endedDeliveryIds ?? [], uncertainDeliveryIds);
   const forkHint = forkBlockedHint({ lastSeq, turnRunning, denied: agent?.capabilities.fork.state === 'denied' });
   // 回合结束（状态变了）刷新改动数：agent 可能刚改过文件
   useEffect(() => {
@@ -747,12 +751,11 @@ export function FocusView({
   // 以前它们会被抽到输入框上方的独立区块，一条消息在「列表末尾 → 底部区块 → 列表中间」
   // 跳三次，观感很碎，所以现在只打标不改变顺序。
   const held = heldPromptSeqs(deliveriesBySeq);
-  const uncertainDeliveryIds = uncertainTurnDeliveryIds(status, deliveriesBySeq.values(), live?.uncertainDeliveryIds);
   const uncertainTurn = uncertainDeliveryIds.length > 0;
   const canInterrupt = turnRunning && !uncertainTurn && startupState !== 'offline' && !explicitlyOffline;
   const uncertainSeqs = new Set([...deliveriesBySeq.values()].filter((item) => uncertainDeliveryIds.includes(item.id)).map((item) => item.seq));
-  // 设计 01：还没发出去的排队消息放在输入框上方，时间线里不画；送达后才作为普通消息出现。
-  const stack = queuedStack(deliveriesBySeq.values(), blocks);
+  // 只有确有阻塞的消息才进入队列；同一队列在桌面记录末尾或窄屏输入框上方出现一次。
+  const stack = queuedStack(deliveriesBySeq.values(), blocks, queueReason);
   const placedBlocks = placeAfterTurns(blocks, deliveriesBySeq.values(), live?.endedSeqs);
   const timelineBlocks = markQueued(neutralizeUncertainStops(withoutPrompts(placedBlocks, stack.hidden), uncertainSeqs, held), held);
   const approvalBlocks = useMemo(() => timelineBlocks.filter((block): block is Extract<typeof block, { kind: 'approval' }> => block.kind === 'approval'), [timelineBlocks]);
@@ -860,17 +863,26 @@ export function FocusView({
   });
   // 断线后的旧输出不能证明此刻仍在运行；送达层的独立反馈则仍然显示。
   const visibleHint = syncState && hint?.stage === 'runtime' ? null : hint;
+  const hintSeq = visibleHint?.deliveryId
+    ? [...deliveriesBySeq.values()].find((item) => item.id === visibleHint.deliveryId)?.seq
+    : lastPrompt;
   // 记录不完整时，隐藏运行时提示不应让气泡重新冒出被动的「发送中」。
   // 不确定送达仍须可见；失败和需要操作的排队状态由 DeliveryNote 自己保留。
   const lastDelivery = lastPrompt === undefined ? undefined : deliveriesBySeq.get(lastPrompt);
   // 批准卡仍然保留原有回合和停止行为；只让动画为尚未处理的批准让位。
-  const currentTurn = lastPrompt === undefined ? blocks : blocks.filter((block) => block.seq > lastPrompt);
+  const currentTurn = hintSeq === undefined ? blocks : blocks.filter((block) => block.seq > hintSeq);
   const hasPendingApproval = currentTurn.some((block) => block.kind === 'approval' && block.resolved === null);
   const hintPlacement = turnHintPlacement(visibleHint, hasPendingApproval,
     lastDelivery?.state === 'sending' && (newestPending === undefined || newestPending.seq === lastPrompt));
   const quietLastPrompt = delivery.pending.length === 0 && (hintPlacement !== null || (
     Boolean(syncState) && !(lastDelivery && uncertainDeliveryIds.includes(lastDelivery.id))
   ));
+  const queue = <QueuedStack
+    items={stack.items} editingId={editingQueued?.id ?? null} running={turnRunning}
+    note={queuedStackNote(stack.items[0] ? queuedDeliveryText(stack.items[0].seq, deliveriesBySeq.values(), uncertainDeliveryIds, queueReason) : '', turnRunning)}
+    narrow={narrow} onEdit={startEditQueued} onRemove={removeQueued} onPromote={promoteQueued}
+    onRetry={startupState === 'failed' ? retryQueued : undefined}
+  />;
   // 输入框上方保留上下文用量和桌面分支；窄屏通过工作区入口查看分支。
   const showStatusRow = Boolean(live?.contextUsage || (!narrow && (gitState?.isGit || repo.isCombo)));
   const openTurn = (turn: number) => showChanges({ base: `turn:${turn}` });
@@ -1032,7 +1044,7 @@ export function FocusView({
   }
 
   return (
-    <div ref={viewRef} data-focus-view className="flex min-h-0 flex-1 bg-canvas">
+    <div ref={viewRef} data-focus-view className="relative flex min-h-0 min-w-0 flex-1 bg-canvas">
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {legacyThread ? <div className="border-b border-hair px-4 py-2 text-meta text-secondary">这条会话有只读历史。 <a className="text-link underline" href={formatRoute({ page: 'thread', threadId: legacyThread.threadId })}>查看历史对话</a></div> : null}
       <header
@@ -1089,33 +1101,19 @@ export function FocusView({
           compact={tightHeader}
         /> : null}
         {documentTabs ?? (narrow && !independentWorkdir ? <SessionSwitcher canvas={canvas} session={session} compact status={status} lastSeq={live?.lastSeq ?? session.lastSeq} onOpen={onOpenSession} /> : null)}
-        {!veryNarrow ? <div role="toolbar" aria-label="会话工具" data-testid="session-tabs" className="flex min-w-7 shrink items-center gap-0.5 overflow-x-auto">
-          {tabs.map((t) => <button key={t} type="button" id={`session-tab-${t}`} data-testid={`session-tab-${t}`} aria-pressed={tab === t} aria-label={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} onClick={() => { setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} className={`min-h-[44px] rounded-sm text-meta ${narrow ? 'min-w-7 px-1' : 'px-2'} ${tab === t ? 'border-b-2 border-sage text-primary' : 'text-tertiary hover:text-primary'}`}>{narrow ? <span aria-hidden>{t === 'files' ? '▤' : t === 'changes' ? '◫' : 'ⓘ'}</span> : sessionTabLabel(t, t === 'changes' ? changeCount : undefined)}</button>)}
-        </div> : null}
-        {!narrow ? <DevelopmentServicesButton /> : null}
+        {account && <ThreadDetailsButton control={details} compact={viewWidth < 600} />}
         <span className="flex shrink-0 items-center">
-          {thread?.managed ? (veryNarrow ? <Dropdown label="工具" icon="⋯" triggerRef={moreRef}>{close => <MenuGroup label="工作区工具">{tabs.map(t => <MenuItem key={t} title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} onClick={() => { close(); setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} />)}</MenuGroup>}</Dropdown> : null) : <Dropdown key={session.id} label="更多" icon="⋯" triggerRef={moreRef} testId="session-more-trigger" menuClassName="max-h-[min(75dvh,640px)] overflow-y-auto overscroll-contain">
+          {thread?.managed ? null : <Dropdown key={session.id} label="更多" icon="⋯" triggerRef={moreRef} testId="session-more-trigger" menuClassName="max-h-[min(75dvh,640px)] overflow-y-auto overscroll-contain">
             {(close) => (
               <SessionMenuPages narrow={narrow}>{(page, navigate) => <>
                 {narrow && page === 'home' ? <MenuGroup label="工具">
                   {onBack ? <MenuItem className="min-h-[44px]" title="返回" onClick={() => { close(); onBack(); }} /> : null}
-                  {developmentServices ? <MenuItem className="min-h-[44px]" title="开发服务" testId="session-more-development-services" onClick={() => { close(); moreRef.current?.focus(); developmentServices.setOpen(true); }} /> : null}
-                  {veryNarrow ? tabs.map((t) => <MenuItem key={t} className="min-h-[44px]" title={sessionTabLabel(t, t === 'changes' ? changeCount : undefined)} testId={`session-more-tool-${t}`} onClick={() => { close(); moreRef.current?.focus(); setExpandedChanges(false); setTab(tab === t ? 'chat' : t); }} />) : null}
-                  <MenuItem className="min-h-[44px]" title="工作区" testId="session-more-workspace" onClick={() => { close(); setWorkspaceOpen(true); }} />
                   {onSearch ? <MenuItem className="min-h-[44px]" title="搜索任务与会话" onClick={() => { close(); onSearch(); }} /> : null}
                   <MenuItem className="min-h-[44px] border-t border-hair" title="会话与显示 ›" testId="session-more-details" onClick={() => navigate('details')} />
                   <MenuItem className="min-h-[44px]" title="会话操作与预设 ›" testId="session-more-actions" onClick={() => navigate('actions')} />
                 </MenuGroup> : null}
                 {narrow && page === 'details' ? <MenuGroup label="会话与显示">
                   <MenuItem title="会话来历" testId="session-more-provenance" onClick={() => { close(); setProvenanceOpen(true); }} />
-                  <MenuItem
-                    title="详情"
-                    hint="查看会话、工作目录和用量"
-                    onClick={() => {
-                      close();
-                      setTab('details');
-                    }}
-                  />
                   <MenuItem
                     title="连接会话…"
                     hint="把这条会话和同项目的其他会话连起来"
@@ -1436,7 +1434,7 @@ export function FocusView({
               <p className="text-meta text-tertiary">这条会话还没有说话。在下面写一句，交给 {agentLabel}。</p>
             ) : null : (
               <FileLinksContext.Provider value={fileLinks}>
-                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? lastPrompt : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds, endedDeliveryIds: live?.endedDeliveryIds, onWithdrawn: restoreToChat }}>
+                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? hintSeq : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds, endedDeliveryIds: live?.endedDeliveryIds, onWithdrawn: restoreToChat }}>
                   {timelineItems.map((item) => {
                     const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false, onRewind: (() => void) | null = null) => (
                       <ChatBlock
@@ -1469,7 +1467,7 @@ export function FocusView({
                     return (
                       <TurnFrag key={index} badge={block.kind === 'prompt' ? badgeBefore(block.seq) : null} onOpen={openTurn}>
                         {renderBlock(item, false, block.kind === 'prompt' && block.seq > 0 ? () => setRewindAt(block.seq) : null)}
-                        {block.kind === 'prompt' && block.seq === lastPrompt && hintPlacement === 'after-prompt' && visibleHint ? <TurnActivity hint={visibleHint} /> : null}
+                        {block.kind === 'prompt' && block.seq === hintSeq && hintPlacement === 'after-prompt' && visibleHint ? <TurnActivity hint={visibleHint} /> : null}
                       </TurnFrag>
                     );
                   })}
@@ -1503,10 +1501,11 @@ export function FocusView({
                   {reason && !uncertainTurn && !['error', 'stopped'].includes(timelineBlocks[timelineBlocks.length - 1]?.kind ?? '') ? (
                     <p role="alert" className="rounded-sm border-l-2 border-rust bg-rust/10 px-3 py-2 text-meta text-rust">{reason}</p>
                   ) : null}
-                  {visibleHint && (hintPlacement === 'end' || (hintPlacement === 'after-prompt' && lastPrompt === undefined)) ? <TurnActivity hint={visibleHint} /> : null}
+                  {visibleHint && (hintPlacement === 'end' || (hintPlacement === 'after-prompt' && hintSeq === undefined)) ? <TurnActivity hint={visibleHint} /> : null}
                 </DeliveryContext.Provider>
               </FileLinksContext.Provider>
             )}
+            {!narrow && !thread && !directBotId ? queue : null}
           </div>
           <div data-follow-spacer aria-hidden="true" />
         </div>
@@ -1609,17 +1608,7 @@ export function FocusView({
             commands={sessionCommands(session, runtimeCommands, forkHint, canInterrupt)}
             projectId={canvas.project.id}
             quote={quote}
-            above={<QueuedStack
-              items={stack.items}
-              editingId={editingQueued?.id ?? null}
-              running={turnRunning}
-              note={queuedStackNote(stack.items[0] ? queuedDeliveryText(stack.items[0].seq, deliveriesBySeq.values(), uncertainDeliveryIds, queueReason) : '', turnRunning)}
-              narrow={narrow}
-              onEdit={startEditQueued}
-              onRemove={removeQueued}
-              onPromote={promoteQueued}
-              onRetry={startupState === 'failed' ? retryQueued : undefined}
-            />}
+            above={narrow ? queue : null}
             editing={editingQueued ? { key: editingQueued.id, text: editingQueued.text, onSave: saveQueued, onCancel: () => setEditingQueued(null) } : null}
           /></HandoffGate>}
           {/* 环境信息留在输入面板下方，和可编辑内容区分开。 */}
@@ -1655,7 +1644,7 @@ export function FocusView({
       </div>
       {tab !== 'chat' || visited.size > 1 ? <div className={`${tab === 'chat' ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-col ${splitAvailable && !expandedChanges ? 'w-1/2 shrink-0 border-l border-hair' : 'flex-1'}`} data-testid="session-tool-panel" data-active-tool={tab}>
         <div className="flex min-h-10 shrink-0 items-center gap-2 border-b border-hair px-3">
-          <button type="button" data-testid="session-back-to-chat" className="min-h-10 text-sub text-link" onClick={() => { setTab('chat'); (viewRef.current?.querySelector<HTMLButtonElement>(`#session-tab-${tab}`) ?? moreRef.current)?.focus(); }}>← 返回对话</button>
+          <button type="button" data-testid="session-back-to-chat" className="min-h-10 text-sub text-link" onClick={() => { setTab('chat'); details.trigger.current?.focus(); }}>← 返回对话</button>
           <span className="flex-1 text-sub text-secondary">{sessionTabLabel(tab, tab === 'changes' ? changeCount : undefined)}</span>
           {refreshing && (tab === 'files' || tab === 'changes') ? <span role="status" data-testid="files-refreshing" className="text-meta text-tertiary">刷新中…</span> : null}
           {tab === 'changes' && splitAvailable ? <button type="button" data-testid="changes-split-toggle" className="min-h-10 text-meta text-link" onClick={() => setExpandedChanges((v) => !v)}>{expandedChanges ? '返回并排' : '展开改动'}</button> : null}
@@ -1687,6 +1676,25 @@ export function FocusView({
       </div> : null}
       </div>
     </div>
+    {details.open && account && <ThreadDetailsPanel control={details} inline={splitAvailable && tab === 'chat'}>
+      <ThreadDetailsBody subject={detailsSubject} accountId={account.id} sessionId={detailsSession} bindingId={thread?.bindingId}
+        onBrowse={target => {
+          if (target.sessionId !== session.id) return false;
+          if (groupId !== null) {
+            // The group's actual execution root and a browsed member are not interchangeable.
+            if (!target.member || !repo.members.some(m => m.workspaceId === target.member)) return false;
+            // Existing changes workspace aggregates all members; repo-specific requests need the scoped reader instead.
+            if (target.tab === 'changes') return false;
+            repo.setSelected(target.member);
+          }
+          details.close(); setExpandedChanges(false); setTab(target.tab); return true;
+        }}
+        onWorkspace={narrow && detailsSession === session.id ? () => { details.close(); setWorkspaceOpen(true); } : undefined}
+        onServices={!thread && developmentServices && detailsSession === session.id ? () => { details.close(); developmentServices.setOpen(true); } : undefined}
+        onSessionChanges={detailsSession === session.id ? () => { details.close(); setExpandedChanges(false); setTab('changes'); } : undefined}
+        sessionChangeCount={detailsSession === session.id ? changeCount : undefined}
+        onSessionDetails={detailsSession === session.id ? () => { details.close(); setTab('details'); } : undefined}/>
+    </ThreadDetailsPanel>}
     </div>
   );
 }

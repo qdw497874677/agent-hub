@@ -223,6 +223,12 @@ async function runTurn(turnId, text) {
 function handleRequest(message) {
   const { id, method, params = {} } = message;
   switch (method) {
+    case 'account/rateLimits/read':
+      if (process.env.FAKE_LIMITS === 'valid') reply(id, {accountId:'private-account',rateLimits:{planType:'private-plan',credits:{balance:'private-billing'},primary:{usedPercent:25,windowDurationMins:300,resetsAt:2000000000},secondary:{usedPercent:60,windowDurationMins:10080,resetsAt:null}}});
+      else if (process.env.FAKE_LIMITS === 'invalid') reply(id, {rateLimits:{primary:{usedPercent:101,windowDurationMins:300}}});
+      else if (process.env.FAKE_LIMITS === 'stale') reply(id, {rateLimits:{primary:{usedPercent:50,windowDurationMins:300,resetsAt:1}}});
+      else replyError(id,-32601,'unsupported');
+      break;
     case 'initialize':
       reply(id, { userAgent: 'fake-codex/0.168.0' });
       return;

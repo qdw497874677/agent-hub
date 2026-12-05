@@ -48,6 +48,7 @@ export interface ConnectorWiringInput {
   readonly secretKey: Buffer;
   readonly sessionLane: ReturnType<typeof createSessionLane>;
   readonly schedules: Schedules;
+  readonly threadAutomations?: { tick(now:number):Promise<void> };
   /** Bot v2 自动化（ADR 0040 §9）：带 bot_id 的绑定由 Bot 开会话、经 Bot 受理投递。不是 Bot 的返回 null，走旧路径。 */
   readonly botAutomations?: {
     spawn(bindingId: string): Promise<Result<Session, DomainError> | null>;
@@ -275,7 +276,7 @@ export function wireConnectors(input: ConnectorWiringInput): ConnectorWiring {
   const connectorHub = createConnectorHub({
     now: deps.now, projects: deps.projects, sessions: deps.sessions, policy: deps.access,
     store: store.connectors,
-    sources: [...(fakeChannel ? [fakeChannel.source] : []), createTimerSource(), githubSource, ...(feishuSource ? [feishuSource] : []), ...(input.botAutomations?.sources ?? [])],
+    sources: [...(fakeChannel ? [fakeChannel.source] : []), createTimerSource({threadAutomations:input.threadAutomations}), githubSource, ...(feishuSource ? [feishuSource] : []), ...(input.botAutomations?.sources ?? [])],
     agentExists: async (projectId, name) => (await messageBus.config(projectId)).roles.some((r) => r.name === name),
     spawn: async ({ bindingId, connector, projectId, agentName, ownerId, title }) => {
       const bot = await input.botAutomations?.spawn(bindingId);

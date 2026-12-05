@@ -134,11 +134,11 @@ test('project.update：什么都不传要明说', async () => {
   assert.deepEqual(updates, []);
 });
 
-test('run.checks：被共享的成员可以跑（#227）', async () => {
+test('run.checks：配置权限不代表运行权限', async () => {
   const { provider, ran } = world(project({ checks: ['true'], createdBy: 'u1', members: ['u2'] }), { actor: 'u2', policy: true });
   const allowed = await provider.call('run.checks', {}, { grant } as never);
-  assert.equal(allowed.ok, true, allowed.ok ? '' : allowed.error.message);
-  assert.equal(ran.length, 1);
+  assert.equal(allowed.ok, false);
+  assert.equal(ran.length, 0);
 });
 
 test('run.checks：不是创建者也没被共享时跑不了（#227）', async () => {
@@ -149,9 +149,9 @@ test('run.checks：不是创建者也没被共享时跑不了（#227）', async 
   assert.deepEqual(ran, []);
 });
 
-test('run.checks：项目所有者可以跑（#227）', async () => {
+test('run.checks：项目所有者没有单独运行授权也不能跑', async () => {
   const { provider, ran } = world(project({ checks: ['true'], createdBy: 'u1' }), { actor: 'u1', policy: true });
   const allowed = await provider.call('run.checks', {}, { grant } as never);
-  assert.equal(allowed.ok, true, allowed.ok ? '' : allowed.error.message);
-  assert.equal(ran.length, 1);
+  assert.equal(allowed.ok, false);
+  assert.equal(ran.length, 0);
 });

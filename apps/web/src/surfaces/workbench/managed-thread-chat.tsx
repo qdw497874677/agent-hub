@@ -12,6 +12,7 @@ type Intent = { messageId: string; text: string; selection: { agentId: string; m
 type Receipt = { threadId: string; turnId: string; messageId: string; ordinal: number; state: 'queued' | 'granted' | 'completed' | 'not-sent'; reason?: string; bindingId?: string; sessionId?: string; deliveryId?: string };
 type Saved = { steerPending?: SteerIntent | null; text: string; pending: Intent | null; consentConflict?: boolean; receipt?: Receipt | null; receipts?: Receipt[]; notSent?: string };
 type Page = { events: ManagedEvent[]; nextCursor: number; hasMore: boolean };
+type TurnTiming = { active?: { turnId: string; startedAt: number }; latestCompleted?: { turnId: string; startedAt: number; endedAt: number; cursor?: number } };
 const empty: Saved = { text: '', pending: null };
 
 /** The unified journal and composer are bound to Thread identity, not to the active Session. */
@@ -38,8 +39,9 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [timing, setTiming] = useState<TurnTiming>({});
   const [choiceError, setChoiceError] = useState('');
-  const [status, setStatus] = useState(saved.steerPending ? '上次补充结果待核对，原请求已保留。' : saved.pending ? '上次提交结果待核对，原请求已保留。' : saved.receipt?.state === 'queued' || saved.receipts?.length ? '有消息已排队，尚未开始执行。可以继续写下一条。' : '');
+  const [status, setStatus] = useState(saved.steerPending ? '上次补充结果待核对，原请求已保留。' : saved.pending ? '上次提交结果待核对，原请求已保留。' : saved.receipt?.state === 'queued' || saved.receipts?.length ? '有消息已受理，等待执行结果。可以继续写下一条。' : '');
   // Confirmed writes are announced once; the timeline is their durable home.
   // A queued, uncertain, or denied write still needs a visible explanation.
   useEffect(() => {
@@ -59,7 +61,7 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
   const busyRef = useRef(false);
   const cursorRef = useRef(0);
   const choicesVersion = useRef(0);
-  const onDenied = useCallback(() => { alive.current = false; setDenied(true); controller.current.abort(); choicesVersion.current++; setEvents([]); setChoices([]); setSelected(''); setAvailability(null); savedRef.current = empty; setSaved(empty); }, []);
+  const onDenied = useCallback(() => { alive.current = false; setDenied(true); controller.current.abort(); choicesVersion.current++; setEvents([]); setChoices([]); setSelected(''); setAvailability(null); setTiming({}); savedRef.current = empty; setSaved(empty); }, []);
   const request = useCallback(async <T,>(path: string, init?: RequestInit) => {
     const response = await managedRequest<T>(accountId, path, init);
     if (response.status === 403 && alive.current && !init?.signal?.aborted) {
@@ -115,6 +117,27 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
   }, [loadEvents, denied]);
   useEffect(() => { if (!denied && thread.canSend) void loadChoices(); else { choicesVersion.current++; setChoices([]); setSelected(''); setChoiceError(''); } }, [loadChoices, denied, thread.canSend]);
   useEffect(() => {
+    if (denied) return;
+    let active = true;
+    let version = 0;
+    const abort = new AbortController();
+    const refresh = async () => {
+      const current = ++version;
+      try {
+        const response = await request<TurnTiming>(`${base}/turn-timing`, { signal: abort.signal, cache: 'no-store' });
+        if (!active || current !== version) return;
+        const value = response.status === 200 ? response.data : {};
+        const validStart = (v: unknown): v is { turnId: string; startedAt: number } => !!v && typeof v === 'object' && typeof (v as { turnId?: unknown }).turnId === 'string' && Number.isSafeInteger((v as { startedAt?: unknown }).startedAt) && Number((v as { startedAt: number }).startedAt) >= 0;
+        const running = validStart(value.active) ? value.active : undefined;
+        const finished = validStart(value.latestCompleted) && Number.isSafeInteger(value.latestCompleted?.endedAt) && value.latestCompleted!.endedAt >= value.latestCompleted!.startedAt ? value.latestCompleted : undefined;
+        setTiming({ ...(running ? { active: running } : {}), ...(finished ? { latestCompleted: finished } : {}) });
+      } catch { if (active && current === version) setTiming({}); }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 4000);
+    return () => { active = false; abort.abort(); window.clearInterval(timer); };
+  }, [base, denied, request]);
+  useEffect(() => {
     if (denied || !thread.canSend) { setAvailability(null); return; }
     let active = true;
     const abort = new AbortController();
@@ -154,7 +177,7 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
       setStatus('');
       return true;
     }
-    if (receipt.state === 'queued') { if (!persist({ ...savedRef.current, text: savedRef.current.text === intent.text ? '' : savedRef.current.text, pending: null, consentConflict: false, receipt: null, receipts: [...(savedRef.current.receipts ?? []).filter(item => item.messageId !== receipt.messageId), receipt] })) return false; setStatus('已排队，尚未开始执行。可以继续写下一条。'); }
+    if (receipt.state === 'queued') { if (!persist({ ...savedRef.current, text: savedRef.current.text === intent.text ? '' : savedRef.current.text, pending: null, consentConflict: false, receipt: null, receipts: [...(savedRef.current.receipts ?? []).filter(item => item.messageId !== receipt.messageId), receipt] })) return false; setStatus('已受理，等待执行结果。可以继续写下一条。'); }
     else {
       if (receipt.state === 'granted' && (!receipt.bindingId || !receipt.sessionId || !receipt.deliveryId)) return false;
       if (!persist({ ...savedRef.current, text: savedRef.current.text === intent.text ? '' : savedRef.current.text, pending: null, consentConflict: false, receipt: null })) return false; setStatus('已受理，等待运行结果。');
@@ -234,7 +257,7 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
   if (denied) return <p role="alert" className="p-4 text-sub text-secondary">当前账号无法访问此对话。</p>;
   return <div className="flex min-h-0 flex-1 flex-col" data-testid="managed-thread-chat">
     <ThreadCollaboration threadId={thread.threadId} accountId={accountId} onDenied={onDenied} />
-    <div className="min-h-0 flex-1 overflow-y-auto"><ManagedTimeline accountId={accountId} events={events} sourceLabel={item => item.agentId ? `${item.agentId}${item.model ? ` · ${item.model}` : ''}` : null} hasMore={hasMore} loading={loading} error={error} onMore={() => void loadEvents(cursor)} onRetry={() => void loadEvents(0, true)} approval={row => accountId ? <ManagedThreadApproval key={`${row.cursor}:${JSON.stringify(row.action)}`} threadId={thread.threadId} accountId={accountId} row={row} onDenied={onDenied} /> : null} /></div>
+    <div className="min-h-0 flex-1 overflow-y-auto"><ManagedTimeline accountId={accountId} events={events} timing={timing} completedEvent={timing.latestCompleted && Number.isSafeInteger(timing.latestCompleted.cursor) && timing.latestCompleted.cursor! > 0 ? { turnId: timing.latestCompleted.turnId, cursor: timing.latestCompleted.cursor! } : undefined} sourceLabel={item => item.agentId ? `${item.agentId}${item.model ? ` · ${item.model}` : ''}` : null} hasMore={hasMore} loading={loading} error={error} onMore={() => void loadEvents(cursor)} onRetry={() => void loadEvents(0, true)} approval={row => accountId ? <ManagedThreadApproval key={`${row.cursor}:${JSON.stringify(row.action)}`} threadId={thread.threadId} accountId={accountId} row={row} onDenied={onDenied} /> : null} /></div>
     {choiceError ? <p role="alert" className="mx-auto w-full max-w-3xl px-4 text-meta text-rust">{choiceError} <button className="underline" onClick={() => void loadChoices()}>重试</button></p> : null}
     {saved.notSent ? <p role="status" className="mx-auto w-full max-w-3xl px-4 text-sub text-secondary">消息未发送。{saved.notSent} <button type="button" className="min-h-[44px] text-link underline" onClick={() => { const { notSent: _notSent, ...rest } = savedRef.current; persist(rest); }}>知道了</button></p> : null}
     {!thread.canSend && status ? <p role="status" className="mx-auto w-full max-w-3xl px-4 text-sub text-secondary">{status}</p> : null}

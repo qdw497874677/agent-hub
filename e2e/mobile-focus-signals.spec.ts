@@ -112,7 +112,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     }
     await page.keyboard.press('Escape');
 
-    // Hub 模型与本机模型并存时，在选择器预告要另建，会话后果由确认层说明。
+    // OpenCode 的本机和 Hub 模型都可供下一条消息选择；浏览本身不切换模型。
     const providerSlug = `e2e-scope-${Date.now().toString(36)}`;
     const seeded = await page.request.post('/api/providers', {
       data: {
@@ -186,7 +186,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     // —— 进了运行时：只说运行时的事实（假 agent 进门控后先吐一句再等放行），
     // 不再挂着「发送中…」，也不再宣称「正在启动」（启动是从没块推断出来的）。
     await expect(hint).toHaveAttribute('data-stage', 'runtime', { timeout: 30_000 });
-    await expect(hint).toHaveText('正在工作…');
+    await expect(hint).toHaveText(/^正在工作 · (?:\d+ 分 )?\d+ 秒$/);
     await expect(hint).toHaveAttribute('data-phase', 'writing');
     await expect(hint).toHaveAttribute('role', 'status');
     await expect(hint.getByTestId('turn-active-spinner')).toHaveCount(0);
@@ -216,7 +216,8 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
       const bubble = log.getByTestId('msg-user').last();
       const box = () => bubble.evaluate((node) => {
         const rect = node.getBoundingClientRect();
-        return { y: rect.top, height: rect.height };
+        // The shell's reconnect banner moves the entire log; no extra delivery row belongs inside it.
+        return { y: rect.top - node.closest('[role="log"]')!.getBoundingClientRect().top, height: rect.height };
       });
       await expect(bubble).toBeVisible();
       const before = await box();
@@ -237,8 +238,8 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
 
     // —— 工作区抽屉：分支、路径、复制、添加仓库、去 git 都在里面
     await expect(page.getByTestId('git-branch')).toHaveCount(0); // 窄屏不再平铺
-    await page.getByTestId('session-more-trigger').click();
-    await page.getByTestId('session-more-workspace').click();
+    await page.getByRole('button', { name: '对话详情', exact: true }).click();
+    await page.getByRole('button', { name: '查看工作区', exact: true }).click();
     const sheet = page.getByTestId('workspace-sheet');
     await expect(sheet).toBeVisible();
     await expect(sheet.getByTestId('workspace-branch')).toHaveText('main');
@@ -255,11 +256,12 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     await page.keyboard.press('Escape');
     await expect(sheet).toHaveCount(0);
 
-    // —— 换提供商的提醒：标记「新建会话」；输入区下面不再常驻一行
+    // —— 跨来源的实际模型行在选择器内，浏览不触发新建会话。
     await expect(page.getByTestId('hub-switch-note')).toBeHidden();
     await page.getByTestId('session-model-trigger').click();
-    const crossSource = page.getByTestId('new-session-with-model').and(page.locator(`[data-model-id="hub-${providerSlug}/scope1"]`));
-    await expect(crossSource).toContainText('新建会话');
+    const crossSource = page.getByRole('option').and(page.locator(`[data-model-id="hub-${providerSlug}/scope1"]`));
+    await expect(crossSource).toContainText('Hub');
+    await expect(crossSource).not.toContainText('新建会话');
     if (SHOTS) await page.screenshot({ path: join(SHOTS, 'mobile-model-note.png') });
     await page.keyboard.press('Escape');
     await expect(crossSource).toHaveCount(0);
@@ -267,8 +269,8 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     // —— 320：一格也不横向溢出，入口还在
     await page.setViewportSize({ width: 320, height: 720 });
     await expect(hint).toBeVisible();
-    await page.getByTestId('session-more-trigger').click();
-    await expect(page.getByTestId('session-more-workspace')).toBeVisible();
+    await page.getByRole('button', { name: '对话详情', exact: true }).click();
+    await expect(page.getByRole('button', { name: '查看工作区', exact: true })).toBeVisible();
     await page.keyboard.press('Escape');
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow, '320 宽不该横向滚动').toBeLessThanOrEqual(1);
@@ -277,7 +279,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     // —— 桌面回归：进度与手机一致，分支仍平铺，模型提示只在选择器中出现
     await page.setViewportSize({ width: 1280, height: 800 });
     await expect(page.getByTestId('turn-hint')).toHaveAttribute('data-stage', 'runtime');
-    await expect(page.getByTestId('turn-hint')).toHaveText('正在工作…');
+    await expect(page.getByTestId('turn-hint')).toHaveText(/^正在工作 · (?:\d+ 分 )?\d+ 秒$/);
     await expect(hint.getByTestId('turn-active-spinner')).toHaveCount(0);
     await expect(page.getByTestId('turn-progress')).toHaveCount(0);
     await expect(page.getByTestId('delivery-note')).toHaveCount(0);

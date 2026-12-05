@@ -18,6 +18,15 @@ const method = <P extends z.ZodType, R extends z.ZodType>(name: string, capabili
   result
 });
 
+/** Optional, read-only snapshot from a currently hosted Codex generation. */
+export const providerLimitsRead = method('session.provider_limits_read', 'sessions', z.object({
+  sessionId:z.string().min(1).max(128),startAttemptId:z.string().min(1).max(128),
+  workspaceRoot:z.string().min(1).max(4096),agentSessionRef:z.string().min(1).max(2048)
+}).strict(), z.object({limits:z.array(z.object({
+  label:z.string().regex(/^Codex (primary|secondary) \([1-9][0-9]{0,5} min\)$/),
+  remaining:z.number().int().min(0).max(100),total:z.literal(100),resetsAt:z.number().int().positive().max(8640000000000000).optional()
+}).strict()).min(1).max(2).nullable()}).strict());
+
 /** Read-only native approval ownership proof; journal sequence remains Hub-only. */
 export const turnApprovalInspect = method('session.turn_approval_inspect', 'sessions', z.object({
   sessionId:z.string().min(1).max(128), startAttemptId:z.string().min(1).max(128),
@@ -190,6 +199,12 @@ export const wsNewWorktree = method(
 export const wsRunSetup = method(
   'ws.run_setup', 'git',
   z.object({ path: z.string(), command: z.string().min(1), timeoutMs: z.number().int().positive(), env: z.record(z.string(), z.string()).optional() }),
+  z.object({ exitCode: z.number().int(), output: z.string(), timedOut: z.boolean() })
+);
+
+export const wsRunProjectScript = method(
+  'ws.run_project_script', 'git',
+  z.object({ path: z.string().min(1).max(4096), command: z.string().min(1).max(300), timeoutMs: z.number().int().positive().max(600000), expectedIdentity: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
   z.object({ exitCode: z.number().int(), output: z.string(), timedOut: z.boolean() })
 );
 
@@ -532,6 +547,12 @@ export const filesBranchBase = method(
   'files.branch_base', 'files.read',
   z.object({ root: z.string() }),
   z.object({ branch: z.string().nullable(), commit: z.string().nullable() })
+);
+
+export const filesCompareBranch = method(
+  'files.compare_branch', 'files.read',
+  z.object({ root: z.string(), branch: z.string().min(1).max(200), expectedRepo: z.string().min(1).max(2048) }),
+  z.object({ commit: z.string(), changedFiles: z.number().int().nonnegative() })
 );
 
 /** 开始盯：watchId 由 hub 起，变化用 files.changed 回报。 */

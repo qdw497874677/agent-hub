@@ -78,7 +78,7 @@ for (const width of [1280, 390]) {
           await expect(page.getByTestId('session-back-to-chat')).toHaveCount(0);
           if (shots) await page.screenshot({ path: `${shots}/reopen-chat-${width}.png` });
         } else {
-          await expect(page.getByTestId('session-tab-details')).toHaveAttribute('aria-pressed', 'true');
+          await expect(page.getByTestId('session-tool-panel')).toHaveAttribute('data-active-tool', 'details');
         }
       } finally {
         rmSync(dir, { recursive: true, force: true });

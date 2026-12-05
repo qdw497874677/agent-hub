@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ServerToWorker, SessionEventDto } from '@agent-hub/contract';
-import { RpcFailure, assetsFetch, assetsSync, branchAgentSessionRefSchema, modelResumeInspect, modelResumePrepare, providerTest, sessionStartModelCurrentSchema, sessionStartReadyOptionsSchema, turnApprovalInspect, threadSteerInspect, threadSteerWrite } from '@agent-hub/contract';
+import { RpcFailure, assetsFetch, assetsSync, branchAgentSessionRefSchema, modelResumeInspect, modelResumePrepare, providerTest, providerLimitsRead, sessionStartModelCurrentSchema, sessionStartReadyOptionsSchema, turnApprovalInspect, threadSteerInspect, threadSteerWrite } from '@agent-hub/contract';
 import { teamThreadEnvironmentDigest } from '../team-thread-environment.ts';
 import { allowsFor, asSessionId, asTaskId, isUnknownOutcomeEnded, withExecutableArg } from '@agent-hub/domain';
 import type { RuntimeSession, SessionEvent, StartSpec } from '@agent-hub/domain';
@@ -490,6 +490,25 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       throw new RpcFailure('conflict', 'Invalid or disconnected model inspection');
     return inspectLive(input.sessionId, socket, input.workspaceRoot, input.agentSessionRef, input.model);
   });
+  channel.handle(providerLimitsRead, async (input, { signal }) => {
+    const socket=ctx.socket, session=sessions.get(input.sessionId), generation=generations.get(input.sessionId);
+    const current=():boolean => {
+      if (!socket || socket.readyState!==1 || signal.aborted || !ctx.accepted || denial(ctx,'sessions') || !session || !generation?.ready ||
+        generation.session!==session || generation.startAttemptId!==input.startAttemptId || generation.agentId!=='codex' ||
+        !generation.origin || !transport.isOrigin(generation.origin as ServerToWorker,socket) || ctx.socket!==socket ||
+        sessions.get(input.sessionId)!==session || generations.get(input.sessionId)!==generation ||
+        sessionAgents.get(input.sessionId)!=='codex' || workspaces.get(input.sessionId)!==input.workspaceRoot) return false;
+      try { return session.nativeSessionRef?.()===input.agentSessionRef; } catch { return false; }
+    };
+    if (!current()) return {limits:null};
+    try {
+      const read=(session as RuntimeSession & {readProviderLimits?():Promise<unknown>}).readProviderLimits;
+      if (!read) return {limits:null};
+      const limits=await read.call(session);
+      const parsed=providerLimitsRead.result.safeParse({limits});
+      return current() && parsed.success ? parsed.data : {limits:null};
+    } catch { return {limits:null}; }
+  });
   channel.handle(turnApprovalInspect, async (input, { signal }) => {
     const socket = ctx.socket, session = sessions.get(input.sessionId), generation = generations.get(input.sessionId);
     if (!socket || socket.readyState !== 1 || signal.aborted || !ctx.turnApprovalInspectAccepted || !ctx.turnApprovalAccepted
@@ -691,6 +710,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     void (async () => {
       try {
         for await (const event of session.events()) {
+          const endedAt = event.kind === 'ended' ? Date.now() : undefined;
           if (sessions.get(eventSessionId) !== session) break;
           touch(eventSessionId);
           const enriched = await withBytes(eventSessionId, event);
@@ -702,7 +722,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
             const receipt = deliveryId ? prompts?.get(deliveryId) : undefined;
             if (receipt && receipt.sessionId === eventSessionId && !isUnknownOutcomeEnded(event)) {
               try {
-                const frame = ctx.turnOutbox!.complete(receipt, event as Extract<SessionEventDto, { kind: 'ended' }> & { deliveryId: string });
+                const frame = ctx.turnOutbox!.complete(receipt, event as Extract<SessionEventDto, { kind: 'ended' }> & { deliveryId: string }, endedAt);
                 const fence = turnModelFences.get(eventSessionId);
                 if (fence?.session === session && fence.deliveryId === deliveryId) turnModelFences.delete(eventSessionId);
                 prompts!.delete(deliveryId!);
@@ -1312,7 +1332,13 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
         });
       };
       try {
-        const result = await session!.prompt({ text: command.text, parts: command.parts, ...(command.deliveryId ? { deliveryId: command.deliveryId } : {}), ...(command.messageOrigin ? { messageOrigin: command.messageOrigin } : {}) });
+        const startedAt = Date.now();
+        const promptingResult = session!.prompt({ text: command.text, parts: command.parts, ...(command.deliveryId ? { deliveryId: command.deliveryId } : {}), ...(command.messageOrigin ? { messageOrigin: command.messageOrigin } : {}) });
+        if (ctx.turnStartedAccepted && ctx.turnOutbox && command.deliveryId && command.startAttemptId && command.dispatchAttemptId) {
+          try { transport.sendTurnStarted(ctx.turnOutbox.started({ sessionId, startAttemptId: command.startAttemptId, dispatchAttemptId: command.dispatchAttemptId, deliveryId: command.deliveryId }, startedAt)); }
+          catch (error) { options.onLog?.(`turn start receipt storage failed: ${message(error)}`); }
+        }
+        const result = await promptingResult;
         if (!result.ok && sessions.get(sessionId) === session && generations.get(sessionId) === generation) {
           if (command.deliveryId) uncertain();
           else {

@@ -13,6 +13,10 @@ import { expectDraft } from './composer-draft.ts';
  */
 const SHOTS = process.env['E2E_SCREENSHOTS'];
 
+test.afterEach(async ({ page }) => {
+  await page.unrouteAll({ behavior: 'wait' });
+});
+
 async function setup(page: Page, baseURL: string) {
   await loginByApi(page);
   const csrf = (await page.context().cookies()).find((c) => c.name === 'hub_csrf')?.value ?? '';
@@ -166,10 +170,11 @@ for (const mode of [{ name: '320px 触屏', w: 320, h: 700, touch: true }, { nam
           const menu = header.getByRole('menu');
           const details = menu.getByTestId('session-more-details');
           const actions = menu.getByTestId('session-more-actions');
-          for (const item of ['files', 'changes', 'details']) await expect(menu.getByTestId(`session-more-tool-${item}`)).toBeVisible();
-          await expect(menu.getByTestId('session-more-development-services')).toBeVisible();
+          await expect(header.getByRole('button', { name: '对话详情', exact: true })).toBeVisible();
+          for (const item of ['files', 'changes', 'details']) await expect(menu.getByTestId(`session-more-tool-${item}`)).toHaveCount(0);
+          await expect(menu.getByTestId('session-more-development-services')).toHaveCount(0);
           await expect(menu.getByTestId('session-more-tool-preview')).toHaveCount(0);
-          await expect(menu.getByTestId('session-more-workspace')).toBeVisible();
+          await expect(menu.getByTestId('session-more-workspace')).toHaveCount(0);
           await expect(menu.getByRole('menuitem', { name: '搜索任务与会话' })).toBeVisible();
           await expect(menu.getByTestId('session-more-provenance')).toHaveCount(0);
           await expect(menu.getByTestId('agent-handoff-trigger')).toHaveCount(0);
@@ -216,7 +221,7 @@ for (const mode of [{ name: '320px 触屏', w: 320, h: 700, touch: true }, { nam
           await win.getByTestId('session-more-actions').click();
           await expect(win.getByTestId('session-side-open')).toBeVisible();
           await win.getByTestId('session-more-back').click();
-          await expect(win.getByTestId('session-more-workspace')).toBeVisible();
+          await expect(win.getByRole('button', { name: '对话详情', exact: true })).toBeVisible();
           await page.keyboard.press('Escape');
         }
         await exercise(page, win, `${mode.name} 画布窗口`, mode.touch, true);

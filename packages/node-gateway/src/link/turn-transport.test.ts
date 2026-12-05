@@ -15,7 +15,8 @@ test('real websocket requires accepting welcome and sessions grant, replays and 
   const ctx = createLinkCtx({ url, token: '', workerId: 'worker', label: 'test', runtimes: [], heartbeatTimeoutMs: 0, welcomeFallbackMs: 10_000, initialBackoffMs: 1, maxBackoffMs: 1 });
   ctx.turnOutbox = new TurnOutbox(root, url, 'worker');
   const key = { sessionId: 's', startAttemptId: 'a', dispatchAttemptId: 'b', deliveryId: 'd' };
-  ctx.turnOutbox.reserve(key); ctx.turnOutbox.complete(key, { kind: 'ended', outcome: 'done', deliveryId: 'd' });
+  ctx.turnOutbox.reserve(key); ctx.turnOutbox.complete(key, { kind: 'ended', outcome: 'done', deliveryId: 'd' }, 123999);
+  ctx.turnOutbox.started(key, 123456);
   const transport = installTransport(ctx);
   transport.attach({ captureHello() {}, async handle() {}, refuse() {}, async update() {}, async runtimeJob() {}, terminalInput() {}, workdirTerminalFrame() {} });
   const sockets: WebSocket[] = [];
@@ -44,11 +45,13 @@ test('real websocket requires accepting welcome and sessions grant, replays and 
     await wait(() => frames.some((f) => f.sessionId === 'legacy-after'));
     assert.deepEqual(frames.filter((f) => f.sessionId === 'legacy-before' || f.sessionId === 'legacy-after').map((f) => f.sessionId), ['legacy-before', 'legacy-after']);
     assert.equal(frames.some((f) => f.type === 'turn_receipt_v1'), false);
+    assert.equal(frames.some((f) => f.type === 'turn_started_v1'), false);
     transport.send({ type: 'status', sessionId: 'legacy-later', status: 'idle' });
     await wait(() => frames.some((f) => f.sessionId === 'legacy-later'));
     sockets[1]!.close(); await wait(() => sockets.length === 3); await wait(() => frames.filter((f) => f.type === 'hello').length === 3);
     sockets[2]!.send(JSON.stringify({ kind: 'welcome', accepts: ['turn_receipt_v1'], capabilities: ['sessions'] }));
     await wait(() => frames.filter((f) => f.type === 'turn_receipt_v1').length === 1);
+    assert.equal(frames.find((f) => f.type === 'turn_receipt_v1').endedAt, undefined);
     sockets[2]!.send(JSON.stringify({ kind: 'turn_receipt_ack_v1', ...key, deliveryId: 'wrong' }));
     await new Promise((resolve) => setTimeout(resolve, 20)); assert.equal(ctx.turnOutbox.pending().length, 1);
     sockets[2]!.close(); await wait(() => sockets.length === 4); await wait(() => frames.filter((f) => f.type === 'hello').length === 4);
@@ -56,6 +59,14 @@ test('real websocket requires accepting welcome and sessions grant, replays and 
     await wait(() => frames.filter((f) => f.type === 'turn_receipt_v1').length === 2);
     sockets[3]!.send(JSON.stringify({ kind: 'turn_receipt_ack_v1', ...key }));
     await wait(() => ctx.turnOutbox!.pending().length === 0);
+    assert.equal(ctx.turnOutbox.pendingStarts().length, 1);
+    sockets[3]!.close(); await wait(() => sockets.length === 5); await wait(() => frames.filter((f) => f.type === 'hello').length === 5);
+    sockets[4]!.send(JSON.stringify({ kind: 'welcome', accepts: ['turn_receipt_v1', 'turn_started_v1'], capabilities: ['sessions'] }));
+    await wait(() => frames.some((f) => f.type === 'turn_started_v1' && f.startedAt === 123456));
+    sockets[4]!.send(JSON.stringify({ kind: 'turn_started_ack_v1', ...key, deliveryId: 'wrong' }));
+    await new Promise((resolve) => setTimeout(resolve, 20)); assert.equal(ctx.turnOutbox.pendingStarts().length, 1);
+    sockets[4]!.send(JSON.stringify({ kind: 'turn_started_ack_v1', ...key }));
+    await wait(() => ctx.turnOutbox!.pendingStarts().length === 0);
   } finally {
     ctx.closed = true; transport.close(); ctx.socket?.terminate();
     for (const socket of sockets) socket.terminate();

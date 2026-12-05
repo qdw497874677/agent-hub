@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { chromium, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { piModel } from './hub-model.ts';
+import { openSessionTool } from './session-tools.ts';
 
 const BASE = 'http://127.0.0.1:17998';
 const SHOTS = '/workspace/agent-hub-multirepo/docs/design/multi-repo-mvp';
@@ -285,7 +286,7 @@ async function main() {
     }
 
     await page.goto(`${BASE}/#/p/${project.id}/focus/${session.id}`);
-    await page.getByTestId('session-tab-changes').click();
+    await openSessionTool(page, 'changes');
     await page.getByTestId('changes-list').waitFor({ timeout: 30_000 });
     const webGroup = page.getByTestId('changes-group-web');
     const apiGroup = page.getByTestId('changes-group-api');

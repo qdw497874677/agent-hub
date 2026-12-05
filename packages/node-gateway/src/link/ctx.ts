@@ -218,6 +218,7 @@ export interface LinkCtx {
   readonly options: WorkerLinkOptions;
   turnOutbox: TurnOutbox | null;
   turnReceiptAccepted: boolean;
+  turnStartedAccepted: boolean;
   turnModelAccepted: boolean;
   turnApprovalAccepted: boolean;
   turnApprovalInspectAccepted: boolean;
@@ -298,6 +299,7 @@ export function createLinkCtx(options: WorkerLinkOptions): LinkCtx {
     options,
     turnOutbox: null,
     turnReceiptAccepted: false,
+    turnStartedAccepted: false,
     turnModelAccepted: false,
     turnApprovalAccepted: false,
     turnApprovalInspectAccepted: false,

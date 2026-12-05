@@ -161,8 +161,8 @@ test('窄屏添加仓库：短名单在抽屉里，挂着时不重复发，失�
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/p/${projectId}/focus/${sessionId}`);
-  await page.getByTestId('session-more-trigger').click();
-  await page.getByTestId('session-more-workspace').click();
+  await page.getByRole('button', { name: '对话详情', exact: true }).click();
+  await page.getByRole('button', { name: '查看工作区', exact: true }).click();
 
   const sheet = page.getByTestId('workspace-sheet');
   await expect(sheet).toBeVisible();
@@ -322,8 +322,8 @@ test('短名单空了，没确认的结论还得留在抽屉里', async ({ page,
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/p/${projectId}/focus/${sessionId}`);
-  await page.getByTestId('session-more-trigger').click();
-  await page.getByTestId('session-more-workspace').click();
+  await page.getByRole('button', { name: '对话详情', exact: true }).click();
+  await page.getByRole('button', { name: '查看工作区', exact: true }).click();
 
   const sheet = page.getByTestId('workspace-sheet');
   await expect(sheet).toBeVisible();

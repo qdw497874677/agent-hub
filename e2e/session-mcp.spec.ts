@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { loginByApi } from './login.ts';
+import { openSessionRecords } from './session-tools.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { currentRun } from './run-id.ts';
 
@@ -65,11 +66,7 @@ test('会话详情：关掉的 MCP 服务器单独列出、能打开，刷新后
     // 只换 hash 的跳转不会真的重载页面（查询缓存还在），这里显式刷新一次：
     // 既保证读到最新的 GET，也顺带验证「刷新后开关状态仍然保持」。
     await page.reload();
-    const panel = page.getByRole('complementary', { name: '会话详情' });
-    // 详情抽屉开着时会被记住（刷新后自己回来），这时别再点 header 上那颗被遮住的按钮。
-    await panel.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => undefined);
-    if (!(await panel.isVisible())) await page.getByRole('button', { name: '详情', exact: true }).click();
-    return panel;
+    return openSessionRecords(page);
   };
 
   // 清单和名单都空：只有标题、说明和那句原因，没有可拨的开关。
@@ -190,11 +187,8 @@ test('清单里两个服务器：名字/transport/来源都对，关掉那行变
 
   await page.goto(`/#/p/${project.id}/focus/${sid}`);
   await page.reload();
-  const panel = page.getByRole('complementary', { name: '会话详情' });
+  const panel = await openSessionRecords(page);
   const section = panel.getByTestId('session-mcp');
-  if (!(await section.isVisible().catch(() => false))) {
-    await page.getByRole('button', { name: '详情', exact: true }).click();
-  }
   await expect(section).toBeVisible({ timeout: 20_000 });
 
   const rowA = panel.locator(`[data-testid="session-mcp-row"][data-server="${SERVER_A}"]`);
@@ -227,13 +221,7 @@ test('清单里两个服务器：名字/transport/来源都对，关掉那行变
   // 手机端（<640px）：详情收在「更多」里；MCP 默认是一行摘要，点开才是清单、能拨。
   await page.setViewportSize({ width: 390, height: 844 });
   await page.reload();
-  const narrow = page.getByRole('complementary', { name: '会话详情' });
-  await narrow.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => undefined);
-  if (!(await narrow.isVisible())) {
-    await page.getByTestId('session-more-trigger').click();
-    await page.getByTestId('session-more-details').click();
-    await page.getByRole('menuitem', { name: /^详情/ }).click();
-  }
+  const narrow = await openSessionRecords(page);
   const narrowMcp = narrow.getByTestId('session-mcp');
   await expect(narrowMcp).toBeVisible({ timeout: 20_000 });
   await expect(narrowMcp.getByTestId('session-mcp-summary')).toHaveText('2 个 · 关掉 1 个');

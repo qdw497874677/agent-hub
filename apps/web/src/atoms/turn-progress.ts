@@ -24,7 +24,9 @@ export interface TurnProgress {
   /** 一行主文案：正在启动 / 正在输出 / 正在用 Bash… */
   readonly label: string;
   /** 从发送到现在的整秒数（不会为负）。 */
-  readonly seconds: number;
+  readonly seconds: number | null;
+  /** Exact delivery whose runtime invocation was attested, if any. */
+  readonly deliveryId?: string;
   /** 给 title / aria-label 的完整说明：不悬停也能读懂这句在说什么。 */
   readonly detail: string;
 }
@@ -34,7 +36,9 @@ export interface TurnProgressInput {
   /** 这一轮还在等回复吗（`waitingForReply` 的结果）。为假就什么都不显示。 */
   readonly awaiting: boolean;
   /** 这一轮开始的时刻（毫秒）。 */
-  readonly startedAt: number;
+  readonly startedAt: number | null;
+  readonly promptSeq?: number;
+  readonly deliveryId?: string;
   /** 现在（毫秒）。 */
   readonly now: number;
   /** 界面上怎么称呼这个 agent（`agent.label`）。 */
@@ -53,39 +57,24 @@ export function latestPromptSeq(blocks: readonly Block[]): number | undefined {
   return undefined;
 }
 
-export interface TurnClock {
-  readonly sessionId: string;
-  readonly promptSeq: number | undefined;
-  readonly at: number | null;
-}
-
-/** 会话或可见 prompt 改变时重记；暂时没有 prompt 不抹掉已知身份。 */
-export function advanceTurnClock(clock: TurnClock, sessionId: string, promptSeq: number | undefined, awaiting: boolean, now: number): TurnClock {
-  if (!awaiting) return { sessionId, promptSeq, at: null };
-  if (clock.sessionId !== sessionId || clock.at === null || (promptSeq !== undefined && clock.promptSeq !== promptSeq)) {
-    return { sessionId, promptSeq, at: now };
-  }
-  return clock;
-}
-
 /**
  * 这一轮该显示什么；不该显示时返回 null（回合已结束 / 还没开口）。
  *
  * 只看最后一个 prompt 块之后的块：分叉继承来的历史、上一轮说过的话都属于之前，
  * 拿它们判断会把「刚发出去」误报成「已经在写」。没有 prompt 块（理论上不会发生）就用全部块。
  */
-export function turnProgress({ blocks, awaiting, startedAt, now, agentLabel }: TurnProgressInput): TurnProgress | null {
+export function turnProgress({ blocks, awaiting, startedAt, now, agentLabel, promptSeq, deliveryId }: TurnProgressInput): TurnProgress | null {
   if (!awaiting) return null;
 
   let lastPrompt = -1;
   for (let index = blocks.length - 1; index >= 0; index -= 1) {
-    if (blocks[index]?.kind === 'prompt') {
+    if (blocks[index]?.kind === 'prompt' && (promptSeq === undefined || blocks[index]?.seq === promptSeq)) {
       lastPrompt = index;
       break;
     }
   }
-  const after = blocks.slice(lastPrompt + 1);
-  const seconds = Math.max(0, Math.floor((now - startedAt) / 1_000));
+  const after = blocks.slice(lastPrompt + 1).filter(block => promptSeq === undefined || block.kind !== 'prompt');
+  const seconds = startedAt === null || startedAt > now ? null : Math.floor((now - startedAt) / 1_000);
   // 产物、审批卡等不是模型输出；它们不能掩盖最近一次工具或文字活动。
   const lastActivity = [...after].reverse().find((block) =>
     block.kind === 'tool' || ((block.kind === 'text' || block.kind === 'thinking') && block.text.length > 0)
@@ -116,7 +105,7 @@ export function turnProgress({ blocks, awaiting, startedAt, now, agentLabel }: T
 
   // 「正在回复」四个字保留在这里：悬停、读屏、以及 e2e 的 `/正在回复/` 都认它。
   // 浏览器只知道自己从什么时候开始看，不知道运行时真正何时开始；不把本地时钟冒充运行时长。
-  return { phase, label, seconds, detail: `${agentLabel} 正在回复：${label}` };
+  return { phase, label, seconds, detail: `${agentLabel} 正在回复：${label}`, ...(deliveryId ? { deliveryId } : {}) };
 }
 
 function shortTool(name: string): string {

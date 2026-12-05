@@ -192,6 +192,27 @@ class CodexSession implements RuntimeSession {
     return ref && ref.toLowerCase() !== 'pending' ? this.threadId : null;
   }
 
+  /** Deliberately discard account identifiers, plan, credits and arbitrary provider labels. */
+  async readProviderLimits(): Promise<{label:string;remaining:number;total:number;resetsAt?:number}[] | null> {
+    if (this.disposed || this.ended || !this.nativeSessionRef()) return null;
+    try {
+      const response = asRecord(await this.peer.request('account/rateLimits/read', {}, 5_000));
+      if (this.disposed || this.ended || !this.nativeSessionRef()) return null;
+      const snapshot = asRecord(response['rateLimits']);
+      const limits: {label:string;remaining:number;total:number;resetsAt?:number}[] = [];
+      for (const name of ['primary','secondary'] as const) {
+        const raw = snapshot[name];
+        if (raw == null) continue;
+        const window = asRecord(raw), used = window['usedPercent'], duration = window['windowDurationMins'], reset = window['resetsAt'];
+        if (typeof used !== 'number' || !Number.isInteger(used) || used < 0 || used > 100 ||
+          typeof duration !== 'number' || !Number.isSafeInteger(duration) || duration <= 0 || duration > 525600 ||
+          (reset != null && (typeof reset !== 'number' || !Number.isSafeInteger(reset) || reset * 1000 <= Date.now() || reset > 8640000000000))) return null;
+        limits.push({label:`Codex ${name} (${duration} min)`,remaining:100-used,total:100,...(typeof reset === 'number' ? {resetsAt:reset*1000} : {})});
+      }
+      return limits.length ? limits : null;
+    } catch { return null; }
+  }
+
   approvalDeliveryId(approvalId: string): string | null {
     const owner = this.approvalBindings.get(approvalId)?.owner;
     const pending = this.inFlight;

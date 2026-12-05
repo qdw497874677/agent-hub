@@ -14,6 +14,7 @@ export type ThreadDispatchAdapters={
   targetWindow(workerId:string,agentId:string,model:string):Promise<number|null>;
   historyPolicy(input:PolicyInput):string|null;
   actualPayloadText?(sessionId:string,deliveryId:string):Promise<string|null>;
+  automationAllowed?(threadId:string,deliveryId:string):Promise<boolean>;
   /** Project-scoped, caller-visible Hub model IDs; omitted means no extra Hub catalog. */
   hubModels?(actor:Principal,projectId:string):Promise<readonly string[]>;
   collaboration?: {
@@ -168,8 +169,9 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
       const h=records.lookup(r.value.actor.user.id,threadId,messageId);
       return ok({receipt:h?receipt(h):null});
     },
-    async send(principal:Principal|null,threadId:string,input:ManagedTurnInput) {
+    async send(principal:Principal|null,threadId:string,input:ManagedTurnInput, automation?:{key:string;allowed:()=>boolean}) {
       if(!id(threadId)||!id(input.messageId)||!input.text?.trim()||input.text.length>32000||!input.selection||!id(input.selection.agentId)||!input.selection.model?.trim()||input.selection.model.length>512||!['only-this','with-history'].includes(input.disclosure)||input.attachmentIds?.length||(input.usePreviousConsent&&input.disclosure!=='with-history')) return err(invalid('消息参数不合法或暂不支持附件'));
+      if(/^(manual_|scheduled_)/.test(input.messageId)&&(!automation||automation.key!==input.messageId))return err(invalid('消息 ID 保留供自动化使用'));
       const r=await readable(principal,threadId); if(!r.ok) return r;
       const {actor:a,binding:b,session,version:v}=r.value, {agentId,model}=input.selection;
       const team=r.value.team, tf=team?teamFence(v,a,r.value.original,agentId,model,team.teamId):null;
@@ -199,7 +201,8 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
         if(input.usePreviousConsent&&(!policyId||!records.allowsHistory(consent(b,agentId,model,session.lastSeq,policyId,a.user.id)))) return err(conflict('历史授权已变化，请重新确认'));
       }
       const disclosure={mode:input.disclosure,sourceSessionId:input.disclosure==='with-history'?b.sessionId:null,sourceBindingId:input.disclosure==='with-history'?b.bindingId:null,sourceCursor:input.disclosure==='with-history'?session.lastSeq:null,policyId,historyHash,recipientScope:'exact-source-cursor'};
-      const result=records.submit({accountId:a.user.id,threadId,projectId:b.projectId,messageId:input.messageId,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,text:input.text,agentId,model,disclosure,explicitHistoryConsent:input.disclosure==='with-history'&&!input.usePreviousConsent},tf??fence(v,a));
+      const check=tf??fence(v,a);
+      const result=records.submit({accountId:a.user.id,threadId,projectId:b.projectId,messageId:input.messageId,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,text:input.text,agentId,model,disclosure,explicitHistoryConsent:input.disclosure==='with-history'&&!input.usePreviousConsent,...(automation?{automationKey:automation.key}:{})},()=>check()&&(!automation||automation.allowed()));
       if(result.kind==='accepted'||result.kind==='replay') return ok({receipt:receipt(result.head)});
       return err(changed());
     },
@@ -234,12 +237,21 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
       try { const batch=records.candidates(100,cursor); cursor=batch.length===100?batch[batch.length-1]!:''; for(const threadId of batch) {
         const b=records.activeBinding(threadId), original=records.originalBinding(threadId); if(!b||!original)continue;
         const granted=records.granted(threadId);
+        if(granted&&records.automation(threadId,granted.turnId)&&adapters.automationAllowed&&!await adapters.automationAllowed(threadId,granted.deliveryId)) {
+          records.cancelUnsent(threadId,granted.ordinal,deps.now(),()=>records.automation(threadId,granted.turnId)?.allowed===false);
+        }
         if(granted&&granted.sessionId&&records.isTeamBinding(granted.sessionId)&&enrolled(threadId)) {
           const v=version(),a=await actor(granted.accountId),c=access(granted.accountId,threadId);
           const revoked=!a||!c?.canRead||!c.canSend||c.archived||!adapters.collaboration?.teamEnvironment(original,granted.agentId,granted.model);
           if(revoked) records.cancelUnsent(threadId,granted.ordinal,deps.now(),()=>{const current=access(granted.accountId,threadId);return version()===v&&enrolled(threadId)&&(!a||!current?.canRead||!current.canSend||current.archived||!adapters.collaboration?.teamEnvironment(original,granted.agentId,granted.model));});
         }
         const head=records.head(threadId); if(!head)continue;
+        const automation=records.automation(threadId,head.turnId);
+        if(automation&&adapters.automationAllowed)await adapters.automationAllowed(threadId,head.deliveryId);
+        if(automation&&records.automation(threadId,head.turnId)?.allowed===false) {
+          records.notSent(threadId,head.ordinal,()=>records.automation(threadId,head.turnId)?.allowed===false,deps.now());
+          continue;
+        }
         const v=version(), a=await actor(head.accountId), team=access(head.accountId,threadId);
         if(enrolled(threadId)&&(!a||!team||team.archived||!team.canRead||!team.canSend)) {
           records.notSent(threadId,head.ordinal,()=>{const c=access(head.accountId,threadId);return version()===v&&enrolled(threadId)&&(!c?.canRead||!c.canSend||c.archived||!a);},deps.now());
@@ -276,8 +288,9 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
         const targetSession=candidate??await deps.sessions.byId(asSessionId(dest.sessionId));
         if(!targetSession||!team&&!(await authorizeSession(deps.access,a,place.value.project,targetSession,'session.prompt')).ok) continue;
         if(!(tf??fence(v,a))()) continue;
-        const event={kind:'prompt' as const,text:head.text,promptActor:'account' as const,clientMessageId:head.messageId,author:{id:a.user.id,name:a.user.displayName}};
-        const promoted=records.promote({threadId,ordinal:head.ordinal,binding:dest,...(candidate?{candidate}:{}),event,decoratedText,now:deps.now(),fence:tf??fence(v,a),team:!!team});
+        const event=automation?{kind:'prompt' as const,text:head.text,promptActor:'system' as const,clientMessageId:head.messageId}:{kind:'prompt' as const,text:head.text,promptActor:'account' as const,clientMessageId:head.messageId,author:{id:a.user.id,name:a.user.displayName}};
+        const check=tf??fence(v,a);
+        const promoted=records.promote({threadId,ordinal:head.ordinal,binding:dest,...(candidate?{candidate}:{}),event,decoratedText,now:deps.now(),fence:()=>check()&&(!automation||records.automation(threadId,head.turnId)?.allowed===true),team:!!team});
         if(promoted.kind==='promoted'&&promoted.head.seq!==null) {
           const updated=await deps.sessions.byId(asSessionId(dest.sessionId));
           if(updated) deps.stream.publish({sessionId:asSessionId(dest.sessionId),seq:promoted.head.seq,event,status:updated.status});

@@ -1,4 +1,5 @@
-import { lstat, mkdir, readdir, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, realpath, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { simpleGit, type SimpleGit } from 'simple-git';
@@ -37,6 +38,8 @@ export interface GitWorkspaceOptions {
    * 不来自 Worker 环境变量，也不在 RPC 参数里；生产构造永远不设置。
    */
   readonly allowLocalPublishOrigin?: boolean;
+  /** Test-only scheduling seam; never populated from Worker environment or RPC. */
+  readonly beforeAnchoredScriptSpawn?: () => Promise<void>;
 }
 
 /**
@@ -772,6 +775,27 @@ export function createGitWorkspace(check: (path: string) => Promise<string | nul
       await rm(path, { recursive: true, force: true });
       return { ok: true, value: { removed: true } };
       });
+    },
+
+    async runProjectScript({ path, command, timeoutMs, expectedIdentity }) {
+      if (process.platform !== 'linux') return { ok: false, error: unavailable('当前 Worker 不支持安全目录句柄') };
+      const blocked = await guard(path);
+      if (blocked) return { ok: false, error: blocked };
+      let dir;
+      try {
+        dir = await open(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        const before = await dir.stat({ bigint: true });
+        const proof = await implementation.inspectPlannedWorktree!({ sourcePath: path, startRef: null });
+        if (!proof.ok || proof.value.topLevel !== path || proof.value.identity !== expectedIdentity) return { ok: false, error: conflict('仓库身份已变化') };
+        const current = await lstat(path, { bigint: true });
+        if (!current.isDirectory() || current.isSymbolicLink() || before.dev !== current.dev || before.ino !== current.ino || before.birthtimeNs !== current.birthtimeNs) return { ok: false, error: conflict('工作空间已变化') };
+        await options.beforeAnchoredScriptSpawn?.();
+        return { ok: true, value: await runSetupScript({ path: `/proc/self/fd/${dir.fd}`, command, timeoutMs }) };
+      } catch (error) {
+        return failed('安全运行项目脚本', error);
+      } finally {
+        await dir?.close();
+      }
     },
 
     async runSetup({ path, command, timeoutMs, env }) {

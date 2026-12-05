@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
+import { openSessionRecords } from './session-tools.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 
 /**
@@ -58,7 +59,7 @@ for (const width of [360, 430]) {
     await expect(page.getByRole('menuitem', { name: /^分叉/ })).toBeVisible();
     await expect(page.getByRole('menuitem', { name: /从某一步分叉/ })).toHaveCount(0);
     await expect(page.getByRole('menuitem', { name: /换个地方继续/ })).toBeVisible();
-    // 手机上连接、显示设置和详情收进「详情」分类。
+    // 连接与显示设置仍在「更多」的子菜单，记录从唯一的「对话详情」进入。
     await page.getByTestId('session-more-back').click();
     await page.getByTestId('session-more-details').click();
     await expect(page.getByRole('menuitem', { name: /^连接会话/ })).toBeVisible();
@@ -66,10 +67,8 @@ for (const width of [360, 430]) {
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('session-more-details')).toBeFocused();
 
-    await page.getByTestId('session-more-details').click();
-    await page.getByRole('menuitem', { name: /^详情/ }).click();
-    const sheet = page.getByRole('complementary', { name: '会话详情' });
-    await expect(sheet).toBeVisible();
+    await page.keyboard.press('Escape');
+    const sheet = await openSessionRecords(page);
     // 能力矩阵和事件流收在「诊断」里，点开才看得到
     await expect(sheet.getByText('能力', { exact: true })).toBeHidden();
     await sheet.getByTestId('session-diagnostics').locator('summary').click();
@@ -133,8 +132,7 @@ test('回复：用户气泡 + markdown 回复；「更多」→分叉进新会�
   const before = page.url();
   if (SHOTS) {
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.getByRole('button', { name: '详情', exact: true }).click();
-    await expect(page.getByRole('complementary', { name: '会话详情' })).toBeVisible();
+    await openSessionRecords(page);
     await page.screenshot({ path: `${SHOTS}/chat-details-desktop.png` });
     await page.keyboard.press('Escape');
   }

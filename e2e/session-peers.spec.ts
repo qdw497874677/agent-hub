@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
 import { loginByApi } from './login.ts';
+import { openSessionRecords } from './session-tools.ts';
 
 /**
  * 会话通信 · 检查器里的「同伴」范围（任务树第一刀）：
@@ -45,18 +46,7 @@ async function openDetails(page: Page, projectId: string, sessionId: string) {
   await page.goto(`/#/p/${projectId}/focus/${sessionId}`);
   // 同一个地址再 goto 不会重载：先刷一次，别带着上一轮开着的抽屉判断
   await page.reload();
-  const details = page.getByRole('complementary', { name: '会话详情' });
-  const direct = page.getByRole('banner').getByRole('button', { name: '详情', exact: true });
-  await expect(page.getByTestId('session-more-trigger')).toBeVisible();
-  if (!(await details.isVisible())) {
-    if (await direct.isVisible()) await direct.click({ timeout: 15_000 });
-    else {
-      await page.getByTestId('session-more-trigger').click({ timeout: 15_000 });
-      await page.getByTestId('session-more-details').click({ timeout: 15_000 });
-      await page.getByRole('menuitem', { name: /^详情/ }).click({ timeout: 15_000 });
-    }
-  }
-  return details;
+  return openSessionRecords(page);
 }
 
 test('检查器同伴：连线 / 同任务树 / 派生分开标；没有 relation 的老条目保持沉默；空状态与权限说明（1280 / 390）', async ({ page, baseURL }) => {

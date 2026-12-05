@@ -367,7 +367,7 @@ export function SessionCard({ data, selected }: NodeProps<SessionNode>) {
   const timeline = cardBlocks(markQueued(neutralizeUncertainStops(blocks, uncertainSeqs, held), held));
   const lastPrompt = latestPromptSeq(blocks);
   const newestPending = delivery.pending[delivery.pending.length - 1];
-  const cardProgress = turnProgress({ blocks, awaiting: waitingForReply(live, status), startedAt: 0, now: 0, agentLabel });
+  const cardProgress = turnProgress({ blocks, awaiting: waitingForReply(live, status), startedAt: null, now: 0, agentLabel });
   const cardHint = turnHint({
     pending: delivery.pending,
     delivery: newestPending?.seq !== undefined && deliveriesBySeq.has(newestPending.seq)

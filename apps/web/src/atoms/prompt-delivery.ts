@@ -101,14 +101,17 @@ export interface StackDelivery {
  */
 export function queuedStack(
   deliveries: Iterable<StackDelivery>,
-  blocks: readonly { readonly kind: string; readonly seq: number; readonly text?: unknown; readonly attachments?: unknown }[]
+  blocks: readonly { readonly kind: string; readonly seq: number; readonly text?: unknown; readonly attachments?: unknown }[],
+  reason?: 'offline' | 'starting' | 'blocked'
 ): { readonly items: readonly { id: string; seq: number; text: string; attachments: number }[]; readonly hidden: ReadonlySet<number> } {
   const hidden = new Set<number>();
   const queued: StackDelivery[] = [];
-  for (const d of deliveries) {
+  const all = [...deliveries];
+  for (const d of all) {
     if (d.attempt !== 0) continue;
-    if (d.state === 'queued') queued.push(d);
-    if (d.state === 'queued' || d.state === 'cancelled') hidden.add(d.seq);
+    const blocked = reason !== undefined || all.some((other) => other.seq < d.seq && HELD_STATES.has(other.state));
+    if (d.state === 'queued' && blocked) { queued.push(d); hidden.add(d.seq); }
+    if (d.state === 'cancelled') hidden.add(d.seq);
   }
   queued.sort((a, b) => a.createdAt - b.createdAt || a.seq - b.seq);
   const bySeq = new Map(blocks.filter((b) => b.kind === 'prompt').map((b) => [b.seq, b]));

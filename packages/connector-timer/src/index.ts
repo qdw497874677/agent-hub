@@ -39,12 +39,20 @@ export function planCron(nextRunAt: number | null, cron: string, timeZone: strin
 }
 const cronOf = (b: ConnectorBinding): string | null => (typeof b.params.cron === 'string' && parseCron(b.params.cron) ? b.params.cron : null);
 
-export async function timerTick(ctx: InboundContext): Promise<void> {
-  return tick(ctx);
+export interface ThreadAutomationTimerDriver { tick(now:number):Promise<void> }
+
+export async function timerTick(ctx: InboundContext, threadAutomations?:ThreadAutomationTimerDriver): Promise<void> {
+  return tick(ctx,threadAutomations);
 }
 
-const tick = async (ctx: InboundContext) => {
+const tick = async (ctx: InboundContext, threadAutomations?:ThreadAutomationTimerDriver) => {
     const now = ctx.now();
+    const results = await Promise.allSettled([tickBindings(ctx, now), threadAutomations?.tick(now)]);
+    const failure = results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+    if (failure) throw failure.reason;
+};
+
+const tickBindings = async (ctx: InboundContext, now:number) => {
     for (const b of await ctx.bindings()) {
       if (!b.enabled || b.pausedReason) continue;
       const prompt = typeof b.params.prompt === 'string' ? b.params.prompt : '';
@@ -59,7 +67,7 @@ const tick = async (ctx: InboundContext) => {
     }
 };
 
-export function createTimerSource(opts: { readonly intervalMs?: number } = {}): InboundSource {
+export function createTimerSource(opts: { readonly intervalMs?: number; readonly threadAutomations?:ThreadAutomationTimerDriver } = {}): InboundSource {
   return {
     id: 'timer',
     label: '定时',
@@ -86,7 +94,7 @@ export function createTimerSource(opts: { readonly intervalMs?: number } = {}): 
       const run = () => {
         if (busy) return;
         busy = true;
-        tick(ctx).catch((e) => console.error('[timer] tick 失败', e)).finally(() => { busy = false; });
+        tick(ctx,opts.threadAutomations).catch((e) => console.error('[timer] tick 失败', e)).finally(() => { busy = false; });
       };
       const handle = setInterval(run, opts.intervalMs ?? 15_000);
       handle.unref?.();
@@ -95,4 +103,3 @@ export function createTimerSource(opts: { readonly intervalMs?: number } = {}): 
     }
   };
 }
-

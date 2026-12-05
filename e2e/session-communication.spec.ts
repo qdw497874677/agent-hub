@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
+import { openSessionRecords } from './session-tools.ts';
 import { piModel } from './hub-model.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 
@@ -247,20 +248,9 @@ test('P1e 界面：检查器看同伴、改短名；消息行带附件与「不�
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: width > 500 ? 860 : 844 });
     await page.goto(`/#/p/${w.project}/focus/${a}`);
-    // 宽屏 header 直接有「详情」按钮；窄屏收在「更多」菜单里
-    // 同一个地址再 goto 不会重载：上一轮打开的详情面板还开着（窄屏下它盖住 header），开着就不再点
+    // 同地址只重设 hash；刷新后从当前会话打开记录，检验两个宽度下的同一收件箱。
     await page.reload();
-    const details = page.getByRole('complementary', { name: '会话详情' });
-    const direct = page.getByRole('banner').getByRole('button', { name: '详情', exact: true });
-    await expect(page.getByTestId('session-more-trigger')).toBeVisible();
-    if (!(await details.isVisible())) {
-      if (await direct.isVisible()) await direct.click({ timeout: 15_000 });
-      else {
-        await page.getByTestId('session-more-trigger').click({ timeout: 15_000 });
-        await page.getByTestId('session-more-details').click({ timeout: 15_000 });
-        await page.getByRole('menuitem', { name: /^详情/ }).click({ timeout: 15_000 });
-      }
-    }
+    const details = await openSessionRecords(page);
     const peers = details.getByTestId('session-peers');
     await expect(peers.getByTestId('session-peer-row')).toHaveCount(1);
     await expect(peers.getByTestId('session-peer-row')).toContainText('peer:verify');

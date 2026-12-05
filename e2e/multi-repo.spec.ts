@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { piModel } from './hub-model.ts';
+import { openSessionTool, openThreadDetails } from './session-tools.ts';
 
 /**
  * 多仓库项目：指定主仓库 → 组合工作目录（cwd=主仓库，附加仓在 ../repos/）→ 派生跟着整组走
@@ -293,7 +294,7 @@ test('组合会话界面：仓库切换、按仓提交、cwd 是主仓库', asyn
   await page.goto(`/#/p/${project.id}/focus/${session.id}`);
   const switcher = page.getByTestId('composer-status').getByTestId('repo-switcher');
   await expect(switcher).toBeVisible({ timeout: 30_000 });
-  await page.getByTestId('session-tab-changes').click();
+  await openSessionTool(page, 'changes');
   await expect(page.getByTestId('changes-list')).toBeVisible();
   await expect(page.getByTestId('changes-group-web')).toBeVisible();
   await expect(page.getByTestId('changes-group-api')).toBeVisible();
@@ -305,7 +306,8 @@ test('组合会话界面：仓库切换、按仓提交、cwd 是主仓库', asyn
   await page.screenshot({ path: testInfo.outputPath('combo-switcher.png') });
 
   await switcher.getByTestId('repo-switcher-api').click();
-  await page.getByTestId('session-tab-files').click();
+  const details = await openThreadDetails(page);
+  await details.getByRole('heading', { name: 'api', exact: true }).locator('..').getByRole('button', { name: '浏览文件' }).click();
   await expect(page.getByTestId('files-panel-files').getByTestId('repo-switcher')).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('combo-files-api.png') });
 

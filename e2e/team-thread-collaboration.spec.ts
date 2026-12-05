@@ -150,6 +150,17 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       expect((await json<{threads:{threadId:string}[]}>(await third.page.request.get('/api/me/thread-collaboration/threads'))).threads).toContainEqual(expect.objectContaining({threadId:receipt.threadId}));
       await third.page.goto(`/#/threads/${receipt.threadId}`);
       await expect(third.page.getByRole('article').filter({hasText:text})).toHaveCount(1);
+      const detailsUrl=`${base}/details`;
+      const detailHeaders={'x-hub-expected-account':third.user.id};
+      const details=await json<{subject:{kind:string;id:string};environment?:unknown;automationThreadId?:string}>(
+        await third.page.request.get(`${detailsUrl}?include=tasks,limits,context,load`,{headers:detailHeaders}));
+      expect(details.subject).toEqual({kind:'thread',id:receipt.threadId});
+      if ((await third.page.request.get(`/api/sessions/${receipt.sessionId}/details`,{headers:detailHeaders})).status()!==200) {
+        expect(Object.keys(details).sort()).toEqual(['automationThreadId','subject']);
+      }
+      await third.page.getByRole('button',{name:'对话详情',exact:true}).click();
+      await expect(third.page.getByRole('heading',{name:'对话详情',exact:true})).toBeVisible();
+      await expect(third.page.getByRole('button',{name:'关闭对话详情'})).toBeVisible();
       expect((await events(third.page)).events.filter(r=>r.event.kind==='prompt')).toEqual(sharedRows);
       expect((await third.page.request.get(`/api/projects/${foreign.id}/canvas`)).status()).toBe(200);
       expect((await second.page.request.get(`/api/projects/${foreign.id}/canvas`)).status()).not.toBe(200);
@@ -171,6 +182,7 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       const rawProject=await third.page.request.get(`/api/projects/${project.id}/canvas`);
       const rawSession=await third.page.request.get(`/api/sessions/${receipt.sessionId}`);
       const revoked=await third.page.request.get(`${base}/events?after=0`);
+      expect((await third.page.request.get(detailsUrl,{headers:detailHeaders})).status()).toBe(404);
       if(rawProject.status()!==200 || rawSession.status()!==200) expect(revoked.status()).not.toBe(200);
       expect((await json<{threads:{threadId:string}[]}>(await third.page.request.get('/api/me/thread-collaboration/threads'))).threads.map(t=>t.threadId)).not.toContain(receipt.threadId);
       expect((await events(page)).events.filter(r=>r.event.kind==='prompt')).toEqual(sharedRows);

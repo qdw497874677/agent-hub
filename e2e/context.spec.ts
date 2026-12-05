@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect } from '@playwright/test';
 import { loginByApi } from './login.ts';
+import { openSessionRecords } from './session-tools.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 
 /**
@@ -51,10 +52,8 @@ test('上下文策略：默认 compaction，会话详情显示用量和缺口；
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/p/${project.id}/focus/${sid}`);
-  await page.getByTestId('session-more-trigger').click();
-  await page.getByTestId('session-more-details').click();
-  await page.getByRole('menuitem', { name: /^详情/ }).click();
-  const panel = page.getByRole('complementary', { name: '会话详情' }).getByTestId('session-context');
+  const records = await openSessionRecords(page);
+  const panel = records.getByTestId('session-context');
   await expect(panel.getByTestId('context-strategy')).toContainText('自动压缩');
   await expect(panel.getByTestId('context-strategy')).toHaveAttribute('title', /来自会话设置/);
   await expect(panel.getByTestId('context-usage')).toHaveAttribute('title', /平台估算|运行时报告/);

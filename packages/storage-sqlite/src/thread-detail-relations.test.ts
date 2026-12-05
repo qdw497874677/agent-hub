@@ -1,0 +1,32 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { createSqliteThreadDetailRelations } from './thread-detail-relations.ts';
+
+test('indexed direct relations distinguish admitted handoffs from reservations and survive large unrelated history', () => {
+  const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE sessions(id TEXT PRIMARY KEY, origin_kind TEXT, origin_session TEXT, kind TEXT, parent_session_id TEXT);
+    CREATE TABLE agent_spawns(session_id TEXT PRIMARY KEY, spawner_session_id TEXT);
+    CREATE TABLE workspace_delegation(coordinator_session_id TEXT, execution_session_id TEXT);
+    CREATE TABLE agent_handoff(target_id TEXT PRIMARY KEY, source_id TEXT, first_request_key TEXT, first_hash TEXT, first_seq INTEGER, first_delivery_id TEXT);
+    CREATE TABLE journal(session_id TEXT, seq INTEGER, type TEXT, payload TEXT, PRIMARY KEY(session_id,seq));
+    CREATE TABLE message_delivery(id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, kind TEXT, payload TEXT, state TEXT, attempt INTEGER);`);
+  const insert = db.prepare('INSERT INTO sessions VALUES(?,?,?,?,?)');
+  for(let i=0;i<750;i++) insert.run(`unrelated${i}`,null,null,null,null);
+  insert.run('fork','fork','s',null,null); insert.run('side',null,null,'side','s');
+  db.exec(`INSERT INTO agent_spawns VALUES('child','s'); INSERT INTO workspace_delegation VALUES('s','child');
+    INSERT INTO agent_handoff VALUES('reserved','s',NULL,NULL,NULL,NULL);
+    INSERT INTO agent_handoff VALUES('admitted','s','request','hash',1,'d');
+    INSERT INTO agent_handoff VALUES('bad','s','request','hash',1,'bad-d');
+    INSERT INTO journal VALUES('admitted',1,'prompt','{"kind":"prompt","text":"hi","promptActor":"account","clientMessageId":"m"}');
+    INSERT INTO message_delivery VALUES('d','admitted',1,'prompt','{"text":"hi","parts":[]}','queued',0);
+    INSERT INTO journal VALUES('bad',1,'prompt','{}'); INSERT INTO message_delivery VALUES('bad-d','bad',1,'prompt','{}','queued',0);`);
+  const reader = createSqliteThreadDetailRelations(db);
+  assert.deepEqual(reader.immediate('s'), { parentIds: [], forkChildIds: ['fork'], sideChildIds: ['side'], agentChildIds: ['child'], transferIds: ['admitted'] });
+  assert.deepEqual(reader.immediate('admitted')?.transferIds, ['s']);
+  assert.deepEqual(reader.immediate('reserved')?.transferIds, []);
+  const spawn = db.prepare('INSERT INTO agent_spawns VALUES(?,?)');
+  for (let i=0;i<1001;i++) spawn.run(`overflow${i}`,'busy');
+  assert.equal(reader.immediate('busy'), null, 'do not silently truncate direct relationships');
+  db.close();
+});

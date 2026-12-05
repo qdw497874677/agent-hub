@@ -252,7 +252,7 @@ test.describe('会话与改动并排', () => {
         await openSessionTool(page, 'files');
         await page.setViewportSize({ width: 1180, height: 844 });
         await expect(split).toBeHidden({ timeout: 10_000 });
-        await expect(page.getByTestId('session-tab-files')).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
+        await expect(page.getByTestId('session-tool-panel')).toHaveAttribute('data-active-tool', 'files', { timeout: 10_000 });
         await expect(page.getByTestId('files-panel-files')).toBeVisible({ timeout: 10_000 });
       });
 
@@ -270,7 +270,7 @@ test.describe('会话与改动并排', () => {
         await gamma.click({ timeout: 10_000 });
         await expect(diff).toContainText('gamma.txt', { timeout: 10_000 });
         await page.goto(`/#/p/${project.id}/focus/${target.id}`);
-        await expect(page.getByTestId('session-tab-changes')).toHaveAttribute('aria-pressed', 'true', { timeout: 10_000 });
+        await expect(page.getByTestId('session-tool-panel')).toHaveAttribute('data-active-tool', 'changes', { timeout: 10_000 });
         await expect(changes.getByTestId('change-row').filter({ hasText: 'gamma.txt' })).toBeVisible({ timeout: 10_000 });
         await expect(diff).toBeHidden({ timeout: 10_000 });
       });

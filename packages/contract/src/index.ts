@@ -11,3 +11,4 @@ export * from './api-tokens.ts';
 export * from './asset-market.ts';
 export * from './messaging.ts';
 export * from './model-switch.ts';
+export type * from './thread-details.ts';

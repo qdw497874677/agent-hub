@@ -7,7 +7,7 @@ import { rm } from 'node:fs/promises';
 import { watch as chokidarWatch, type FSWatcher } from 'chokidar';
 import fuzzysort from 'fuzzysort';
 import type { BranchBase, BrowserEntry, ChangedFile, DirectoryPage, DomainError, FileChangeNotice, FileGitStatus, Result, WorkspaceBrowser } from '@agent-hub/domain';
-import { FILES_LIMITS, conflict, isCheckpointPrefix, isCheckpointRef, invalid, isBrowsablePath, isCommitId, isSensitivePath, looksBinary, notFound, patchOnlyTouches, unavailable } from '@agent-hub/domain';
+import { FILES_LIMITS, conflict, isCheckpointPrefix, isCheckpointRef, invalid, isBrowsablePath, isCommitId, isSensitivePath, looksBinary, notFound, patchOnlyTouches, sameRepoUrl, unavailable } from '@agent-hub/domain';
 
 /**
  * WorkspaceBrowser 的本机实现（ADR 0025）：fs + git CLI + fuzzysort + chokidar。
@@ -480,6 +480,29 @@ export function createWorkspaceBrowser(options: BrowserOptions = {}): WorkspaceB
         }
         // 有默认分支但没有共同祖先（无关历史）：如实给分支名 + 空基准；一个都没有 = 全空。
         return { branch: candidates[0]?.name ?? null, commit: null };
+      }),
+
+    compareBranch: (root, branch, expectedRepo) =>
+      attempt(async () => {
+        const real = await rootOf(root);
+        const git = gitIn(real);
+        if (branch.length > 200 || branch.startsWith('-') || branch.startsWith('refs/') || !(await isRepo(git))) fail(invalid('分支不可用'));
+        let origin: string;
+        try { origin = (await git(['config', '--local', '--get', 'remote.origin.url'])).trim(); } catch { return fail(unavailable('仓库身份不可用')); }
+        if (!sameRepoUrl(origin, expectedRepo)) return fail(unavailable('仓库身份不匹配'));
+        try { await git(['check-ref-format', `refs/heads/${branch}`]); } catch { fail(invalid('分支不可用')); }
+        const resolve = async (ref: string): Promise<string | null> => {
+          try { return (await git(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`])).trim() || null; } catch { return null; }
+        };
+        const local = await resolve(`refs/heads/${branch}`);
+        const remote = await resolve(`refs/remotes/origin/${branch}`);
+        if ((!local && !remote) || (local && remote && local !== remote)) fail(unavailable('分支基准不可用或不明确'));
+        const head = await resolve('HEAD');
+        if (!head) return fail(unavailable('HEAD 不可用'));
+        const base = (await git(['merge-base', head, (remote ?? local)!], { allowExit: [1] })).trim();
+        if (!base) return fail(unavailable('分支没有共同基准'));
+        const names = await git(['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-only', '-z', base, head, '--']);
+        return { commit: base, changedFiles: names === '' ? 0 : names.split('\0').length - 1 };
       }),
 
     watch: (root, paths, onChange) =>

@@ -27,11 +27,13 @@ import {
   WORKER_CAPABILITY_MODEL_REVERIFY_V2,
   WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
   WORKER_CAPABILITY_TURN_RECEIPT_V1,
+  WORKER_CAPABILITY_TURN_STARTED_V1,
   WORKER_CAPABILITY_TURN_MODEL_V1,
   WORKER_CAPABILITY_TURN_APPROVAL_V1,
   WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1,
   WORKER_CAPABILITY_THREAD_STEER_V1,
   turnApprovalInspect,
+  providerLimitsRead,
   threadSteerInspect, threadSteerWrite,
   modelResumeInspect,
   modelResumePrepare,
@@ -64,6 +66,7 @@ import {
   workerToServerSchema,
   wsAddWorktree,
   wsRunSetup,
+  wsRunProjectScript,
   wsClone,
   wsInspect,
   wsCheckRepo,
@@ -202,7 +205,8 @@ export interface GatewayHooks {
   onSessionStartEnded?(workerId: string, sessionId: SessionId, startAttemptId: string, isCurrent: () => boolean): void;
   onPromptStartRefused?(workerId: string, sessionId: SessionId, deliveryId: string): void;
   /** Acknowledge only a committed, exactly identified terminal. May arrive on a later socket. */
-  onTurnReceipt?(workerId: string, sessionId: SessionId, startAttemptId: string, dispatchAttemptId: string, event: Extract<SessionEvent, {kind: 'ended'}>): Promise<boolean>;
+  onTurnReceipt?(workerId: string, sessionId: SessionId, startAttemptId: string, dispatchAttemptId: string, event: Extract<SessionEvent, {kind: 'ended'}>, endedAt?: number): Promise<boolean>;
+  onTurnStarted?(workerId: string, sessionId: SessionId, startAttemptId: string, dispatchAttemptId: string, deliveryId: string, startedAt: number): Promise<boolean>;
   onTurnReceiptRefused?(workerId: string, sessionId: SessionId, deliveryId: string, startAttemptId: string, dispatchAttemptId: string): Promise<boolean>;
   onStatus(workerId: string, sessionId: SessionId, status: RuntimeStatus, reason?: string, sessionStart?: SessionStartMetadata): void;
   onWorkerGone(workerId: string, reason: string): void;
@@ -364,6 +368,7 @@ interface Registered {
   modelReverify: boolean;
   modelLiveInspect: boolean;
   turnReceipts: boolean;
+  turnStarted: boolean;
   turnModel: boolean;
   turnApproval: boolean;
   turnApprovalInspect: boolean;
@@ -420,6 +425,8 @@ export interface WorkdirTerminalGateway {
 }
 
 export interface ServerGateway {
+  /** Caller must independently authorize the direct user's provider-account access before invoking. */
+  readProviderLimits(input: {sessionId: SessionId; workerId: string; startAttemptId: string; workspaceRoot: string; agentSessionRef: string}): Promise<readonly {label:string;remaining:number;total:number;resetsAt?:number}[] | null>;
   developmentBrowserConnection(workerId: string): string | null;
   sendDevelopmentBrowser(workerId: string, generation: string, command: DevelopmentBrowserCommand): boolean;
   workdirTerminals(workerId: string): WorkdirTerminalGateway;
@@ -1512,6 +1519,10 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
             canInvoke(verdict.capabilities ?? null, 'sessions') &&
             frame.capabilities?.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) === true &&
             frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
+          turnStarted: !!hooks.onTurnStarted && !!hooks.onTurnReceipt && !!hooks.onTurnReceiptRefused &&
+            ((provenLocal && frame.origin === 'local') || ('via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId)) &&
+            canInvoke(verdict.capabilities ?? null, 'sessions') && frame.capabilities?.includes(WORKER_CAPABILITY_TURN_STARTED_V1) === true &&
+            frame.capabilities.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) && frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
           turnModel: !!hooks.onTurnReceipt && !!hooks.onTurnReceiptRefused &&
             ((provenLocal && frame.origin === 'local') || ('via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId)) &&
             canInvoke(verdict.capabilities ?? null, 'sessions') &&
@@ -1591,7 +1602,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
             kind: 'welcome',
             accepts: [WORKER_CAPABILITY_METRICS, WORKER_CAPABILITY_NATIVE_BRANCH, WORKER_CAPABILITY_SESSION_START_READY,
               ...(entry.developmentBrowser ? [WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1] : []),
-              ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []), ...(entry.turnModel ? [WORKER_CAPABILITY_TURN_MODEL_V1] : []), ...(entry.turnApproval ? [WORKER_CAPABILITY_TURN_APPROVAL_V1] : []), ...(entry.turnApprovalInspect ? [WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1] : []), ...(entry.threadSteer ? [WORKER_CAPABILITY_THREAD_STEER_V1] : []), ...(entry.teamThreadEnvironment ? [WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1] : [])],
+              ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []), ...(entry.turnStarted ? [WORKER_CAPABILITY_TURN_STARTED_V1] : []), ...(entry.turnModel ? [WORKER_CAPABILITY_TURN_MODEL_V1] : []), ...(entry.turnApproval ? [WORKER_CAPABILITY_TURN_APPROVAL_V1] : []), ...(entry.turnApprovalInspect ? [WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1] : []), ...(entry.threadSteer ? [WORKER_CAPABILITY_THREAD_STEER_V1] : []), ...(entry.teamThreadEnvironment ? [WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1] : [])],
             heartbeat: { intervalMs: policy.intervalMs, missLimit: policy.missLimit, echoMs: policy.echoMs },
             ...(entry.capabilities ? { capabilities: [...entry.capabilities] } : {})
           } satisfies ServerToWorker)
@@ -1650,6 +1661,16 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         return;
       }
 
+      if (frame.type === 'turn_started_v1') {
+        if (!entry.turnStarted || !canInvoke(entry.capabilities, 'sessions')) return;
+        const { sessionId, startAttemptId, dispatchAttemptId, deliveryId, startedAt } = frame;
+        const sender = entry;
+        void hooks.onTurnStarted?.(sender.workerId, sessionId as SessionId, startAttemptId, dispatchAttemptId, deliveryId, startedAt).then(committed => {
+          if (!committed || sender.socket !== socket || registry.get(sender.workerId) !== sender || socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify({ kind: 'turn_started_ack_v1', sessionId, startAttemptId, dispatchAttemptId, deliveryId } satisfies ServerToWorker));
+        }).catch(() => hooks.onLog?.('回合开始回执未确认；Worker 保留原回执'));
+        return;
+      }
       if (frame.type === 'turn_receipt_v1') {
         if (!entry.turnReceipts || !canInvoke(entry.capabilities, 'sessions') || isUnknownOutcomeEnded(frame.event)) return;
         const { sessionId, startAttemptId, dispatchAttemptId, event } = frame;
@@ -1658,7 +1679,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         // The session queue may be waiting for an RPC reply on this socket. Schedule the
         // ordered ingestion immediately but never hold the socket inbox while waiting for it.
         const sender = entry;
-        void hooks.onTurnReceipt?.(sender.workerId, sessionId as SessionId, startAttemptId, dispatchAttemptId, event).then((committed) => {
+        void hooks.onTurnReceipt?.(sender.workerId, sessionId as SessionId, startAttemptId, dispatchAttemptId, event, entry.turnStarted ? frame.endedAt : undefined).then((committed) => {
           if (!committed || sender.socket !== socket || registry.get(sender.workerId) !== sender || socket.readyState !== WebSocket.OPEN) return;
           socket.send(JSON.stringify({ kind: 'turn_receipt_ack_v1', sessionId, startAttemptId, dispatchAttemptId, deliveryId: event.deliveryId } satisfies ServerToWorker));
           const start = starts.get(sessionId);
@@ -2211,7 +2232,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
         gh: (path, request) => call((c) => c.request(wsGh, { path, request }, { timeoutMs: 120_000 }), 'gh 开 PR'),
         remove: (path, kind, options) => settledMutation(workerId, (c) => c.request(wsRemove, { path, kind, ...(options?.force ? { force: true } : {}), ...(options?.mergedHead ? { mergedHead: options.mergedHead } : {}) }, { timeoutMs: 120_000 }), '删除工作空间'),
         // 准备命令最多跑 30 分钟（项目配置上限），RPC 再多给 30 秒，别让管道先超时
-        runSetup: (input) => call((c) => c.request(wsRunSetup, { ...input, ...(input.env ? { env: { ...input.env } } : {}) }, { timeoutMs: Math.min(input.timeoutMs, 30 * 60_000) + 30_000 }), '跑准备命令')
+        runSetup: (input) => call((c) => c.request(wsRunSetup, { ...input, ...(input.env ? { env: { ...input.env } } : {}) }, { timeoutMs: Math.min(input.timeoutMs, 30 * 60_000) + 30_000 }), '跑准备命令'),
+        runProjectScript: (input) => call((c) => c.request(wsRunProjectScript, input, { timeoutMs: Math.min(input.timeoutMs, 600_000) + 30_000 }), '运行项目脚本')
       };
     }
   };
@@ -2254,6 +2276,23 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
   };
 
   return {
+    async readProviderLimits({sessionId,workerId,startAttemptId,workspaceRoot,agentSessionRef}) {
+      const entry=online(workerId);
+      if (!entry?.socket || !entry.channel || !canInvoke(entry.capabilities,'sessions')) return null;
+      const socket=entry.socket, channel=entry.channel, start=starts.get(sessionId);
+      const current=() => {
+        const ready=sessionStartReadiness(sessionId,workerId);
+        return registry.get(workerId)===entry && online(workerId)===entry && entry.socket===socket && entry.channel===channel &&
+          socket.readyState===WebSocket.OPEN && starts.get(sessionId)===start && placement.get(sessionId)===workerId &&
+          ready.state==='ready' && ready.startAttemptId===startAttemptId && canInvoke(entry.capabilities,'sessions');
+      };
+      const params=providerLimitsRead.params.safeParse({sessionId,startAttemptId,workspaceRoot,agentSessionRef});
+      if (!params.success || !current()) return null;
+      try {
+        const result=await channel.request(providerLimitsRead,params.data,{timeoutMs:5000});
+        return result.ok && current() ? result.value.limits : null;
+      } catch { return null; }
+    },
     developmentBrowserConnection(workerId) {
       const entry = registry.get(workerId);
       return entry && entry.developmentBrowser && entry.developmentBrowserReady && !entry.kicked && entry.socket?.readyState === WebSocket.OPEN ? entry.startConnectionId : null;

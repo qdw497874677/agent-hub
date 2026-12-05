@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Block } from './live-core.ts';
-import { advanceTurnClock, latestPromptSeq, turnProgress } from './turn-progress.ts';
+import { latestPromptSeq, turnProgress } from './turn-progress.ts';
 
 const NOW = 1_700_000_000_000;
 
@@ -99,25 +99,13 @@ test('非活动块不掩盖当前工具或后续输出；空文字也不是输�
   assert.equal(progress([prompt(), settled, text('后续', 3), artifact])?.phase, 'writing');
 });
 
-test('计时身份使用当前会话与最新可见 prompt，不因普通块或 prompt 暂缺而重置', () => {
-  const previous = [prompt(1), text('旧回复', 2)];
-  const current = [...previous, prompt(3)];
-  assert.equal(latestPromptSeq(current), 3);
-  let clock = advanceTurnClock({ sessionId: 's', promptSeq: undefined, at: null }, 's', latestPromptSeq(previous), true, 100);
-  clock = advanceTurnClock(clock, 's', latestPromptSeq(current), true, 200);
-  assert.equal(clock.at, 200);
-  clock = advanceTurnClock(clock, 's', latestPromptSeq([...current, text('新回复', 4)]), true, 300);
-  assert.equal(clock.at, 200);
-  clock = advanceTurnClock(clock, 's', undefined, true, 400);
-  assert.equal(clock.at, 200);
-  clock = advanceTurnClock(clock, 's', 3, true, 500);
-  assert.equal(clock.at, 200);
-  clock = advanceTurnClock(clock, 'other', 3, true, 600);
-  assert.equal(clock.at, 600);
-  clock = advanceTurnClock(clock, 'other', 3, false, 700);
-  assert.equal(clock.at, null);
-  clock = advanceTurnClock(clock, 'other', 3, true, 800);
-  assert.equal(clock.at, 800);
+test('时间由同一投递的运行时回执提供，不从最新排队 prompt 推算', () => {
+  const blocks = [prompt(1), text('旧回复', 2), prompt(3), prompt(4)];
+  assert.equal(latestPromptSeq(blocks), 4);
+  const input = { blocks, awaiting: true, agentLabel: 'agent', now: NOW, promptSeq: 3, deliveryId: 'd' };
+  assert.equal(turnProgress({ ...input, startedAt: null })?.seconds, null);
+  assert.equal(turnProgress({ ...input, startedAt: NOW - 5000 })?.seconds, 5);
+  assert.equal(turnProgress({ ...input, startedAt: NOW - 5000 })?.deliveryId, 'd');
 });
 
 test('只有登记类块（附件 / 产物）：在等模型回应，不说「已发送」', () => {
@@ -130,9 +118,9 @@ test('秒数取整：6.9 秒算 6 秒', () => {
   assert.equal(state?.seconds, 6);
 });
 
-test('秒数不会为负：时钟回拨 / 起点在将来也显示 0 秒', () => {
+test('起点在未来时不伪造 0 秒', () => {
   const state = progress([prompt()], true, NOW + 5_000);
-  assert.equal(state?.seconds, 0);
+  assert.equal(state?.seconds, null);
 });
 
 test('detail 给完整说明，并且包含「正在回复」', () => {

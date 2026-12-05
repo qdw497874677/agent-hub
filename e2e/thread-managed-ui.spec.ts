@@ -111,7 +111,9 @@ for (const width of [1280, 390]) {
         expect(received).toHaveLength(1);
         phase = 'queue';
         await page.getByRole('button', { name: '核对结果' }).click();
-        await expect(page.getByText(/已排队，尚未开始执行/)).toBeVisible();
+        // The durable receipt alone proves acceptance, not a blocked or running turn.
+        await expect(page.getByText(/已受理，等待执行结果/)).toBeVisible();
+        await expect(page.getByText(/已排队，尚未开始执行/)).toHaveCount(0);
         expect(received).toHaveLength(1);
         await expect(page.getByLabel('继续对话')).toBeEnabled();
         await page.getByLabel('继续对话').fill('下一条草稿');

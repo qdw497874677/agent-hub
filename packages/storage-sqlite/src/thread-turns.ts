@@ -75,12 +75,16 @@ export function createSqliteThreadTurns(db:DatabaseSync) {
       } catch { return '新线程'; }
     },
     matches: (hash:string,text:string) => hash===digest(text),
-    admit(input:{binding:LaunchBinding;messageId:string;text:string;turnId:string;deliveryId:string;event:Prompt;now:number;fence:()=>boolean}) {
+    admit(input:{binding:LaunchBinding;messageId:string;text:string;turnId:string;deliveryId:string;event:Prompt;now:number;fence:()=>boolean;automationKey?:string}) {
       return inTransaction(db,()=>{
         if (!input.fence()) return {kind:'changed' as const};
         if (db.prepare('SELECT 1 FROM human_thread_managed WHERE thread_id=?').get(input.binding.threadId)) return {kind:'changed' as const};
         const b=byThread(input.binding.threadId);
         if (!b || JSON.stringify(b)!==JSON.stringify(input.binding)) return {kind:'changed' as const};
+        if(input.automationKey) {
+          const eligible=db.prepare(`SELECT 1 FROM thread_automation_occurrences o JOIN thread_automations s ON s.id=o.schedule_id AND s.thread_id=o.thread_id WHERE o.key=? AND o.thread_id=? AND o.state='pending' AND s.enabled=1 AND o.revision=s.revision AND s.prompt=? AND s.agent_id=? AND s.model=?`).get(input.automationKey,b.threadId,input.text,b.agentId,b.model);
+          if(!eligible||input.event.promptActor!=='system'||input.event.author) return {kind:'changed' as const};
+        }
         const prior=lookup(b,input.messageId);
         if (prior.kind==='conflict') return prior;
         if (prior.kind==='found') return prior.hash===digest(input.text) ? {kind:'replay' as const,receipt:prior.receipt} : {kind:'conflict' as const};
@@ -91,7 +95,10 @@ export function createSqliteThreadTurns(db:DatabaseSync) {
         db.prepare('UPDATE sessions SET last_seq=?,turn=?,updated_at=?,status=? WHERE id=?').run(next.lastSeq,next.turn,input.now,next.status,b.sessionId);
         insertPromptInQueue(db,{id:input.deliveryId,sessionId:current.id,seq:next.lastSeq,kind:'prompt',payload:{text:input.text,parts:[]},state:'queued',attempt:0,nextAt:input.now,lastError:null,createdAt:input.now,updatedAt:input.now},true);
         db.prepare('INSERT INTO human_thread_turns VALUES(?,?,?,?,?,?)').run(input.turnId,b.threadId,b.bindingId,b.sessionId,input.deliveryId,next.lastSeq);
-        db.prepare('INSERT INTO human_thread_turn_receipts VALUES(?,?,?,?,?)').run(b.accountId,b.threadId,input.messageId,input.turnId,digest(input.text));
+        if(input.automationKey) {
+          db.prepare('INSERT INTO thread_automation_deliveries VALUES(?,?,?,?)').run(input.automationKey,b.threadId,input.turnId,input.deliveryId);
+          db.prepare("UPDATE thread_automation_occurrences SET state='accepted',receipt=? WHERE key=? AND state='pending'").run(JSON.stringify({threadId:b.threadId,turnId:input.turnId,deliveryId:input.deliveryId}),input.automationKey);
+        } else db.prepare('INSERT INTO human_thread_turn_receipts VALUES(?,?,?,?,?)').run(b.accountId,b.threadId,input.messageId,input.turnId,digest(input.text));
         return {kind:'accepted' as const,receipt:{threadId:b.threadId,bindingId:b.bindingId,turnId:input.turnId,sessionId:b.sessionId,deliveryId:input.deliveryId,messageId:input.messageId,seq:next.lastSeq,turn:next.turn},event,status:next.status,seq:next.lastSeq};
       });
     }

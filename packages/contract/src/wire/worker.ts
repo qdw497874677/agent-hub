@@ -35,6 +35,7 @@ export const WORKER_CAPABILITY_MODEL_REVERIFY_V2 = 'model_reverify_v2';
 export const WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1 = 'model_live_inspect_v1';
 export const WORKER_CAPABILITY_OPTION_RECEIPT = 'option_receipt';
 export const WORKER_CAPABILITY_TURN_RECEIPT_V1 = 'turn_receipt_v1';
+export const WORKER_CAPABILITY_TURN_STARTED_V1 = 'turn_started_v1';
 export const WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1 = 'team_thread_environment_v1';
 export const WORKER_CAPABILITY_TEAM_THREAD_GENERATION_V1 = 'team_thread_generation_v1';
 
@@ -162,10 +163,12 @@ export const startAttemptIdSchema = z.string().min(1).max(128);
 export const dispatchAttemptIdSchema = z.string().min(1).max(128);
 export const workerTurnReceiptV1Schema = z.object({
   type: z.literal('turn_receipt_v1'), sessionId: id, startAttemptId: startAttemptIdSchema,
-  dispatchAttemptId: dispatchAttemptIdSchema,
+  dispatchAttemptId: dispatchAttemptIdSchema, endedAt: z.number().int().nonnegative().safe().optional(),
   event: z.object({ kind: z.literal('ended'), outcome: z.enum(['done', 'stopped', 'interrupted', 'failed']), reason: z.string().optional(), deliveryId: z.string().min(1).max(128) }).strict()
 }).strict().refine((value) => new TextEncoder().encode(JSON.stringify(value)).length <= 16384, 'receipt exceeds byte budget');
 export const turnReceiptAckV1Schema = z.object({ kind: z.literal('turn_receipt_ack_v1'), sessionId: id, startAttemptId: startAttemptIdSchema, dispatchAttemptId: dispatchAttemptIdSchema, deliveryId: z.string().min(1).max(128) }).strict();
+export const workerTurnStartedV1Schema = z.object({ type: z.literal('turn_started_v1'), sessionId: id, startAttemptId: startAttemptIdSchema, dispatchAttemptId: dispatchAttemptIdSchema, deliveryId: z.string().min(1).max(128), startedAt: z.number().int().nonnegative().safe() }).strict();
+export const turnStartedAckV1Schema = z.object({ kind: z.literal('turn_started_ack_v1'), sessionId: id, startAttemptId: startAttemptIdSchema, dispatchAttemptId: dispatchAttemptIdSchema, deliveryId: z.string().min(1).max(128) }).strict();
 export const branchAgentSessionRefSchema = z.string().refine(
   (ref) => ref.trim().length > 0 && ref.trim().toLowerCase() !== 'pending' && new TextEncoder().encode(ref).length <= 512,
   'invalid attested agent session ref'
@@ -432,6 +435,7 @@ export const workerServiceLogSchema = z.object({
 });
 
 export const workerToServerSchema = z.union([
+  workerTurnStartedV1Schema,
   z.object({ type: z.literal('team_thread_environments_v1'), digests: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(128) }).strict(),
   z.object({ type: z.literal('development_browser_v1'), event: developmentBrowserEventSchema }).strict(),
   workerTurnReceiptV1Schema,
@@ -564,6 +568,7 @@ export const agentAliasSchema = z.object({
 });
 
 export const serverToWorkerSchema = z.discriminatedUnion('kind', [
+  turnStartedAckV1Schema,
   z.object({ kind: z.literal('development_browser_v1'), command: developmentBrowserCommandSchema }).strict(),
   turnReceiptAckV1Schema,
   z.object({ kind: z.literal('workdir_terminal_input_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId, data: z.string().max(131_072) }).strict(),

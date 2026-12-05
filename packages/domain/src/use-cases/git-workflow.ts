@@ -24,7 +24,7 @@ import { err, ok, type Result } from '../result.ts';
 import { GIT_LIMITS, compareUrl, githubRepoOf, templateGitText } from '../git-workflow.ts';
 import { authorizeProject, authorizeSession, type AccessPolicy } from './authorization.ts';
 import { gitFor } from './machine-dirs.ts';
-import { locationsOf, projectOfSession } from './workspaces.ts';
+import { locationsOf, projectForSessionFiles, projectOfSession } from './workspaces.ts';
 
 /**
  * 提交 / 推送 / 开 PR（ADR 0027 阶段 2）。会话 → 工作空间 → 那台机器上的 git。
@@ -117,7 +117,7 @@ interface Located {
 export function createGitWorkflowService(deps: GitWorkflowDeps) {
   async function locate(subject: Subject | null, sessionId: string, permission: 'session.read' | 'session.prompt', member?: string): Promise<Result<Located, DomainError>> {
     const session = await deps.sessions.byId(asSessionId(sessionId));
-    const project = session ? await projectOfSession(deps, session) : null;
+    const project = session ? (permission === 'session.read' ? await projectForSessionFiles(deps, session) : await projectOfSession(deps, session)) : null;
     const seen = await authorizeSession(deps.access, subject, project, session, permission);
     if (!seen.ok) return seen;
     const files = await authorizeProject(deps.access, subject, project, 'workspace.files.read');

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointer
 import { currentTheme } from '../shell/theme.ts';
 import { Notice } from './notice.tsx';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
-import { filesApi, RequestFailed, type FileEntryDto, type FilesContextMemberDto } from '../shell/api.ts';
+import { filesApi, RequestFailed, type FileEntryDto, type FilesContextDto, type FilesContextMemberDto } from '../shell/api.ts';
 import { clampListWidth, compareScope, crumbs, FILES_LIST_WIDTH_KEY, FILES_QUERY, filesErrorText, filesRefetch, readListWidth, shown, decodeText, GIT_LABEL, humanSize, languageOf, shortPath, touches, watchPaths, type CompareScope } from './files-core.ts';
 import { filesInvalidationKeys, filesKeys, type FilesKeys } from '../shell/query-keys.ts';
 import { inSelection, isWholeFileAddition, diffWindowRange, parsePatchLines, selectionRange, selectionRef, toggleLine, type DiffRow, type DiffSide, type LineSelection } from './diff-selection.ts';
@@ -56,6 +56,16 @@ function useWide(): boolean {
 
 export type FilesTab = 'files' | 'changes';
 
+type PinnedScope = { executionRoot: string; executionWorkspaceId: string | null; workerId?: string };
+function scopeMatches(result: FilesContextDto, sessionId: string, member: string | null, pin?: PinnedScope) {
+  if (result.sessionId !== sessionId || !result.root || (pin?.workerId && result.workerId !== pin.workerId)) return false;
+  if (result.group && member !== null) return result.member === member && result.group.members.some(m => m.workspaceId === member && m.state === 'ready');
+  if (!pin) return !result.group;
+  // With no member the location is the actual execution root (primary in amp, container in flat).
+  // Single-repo file routes ignore member; do not let an unrelated workspace ID silently fall back to cwd.
+  return result.root === pin.executionRoot && (result.group ? result.member === null : member === null || member === pin.executionWorkspaceId);
+}
+
 type Props = {
   sessionId: string;
   workspaceId: string | null;
@@ -73,6 +83,8 @@ type Props = {
   members?: readonly FilesContextMemberDto[];
   /** 并排工作区中，列表与正文顺序展示，给差异留足宽度。 */
   compact?: boolean;
+  /** Read-only details destination: verify exactly this execution root or target member before mounting content. */
+  pinnedScope?: PinnedScope;
   sourceControl?: {
     branch: string;
     taskId: string | null;
@@ -86,15 +98,15 @@ type Props = {
 };
 
 /** 会话「文件 / 改动」标签页的内容（详情 → 浏览文件 也是切到这里，旧的全屏浮层已去掉）。 */
-export function FilesBrowser({ sessionId, workspaceId, member = null, status, tab, reveal = null, jump = null, onQuote, switcher = null, members = [], compact = false, sourceControl }: Props) {
+export function FilesBrowser({ sessionId, workspaceId, member = null, status, tab, reveal = null, jump = null, onQuote, switcher = null, members = [], compact = false, pinnedScope, sourceControl }: Props) {
   const client = useQueryClient();
   const keys = filesKeys(workspaceId, sessionId);
   const viewportWide = useWide();
   const wide = viewportWide && !compact;
   const accountId = useAccount()?.id ?? null;
   const openResource = useOpenWorkspaceResource();
-  const review = useReview(sessionId, accountId, tab === 'changes');
-  const [restored] = useState(() => tab === 'changes' ? readChangesPosition(sessionId) : null);
+  const review = useReview(sessionId, accountId, tab === 'changes' && !pinnedScope);
+  const [restored] = useState(() => tab === 'changes' && !pinnedScope ? readChangesPosition(sessionId) : null);
   const [base, setBase] = useState<Base>(restored?.base ?? 'session');
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(['']));
   const [opened, setOpened] = useState<Opened | null>(() => restored?.file ? { ...restored.file, confirmed: false, diff: true } : null);
@@ -137,8 +149,8 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
   const openedPath = opened?.path;
   const openedMember = opened?.member ?? null;
   useEffect(() => {
-    if (tab === 'changes') storeChangesPosition(sessionId, { base, file: openedPath ? { path: openedPath, member: openedMember } : null });
-  }, [tab, sessionId, base, openedPath, openedMember]);
+    if (tab === 'changes' && !pinnedScope) storeChangesPosition(sessionId, { base, file: openedPath ? { path: openedPath, member: openedMember } : null });
+  }, [tab, sessionId, base, openedPath, openedMember, pinnedScope]);
 
   useEffect(() => {
     if (!reveal) return;
@@ -153,8 +165,10 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
   }, [reveal?.nonce]);
 
   // 文件页不看改动，只读当前文件；改动页才取改动列表和回合清单。离开就停，不预取别的范围。
-  const changes = useQuery({ ...fresh, enabled: tab === 'changes', queryKey: keys.changes(base), queryFn: () => filesApi.changes(sessionId, base, member) });
-  const aggregate = members.length > 1 && tab === 'changes';
+  const context = useQuery({ queryKey: [...keys.context(), accountId, sessionId, member], queryFn: () => filesApi.context(sessionId, member), staleTime: 15_000, networkMode: 'always' });
+  const scopeReady = !pinnedScope || (!authorityFailed && watchState === 'ready' && context.isSuccess && scopeMatches(context.data, sessionId, member, pinnedScope));
+  const changes = useQuery({ ...fresh, enabled: scopeReady && tab === 'changes', queryKey: keys.changes(base), queryFn: () => filesApi.changes(sessionId, base, member) });
+  const aggregate = !pinnedScope && members.length > 1 && tab === 'changes';
   const groupedChanges = useQueries({
     queries: members.map((item) => ({
       ...fresh,
@@ -163,10 +177,9 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
       queryFn: () => filesApi.changes(sessionId, base, item.workspaceId)
     }))
   });
-  const turns = useQuery({ ...fresh, enabled: tab === 'changes', queryKey: keys.turns(), queryFn: () => filesApi.turns(sessionId, member) });
-  const context = useQuery({ queryKey: [...keys.context(), accountId, sessionId, member], queryFn: () => filesApi.context(sessionId, member), staleTime: 15_000, networkMode: 'always' });
+  const turns = useQuery({ ...fresh, enabled: scopeReady && tab === 'changes', queryKey: keys.turns(), queryFn: () => filesApi.turns(sessionId, member) });
   const others = context.data?.otherProjectSessions ?? 0;
-  const found = useQuery({ ...fresh, enabled: query.trim() !== '', queryKey: keys.find(query.trim()), queryFn: () => filesApi.find(sessionId, query.trim(), member) });
+  const found = useQuery({ ...fresh, enabled: scopeReady && query.trim() !== '', queryKey: keys.find(query.trim()), queryFn: () => filesApi.find(sessionId, query.trim(), member) });
 
   // 回合结束（状态变了）就刷新一遍：agent 刚改过文件
   const lastStatus = useRef(status);
@@ -226,7 +239,7 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
         // Verify this session/member after the subscription before re-enabling reads.
         void filesApi.context(sessionId, member).then((result) => {
           if (!current() || sequence !== readySequence) return;
-          if (result.sessionId !== sessionId || !result.root || (result.group && (!member || result.member !== member || !result.group.members.some((item) => item.workspaceId === member && item.state === 'ready')))) {
+          if (!scopeMatches(result, sessionId, member, pinnedScope)) {
             setAuthorityFailed(true);
             invalidate();
             return;
@@ -279,7 +292,7 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
       source?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, workspaceId, member, pathsKey, client, visible, watchAttempt]);
+  }, [sessionId, workspaceId, member, pathsKey, client, visible, watchAttempt, pinnedScope?.executionRoot, pinnedScope?.executionWorkspaceId, pinnedScope?.workerId]);
 
   const open = (entry: { path: string; sensitive?: boolean; member?: string | null }, diff = false) => {
     const sensitive = !diff && (entry.sensitive || sensitivePath(entry.path));
@@ -384,6 +397,8 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
     window.addEventListener('pointercancel', stop);
   };
   const compactReader = !wide && reading && sourceTab === 'changes';
+  if (!scopeReady) return <p role="status" className="py-3 text-sub text-secondary">{authorityFailed || context.isError || context.isSuccess && !scopeMatches(context.data, sessionId, member, pinnedScope)
+    ? '无法验证当前工作目录。' : '正在验证当前工作目录…'}</p>;
   const sourceMenu = sourceControl ? <div className="[&>div>button]:!h-[44px] [&>div>button]:!min-w-[44px]">
     <Dropdown label="源代码控制更多操作" icon="⋯" width="w-48" testId="source-control-menu" triggerRef={sourceMenuRef}>
       {(close) => <>
@@ -505,11 +520,11 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
                 </p>
               </div>
               <RootPath root={root} wide={wide} />
-              <ReviewPanel key={`${accountId}:${sessionId}`} accountId={accountId} sessionId={sessionId} state={review} onOpen={(note) => {
+              {!pinnedScope && <ReviewPanel key={`${accountId}:${sessionId}`} accountId={accountId} sessionId={sessionId} state={review} onOpen={(note) => {
                 setBase(note.base);
                 setLastRead({ path: note.path, member: note.member });
                 setOpened({ path: note.path, confirmed: false, diff: true, member: note.member, review: note, nonce: Date.now() });
-              }} />
+              }} />}
               {aggregate ? (
                 groupedChanges.some((item) => item.error) ? (
                   <p className="px-3 py-2 text-meta text-rust" data-testid="files-error">{problem(groupedChanges.find((item) => item.error)?.error)}</p>
@@ -599,7 +614,7 @@ export function FilesBrowser({ sessionId, workspaceId, member = null, status, ta
         {/* 手机没进正文时右边不占位；桌面一直是「左列表 + 右正文」，没选文件时右边先说清在比什么 */}
         <main ref={mainRef} className={`min-w-0 flex-1 overflow-auto ${wide || reading ? '' : 'hidden'}`}>
           {opened ? (
-            opened.diff ? <DiffView sessionId={sessionId} member={activeMember} needsMember={members.length > 1 && activeMember === null} keys={activeKeys} path={opened.path} base={base} scope={scope} wide={wide} root={root} onQuote={onQuote} onBack={back} reviewNote={opened.review} revealNonce={opened.nonce} onReviewSaved={() => { void review.refresh(); }} /> :
+            opened.diff ? <DiffView sessionId={sessionId} member={activeMember} reviewMode={pinnedScope ? 'read-only' : members.length > 1 && activeMember === null ? 'choose-member' : 'enabled'} keys={activeKeys} path={opened.path} base={base} scope={scope} wide={wide} root={root} onQuote={onQuote} onBack={back} reviewNote={opened.review} revealNonce={opened.nonce} onReviewSaved={() => { void review.refresh(); }} /> :
             <FileView sessionId={sessionId} member={activeMember} keys={activeKeys} opened={opened} wide={wide} root={root} onBack={back} onOpenTab={openFileTab} authorityFailed={authorityFailed} verified={watchState === 'ready' && visible && activeMember === member} onConfirm={() => {
               if (watchState !== 'ready' || !visible || activeMember !== member || !window.confirm(`「${opened.path}」可能含密钥或凭据。确定要打开吗？（会记入审计）`)) return;
               setOpened((current) => current === opened ? { ...current, confirmed: true, consentId: ++nextConsentId } : current);
@@ -793,10 +808,10 @@ const DIFF_WINDOW_OVERSCAN = 20;
  * 而外来 HTML 只能靠命令式打补丁，所以改成自己画行——代价是不再区分并排 / 单列两种版式，
  * 一律单列，宽度交给横向滚动。
  */
-function DiffView({ sessionId, member, needsMember, keys, path, base, scope, wide, root, onBack, onQuote, reviewNote, revealNonce, onReviewSaved }: {
+function DiffView({ sessionId, member, reviewMode, keys, path, base, scope, wide, root, onBack, onQuote, reviewNote, revealNonce, onReviewSaved }: {
   sessionId: string;
   member: string | null;
-  needsMember: boolean;
+  reviewMode: 'enabled' | 'choose-member' | 'read-only';
   keys: FilesKeys;
   path: string;
   base: Base;
@@ -840,7 +855,7 @@ function DiffView({ sessionId, member, needsMember, keys, path, base, scope, wid
     }
     visibleRange ||= matches();
   }
-  const canReview = Boolean(!needsMember && data?.reviewVersion && pickedVersion === data.reviewVersion && visibleRange && !data.binary && !data.truncated && !diff.error && !diff.isFetching && base !== 'turn');
+  const canReview = Boolean(reviewMode === 'enabled' && data?.reviewVersion && pickedVersion === data.reviewVersion && visibleRange && !data.binary && !data.truncated && !diff.error && !diff.isFetching && base !== 'turn');
   const canonicalMember = data?.reviewMember !== undefined ? data.reviewMember : member;
   const reopen = !diff.isFetching && !diff.error && reviewNote && reviewNote.path === path && reviewNote.base === base && reviewNote.member === canonicalMember && data?.reviewVersion === reviewNote.version ? reviewNote : undefined;
   const quote = () => {
@@ -884,7 +899,7 @@ function DiffView({ sessionId, member, needsMember, keys, path, base, scope, wid
             {contentRows.length < rows.length ? <button type="button" aria-expanded={showHeaders} onClick={() => setShowHeaders(!showHeaders)}
               className="ml-auto min-h-8 shrink-0 rounded-md px-2 text-meta text-link hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [@media(pointer:coarse)]:min-h-[44px]">Git 头信息</button> : null}
           </div>
-          {needsMember ? <p className="px-3 py-1 text-meta text-tertiary">添加备注前，请在仓库切换栏或改动列表中明确选择仓库（包括主仓库）。</p> : base === 'turn' ? <p className="px-3 py-1 text-meta text-tertiary">添加备注前，请在对比范围中选择具体回合。</p> : picked && !canReview ? <p className="px-3 py-1 text-meta text-tertiary">当前差异无法保存备注，仍可引用到对话。</p> : null}
+          {reviewMode === 'read-only' ? null : reviewMode === 'choose-member' ? <p className="px-3 py-1 text-meta text-tertiary">添加备注前，请在仓库切换栏或改动列表中明确选择仓库（包括主仓库）。</p> : base === 'turn' ? <p className="px-3 py-1 text-meta text-tertiary">添加备注前，请在对比范围中选择具体回合。</p> : picked && !canReview ? <p className="px-3 py-1 text-meta text-tertiary">当前差异无法保存备注，仍可引用到对话。</p> : null}
           {reviewNote && reviewNote.path === path && reviewNote.base === base && !reopen ? <p className="px-3 py-1 text-meta text-rust">原备注位置已变化或无法确认，未自动定位到当前行。</p> : null}
           {editing && editing.path === path && editing.base === base && editing.member === (data?.reviewMember !== undefined ? data.reviewMember : member) ? <ReviewEditor key={`${editing.path}:${editing.base}:${editing.side}:${editing.start}:${editing.end}:${editing.version}`} draft={editing} sessionId={sessionId} disabled={!canReview || editing.version !== data?.reviewVersion} onCancel={() => setEditing(null)} onSaved={() => { setEditing(null); setPicked(null); onReviewSaved(); }} /> : null}
           <DiffLines key={`${path}\u0000${base}\u0000${member ?? ''}`} rows={showHeaders ? rows : contentRows} picked={picked} pick={pick} plain={plain} reveal={reopen} revealNonce={revealNonce} />

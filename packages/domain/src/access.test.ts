@@ -215,6 +215,17 @@ test('显式授权：只补那一个资源、那一项权限', () => {
   assert.equal(can(revoked, 'session.prompt', session('own'), ctx), false);
 });
 
+test('项目脚本运行权可与配置权分离并限定项目', () => {
+  const runnerRole: CustomRole = { id:'runner',teamId:'hub',name:'runner',permissions:{'project.read':'team','project.scripts.run':'own'},createdBy:'own',createdAt:0,updatedAt:0 };
+  const runner=user('run',customRoleKey('runner'),'hub',false,{customRole:runnerRole,grants:[grant('run','project.scripts.run','project','p-own')]});
+  assert.equal(can(runner,'project.scripts.run',project('own'),ctx),true);
+  assert.equal(can(runner,'project.update',project('own'),ctx),false);
+  assert.equal(can(runner,'project.scripts.run',project('adm'),ctx),false);
+  assert.equal(can(runner,'project.scripts.run',project('o2',[],'other'),ctx),false);
+  assert.equal(can(member,'project.update',project('mem'),ctx),true);
+  assert.equal(can(member,'project.scripts.run',project('mem'),ctx),false);
+});
+
 test('过期授权：decide 自己按 grantsAt 判，不依赖装配层的预过滤', () => {
   // 装配层（withAccess → activeFor）已经过滤一次；这里证明「过期 grant 硬塞进 Principal」也不生效。
   const expired = { ...grant('mem', 'session.prompt', 'session', 's-own'), expiresAt: 100 };

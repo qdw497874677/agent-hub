@@ -103,6 +103,8 @@ export interface WorkspaceBrowser {
    * 没有默认分支 / 不是 git 仓库 = { branch: null, commit: null }，不是错误。
    */
   branchBase(root: string): Promise<Result<BranchBase, DomainError>>;
+  /** Exact local branch ref vs committed HEAD; unavailable when refs are missing or ambiguous. Never fetches. */
+  compareBranch?(root: string, branch: string, expectedRepo: string): Promise<Result<{ commit: string; changedFiles: number }, DomainError>>;
   /** 盯住这些相对路径（目录只看一层、文件看自己）；返回取消订阅。 */
   watch(root: string, paths: readonly string[], onChange: (notice: FileChangeNotice) => void): Promise<Result<() => void, DomainError>>;
 }

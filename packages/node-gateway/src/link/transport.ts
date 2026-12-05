@@ -20,6 +20,7 @@ import {
   WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
   WORKER_CAPABILITY_OPTION_RECEIPT,
   WORKER_CAPABILITY_TURN_RECEIPT_V1,
+  WORKER_CAPABILITY_TURN_STARTED_V1,
   WORKER_CAPABILITY_TURN_MODEL_V1,
   WORKER_CAPABILITY_TURN_APPROVAL_V1,
   WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1,
@@ -48,6 +49,7 @@ export interface Transport {
   connect(): void;
   send(frame: WorkerToServer): void;
   sendTurnReceipt(frame: Extract<WorkerToServer, { type: 'turn_receipt_v1' }>): void;
+  sendTurnStarted(frame: Extract<WorkerToServer, { type: 'turn_started_v1' }>): void;
   /** Never buffers: results are delivered only over the socket which received the command. */
   sendOnOrigin(command: object, frame: WorkerToServer): void;
   /** A lightweight identity retaining only the originating socket, not the command payload. */
@@ -268,8 +270,11 @@ export function installTransport(ctx: LinkCtx): Transport {
     ctx.droppedReported = 0;
     for (const frame of outbox.splice(0)) {
       // An unsupported receipt remains durable, but must not hold up legacy traffic.
-      if (frame.type === 'development_browser_v1' || (frame.type === 'turn_receipt_v1' && !ctx.turnReceiptAccepted)) continue;
-      current.send(JSON.stringify(frame));
+      if (frame.type === 'development_browser_v1' || (frame.type === 'turn_receipt_v1' && !ctx.turnReceiptAccepted) || (frame.type === 'turn_started_v1' && !ctx.turnStartedAccepted)) continue;
+      if (frame.type === 'turn_receipt_v1' && !ctx.turnStartedAccepted) {
+        const { endedAt: _endedAt, ...legacy } = frame;
+        current.send(JSON.stringify(legacy));
+      } else current.send(JSON.stringify(frame));
     }
     if (alreadyAccepted) return;
     options.onAccepted?.();
@@ -357,7 +362,7 @@ export function installTransport(ctx: LinkCtx): Transport {
             WORKER_CAPABILITY_MODEL_REVERIFY_V2,
             WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1,
             WORKER_CAPABILITY_OPTION_RECEIPT,
-            ...(ctx.turnOutbox ? [WORKER_CAPABILITY_TURN_RECEIPT_V1, WORKER_CAPABILITY_TURN_MODEL_V1, WORKER_CAPABILITY_TURN_APPROVAL_V1, WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1, WORKER_CAPABILITY_THREAD_STEER_V1] : []),
+            ...(ctx.turnOutbox ? [WORKER_CAPABILITY_TURN_RECEIPT_V1, WORKER_CAPABILITY_TURN_STARTED_V1, WORKER_CAPABILITY_TURN_MODEL_V1, WORKER_CAPABILITY_TURN_APPROVAL_V1, WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1, WORKER_CAPABILITY_THREAD_STEER_V1] : []),
             WORKER_CAPABILITY_WORKSPACE_MUTATION_SAFETY_V1,
             ...(options.workdirTerminal ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_V1] : []),
             ...(options.workdirTerminal && options.workdirTerminalManaged ? [WORKER_CAPABILITY_WORKDIR_TERMINAL_MANAGED_V1] : []),
@@ -391,6 +396,7 @@ export function installTransport(ctx: LinkCtx): Transport {
         ctx.socket = null;
         ctx.accepted = false;
         ctx.turnReceiptAccepted = false;
+        ctx.turnStartedAccepted = false;
         ctx.turnModelAccepted = false;
         ctx.turnApprovalAccepted = false;
         ctx.turnApprovalInspectAccepted = false;
@@ -472,6 +478,11 @@ export function installTransport(ctx: LinkCtx): Transport {
         if (browserSocket === current && !ctx.closed && current.readyState === WebSocket.OPEN) options.developmentBrowser?.command(command.command);
       }
       else if (command.kind === 'workdir_terminal_input_v1' || command.kind === 'workdir_terminal_detach_v1') wired.workdirTerminalFrame(command);
+      else if (command.kind === 'turn_started_ack_v1') {
+        if (ctx.accepted && ctx.turnStartedAccepted && !denial(ctx, 'sessions')) {
+          try { ctx.turnOutbox?.ackStart(command); } catch (error) { options.onLog?.(`turn start ACK storage failed: ${error instanceof Error ? error.message : String(error)}`); }
+        }
+      }
       else if (command.kind === 'turn_receipt_ack_v1') {
         if (ctx.accepted && ctx.turnReceiptAccepted && !denial(ctx, 'sessions')) {
           try {
@@ -505,6 +516,7 @@ export function installTransport(ctx: LinkCtx): Transport {
           });
         }
         ctx.turnReceiptAccepted = !!ctx.turnOutbox && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) && !denial(ctx, 'sessions');
+        ctx.turnStartedAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_STARTED_V1);
         ctx.turnModelAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_MODEL_V1);
         ctx.turnApprovalAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_APPROVAL_V1);
         ctx.turnApprovalInspectAccepted = ctx.turnApprovalAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1);
@@ -518,6 +530,12 @@ export function installTransport(ctx: LinkCtx): Transport {
             for (const frame of ctx.turnOutbox!.pending().reverse()) if (!queued.has(JSON.stringify(frame))) outbox.unshift(frame);
           }
           catch (error) { ctx.turnReceiptAccepted = false; options.onLog?.(`turn receipt replay failed: ${error instanceof Error ? error.message : String(error)}`); }
+        }
+        if (ctx.turnStartedAccepted) {
+          try {
+            const queued = new Set(outbox.filter(frame => frame.type === 'turn_started_v1').map(frame => JSON.stringify(frame)));
+            for (const frame of ctx.turnOutbox!.pendingStarts().reverse()) if (!queued.has(JSON.stringify(frame))) outbox.unshift(frame);
+          } catch (error) { ctx.turnStartedAccepted = false; options.onLog?.(`turn start replay failed: ${error instanceof Error ? error.message : String(error)}`); }
         }
         flush(current);
         // 老 hub 的 welcome 不带 accepts：不发 metrics，免得它每 15 秒记一条「无法解析的帧」
@@ -544,8 +562,15 @@ export function installTransport(ctx: LinkCtx): Transport {
     connect,
     send,
     sendTurnReceipt(frame): void {
-      if (ctx.turnReceiptAccepted && ctx.accepted && outbox.length === 0 && !denial(ctx, 'sessions') && ctx.socket?.readyState === WebSocket.OPEN) ctx.socket.send(JSON.stringify(frame));
+      if (ctx.turnReceiptAccepted && ctx.accepted && outbox.length === 0 && !denial(ctx, 'sessions') && ctx.socket?.readyState === WebSocket.OPEN) {
+        const { endedAt: _endedAt, ...legacy } = frame;
+        ctx.socket.send(JSON.stringify(ctx.turnStartedAccepted ? frame : legacy));
+      }
       else if (!ctx.closed && (!ctx.accepted || ctx.turnReceiptAccepted)) outbox.push(frame);
+    },
+    sendTurnStarted(frame): void {
+      if (ctx.turnStartedAccepted && ctx.accepted && outbox.length === 0 && !denial(ctx, 'sessions') && ctx.socket?.readyState === WebSocket.OPEN) ctx.socket.send(JSON.stringify(frame));
+      else if (!ctx.closed && (!ctx.accepted || ctx.turnStartedAccepted)) outbox.push(frame);
     },
     originOf(command): object {
       const identity = {};

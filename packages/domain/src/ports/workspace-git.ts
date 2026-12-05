@@ -397,4 +397,6 @@ export interface WorkspaceGit {
    * worker 用户身份、`sh -lc`、超时杀整个进程组、输出只留最后 8KB 并抹掉 `user:token@`。
    */
   runSetup(input: RunSetupInput): Promise<Result<RunSetupOutcome, DomainError>>;
+  /** Execute a Hub-selected configured script in an anchored directory; never fall back on old Workers. */
+  runProjectScript?(input: { path: string; command: string; timeoutMs: number; expectedIdentity: string }): Promise<Result<RunSetupOutcome, DomainError>>;
 }

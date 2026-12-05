@@ -15,7 +15,7 @@ import type { Principal } from './account.ts';
 /** 权限目录：每一项属于一种资源类型。自定义角色只能从这里挑（且不能挑 NEVER_GRANTABLE 和 hub 级的）。 */
 export const PERMISSION_CATALOG = {
   worker: ['worker.read', 'worker.use', 'worker.enroll', 'worker.manage', 'worker.policy', 'worker.delete', 'runtime.install', 'runtime.component.install'],
-  project: ['project.read', 'project.create', 'project.update', 'project.share', 'project.delete', 'project.restore', 'project.purge', 'agent.message.send', 'agent.ask', 'agent.spawn', 'group.manage', 'group.post', 'workspace.files.read', 'git.push'],
+  project: ['project.read', 'project.create', 'project.update', 'project.scripts.run', 'project.share', 'project.delete', 'project.restore', 'project.purge', 'agent.message.send', 'agent.ask', 'agent.spawn', 'group.manage', 'group.post', 'workspace.files.read', 'git.push'],
   task: ['task.read', 'task.create', 'task.update', 'task.delete'],
   // session.settle：把做完的会话移出活跃列表（可恢复），不改会话状态、不影响进程
   session: ['session.read', 'session.create', 'session.prompt', 'session.interrupt', 'session.delete', 'session.fork', 'session.continue', 'session.settle'],

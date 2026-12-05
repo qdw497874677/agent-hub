@@ -333,7 +333,7 @@ for (const width of [1440, 1280, 390, 320]) {
         if (width === 1440) {
           await expect(page.getByRole('complementary', { name: '开发服务' })).toBeVisible();
           await expect(page.getByRole('log', { name: '会话记录' })).toBeInViewport();
-          await expect(page.getByTestId('focus-header').getByTestId('development-services-trigger')).toBeVisible();
+          await expect(page.getByTestId('focus-header').getByRole('button', { name: '对话详情', exact: true })).toBeVisible();
           const thread = await page.getByRole('log', { name: '会话记录' }).boundingBox();
           const dock = await panel.boundingBox();
           expect(thread!.x + thread!.width).toBeLessThanOrEqual(dock!.x + 1);

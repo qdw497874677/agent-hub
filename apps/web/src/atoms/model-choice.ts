@@ -75,12 +75,14 @@ export function switchBlocksPrompt(agentId: string, blocked: boolean, state?: { 
 }
 
 /** A draft choice is intent, not a runtime observation. */
-export function pickerModelDisplay(currentModel: string, draftModel: string | undefined, label: (model: string) => string, confirmed: boolean) {
-  const model = draftModel === undefined ? currentModel : draftModel;
+export function pickerModelDisplay(currentModel: string, draftModel: string | undefined, label: (model: string) => string, confirmed: boolean, startupModel = '') {
+  const selected = !!draftModel;
+  const model = selected ? draftModel : currentModel || startupModel;
   const title = model ? label(model) : '';
+  const source = currentModel ? (confirmed ? '当前模型' : '最近报告的模型，当前未确认') : startupModel ? '启动设置，未确认' : '当前模型未确认';
   return {
     title,
-    short: title.slice(title.lastIndexOf('/') + 1) || (draftModel === undefined ? '当前模型未确认' : '沿用会话模型'),
-    status: draftModel !== undefined ? (title ? '已选模型（随消息发送）' : '沿用会话模型') : title ? (confirmed ? '当前模型' : '最近报告的模型，当前未确认') : '当前模型未确认'
+    short: title.slice(title.lastIndexOf('/') + 1) || '当前模型未确认',
+    status: selected ? '已选模型（随消息发送）' : source
   };
 }

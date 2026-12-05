@@ -47,10 +47,10 @@ test.describe('键盘与焦点 1280px', () => {
       await page.keyboard.type('先写着');
       // ⌘/Ctrl+D：改动 ↔ 对话，草稿不动
       await page.keyboard.press('ControlOrMeta+d');
-      await expect(page.getByTestId('session-tab-changes')).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.getByTestId('changes-workspace')).toBeVisible();
       if (shots) await page.screenshot({ path: `${shots}/keys-changes-1280.png` });
       await page.keyboard.press('ControlOrMeta+d');
-      await expect(page.getByTestId('session-tab-changes')).toHaveAttribute('aria-pressed', 'false');
+      await expect(page.getByTestId('changes-workspace')).toBeHidden();
       await expectDraft(draft, '先写着');
       // ⌘/Ctrl+Shift+M：模型选择器，搜索框拿到焦点；Esc 回到选择器按钮
       await draft.click();

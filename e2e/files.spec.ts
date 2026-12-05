@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test, expect } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
-import { backToChat, openSessionTool } from './session-tools.ts';
+import { backToChat, openSessionRecords, openSessionTool } from './session-tools.ts';
 
 /**
  * ADR 0025 · 工作目录文件浏览 P1（390px 手机）：目录下钻、预览、敏感文件确认、被忽略的灰显、
@@ -61,11 +61,8 @@ test('文件浏览：下钻、预览、敏感确认、改动 diff、实时刷新
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/p/${project.id}/focus/${sid}`);
-  // 手机上「详情」收进了「更多」菜单（IA 分层改动之后）。
-  await page.getByTestId('session-more-trigger').click();
-  await page.getByTestId('session-more-details').click();
-  await page.getByRole('menuitem', { name: /^详情/ }).click();
-  await page.getByTestId('open-files').click();
+  const records = await openSessionRecords(page);
+  await records.getByTestId('open-files').click();
   // 详情 → 浏览文件：关掉详情，切到会话的「文件」标签页（不再是全屏浮层）
   await expect(page.getByTestId('session-back-to-chat')).toBeVisible();
   await expect(page.getByTestId('open-files')).toBeHidden();
@@ -120,7 +117,7 @@ test('文件浏览（桌面）：根目录完整、列表宽度可拖动并记�
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`/#/p/${project.id}/focus/${sid}`);
-  await page.getByTestId('session-tab-files').click();
+  await openSessionTool(page, 'files');
   const browser = page.getByTestId('files-panel-files');
   const rootLine = browser.getByTestId('files-root');
   await expect(rootLine).toHaveText(root);
@@ -140,7 +137,7 @@ test('文件浏览（桌面）：根目录完整、列表宽度可拖动并记�
   expect(await page.evaluate(() => localStorage.getItem('agent-hub:files-list-width'))).toBe(String(Math.round(after)));
 
   await page.reload();
-  await expect(page.getByTestId('session-tab-files')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('session-tool-panel')).toHaveAttribute('data-active-tool', 'files');
   const reloaded = (await page.getByTestId('files-panel-files').locator('aside').boundingBox())!.width;
   expect(Math.abs(reloaded - after)).toBeLessThan(2);
   await page.screenshot({ path: `${SHOTS}/file-1280.png` });

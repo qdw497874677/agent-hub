@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, openSync, closeSync, lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { workerTurnReceiptV1Schema } from '@agent-hub/contract';
+import { workerTurnReceiptV1Schema, workerTurnStartedV1Schema } from '@agent-hub/contract';
 import type { ServerToWorker, WorkerToServer } from '@agent-hub/contract';
 
 type Receipt = Extract<WorkerToServer, { type: 'turn_receipt_v1' }>;
+type Started = Extract<WorkerToServer, { type: 'turn_started_v1' }>;
 type Ack = Extract<ServerToWorker, { kind: 'turn_receipt_ack_v1' }>;
 type Key = Pick<Ack, 'sessionId' | 'startAttemptId' | 'dispatchAttemptId' | 'deliveryId'>;
 const LIMIT = 64;
@@ -40,6 +41,7 @@ export class TurnOutbox {
     if (!fileStat.isFile() || (fileStat.mode & 0o077) !== 0 || (process.getuid && fileStat.uid !== process.getuid())) throw new Error('receipt database must be private and owned by worker');
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS receipts (session_id TEXT NOT NULL, start_id TEXT NOT NULL, dispatch_id TEXT NOT NULL, delivery_id TEXT NOT NULL, frame TEXT, PRIMARY KEY(session_id,start_id,dispatch_id,delivery_id)); CREATE TABLE IF NOT EXISTS steer_claims (message_id TEXT PRIMARY KEY);');
+    this.db.exec('CREATE TABLE IF NOT EXISTS turn_starts (session_id TEXT NOT NULL, start_id TEXT NOT NULL, dispatch_id TEXT NOT NULL, delivery_id TEXT NOT NULL, frame TEXT NOT NULL, PRIMARY KEY(session_id,start_id,dispatch_id,delivery_id))');
   }
   reserve(key: Key): 'reserved' | 'full' | 'duplicate' {
     if (Buffer.byteLength(JSON.stringify(key)) > 2048) return 'full';
@@ -54,8 +56,11 @@ export class TurnOutbox {
       return 'reserved';
     } catch (error) { try { this.db.exec('ROLLBACK'); } catch {} throw error; }
   }
-  complete(key: Key, event: Receipt['event']): Receipt {
-    const frame = workerTurnReceiptV1Schema.parse({ type: 'turn_receipt_v1', sessionId: key.sessionId, startAttemptId: key.startAttemptId, dispatchAttemptId: key.dispatchAttemptId, event });
+  complete(key: Key, event: Receipt['event'], endedAt?: number): Receipt {
+    const base = { type: 'turn_receipt_v1', sessionId: key.sessionId, startAttemptId: key.startAttemptId, dispatchAttemptId: key.dispatchAttemptId, event };
+    const timed = endedAt === undefined ? null : workerTurnReceiptV1Schema.safeParse({ ...base, endedAt });
+    // Optional telemetry must never make an otherwise valid terminal receipt fail.
+    const frame = timed?.success ? timed.data : workerTurnReceiptV1Schema.parse(base);
     if (event.deliveryId !== key.deliveryId) throw new Error('receipt delivery mismatch');
     const result = this.db.prepare('UPDATE receipts SET frame = ? WHERE session_id = ? AND start_id = ? AND dispatch_id = ? AND delivery_id = ? AND frame IS NULL').run(JSON.stringify(frame), key.sessionId, key.startAttemptId, key.dispatchAttemptId, key.deliveryId);
     if (result.changes !== 1) throw new Error('receipt reservation missing or already completed');
@@ -63,6 +68,21 @@ export class TurnOutbox {
   }
   pending(): Receipt[] {
     return this.db.prepare('SELECT frame FROM receipts WHERE frame IS NOT NULL ORDER BY rowid').all().map((row) => workerTurnReceiptV1Schema.parse(JSON.parse(row['frame'] as string)));
+  }
+  started(key: Key, startedAt: number): Started {
+    const frame = workerTurnStartedV1Schema.parse({ type: 'turn_started_v1', ...key, startedAt });
+    // This independent outbox survives an earlier terminal ACK. The invocation
+    // already happened; persistence failure is allowed to lose timing evidence.
+    const count = this.db.prepare('SELECT count(*) AS n FROM turn_starts').get() as { n: number };
+    if (count.n >= LIMIT) throw new Error('turn start receipt capacity exhausted');
+    this.db.prepare('INSERT OR IGNORE INTO turn_starts VALUES (?, ?, ?, ?, ?)').run(key.sessionId, key.startAttemptId, key.dispatchAttemptId, key.deliveryId, JSON.stringify(frame));
+    return frame;
+  }
+  pendingStarts(): Started[] {
+    return this.db.prepare('SELECT frame FROM turn_starts ORDER BY rowid').all().map(row => workerTurnStartedV1Schema.parse(JSON.parse(row['frame'] as string)));
+  }
+  ackStart(key: Key): void {
+    this.db.prepare('DELETE FROM turn_starts WHERE session_id=? AND start_id=? AND dispatch_id=? AND delivery_id=?').run(key.sessionId, key.startAttemptId, key.dispatchAttemptId, key.deliveryId);
   }
   hasDelivery(deliveryId: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM receipts WHERE delivery_id = ?').get(deliveryId);

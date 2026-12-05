@@ -32,6 +32,10 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Context } from 'hono';
 import { installThreadCollaborationRoutes } from './thread-collaboration-routes.ts';
+import { installThreadDetailsRoutes } from './thread-details.ts';
+import { installThreadTurnTimingRoutes } from './thread-turn-timing-routes.ts';
+import { installThreadAutomationRoutes } from './thread-automation-routes.ts';
+import { installThreadProjectScriptsRoutes } from './thread-project-scripts-routes.ts';
 import { streamSSE } from 'hono/streaming';
 import { bodyLimit } from 'hono/body-limit';
 import { sameSecret } from './request-guard.ts';
@@ -249,6 +253,10 @@ import { installDisabledWorktreePlanRoutes, installWorktreePlanRoutes } from './
 import type { createWorktreePlans } from './worktree-plans.ts';
 
 export interface AppOptions {
+  readonly turnStarts?: {
+    list(sessionId:string, deliveryIds:readonly string[]):Readonly<Record<string,number>>;
+    listCompleted(sessionId:string, deliveryIds:readonly string[]):Readonly<Record<string,{startedAt:number;endedAt:number}>>;
+  };
   readonly browserOriginHost?: string;
   readonly developmentServices?: DevelopmentServicesRoutes;
   readonly installDevelopmentBrowser?: (app: Hono) => void;
@@ -320,6 +328,10 @@ export interface AppOptions {
   readonly modelFavorites?: Parameters<typeof installModelFavoritesRoutes>[1];
   readonly threadDrafts?: Parameters<typeof installThreadDraftRoutes>[1];
   readonly humanThreads?: {
+    readonly details?: Parameters<typeof installThreadDetailsRoutes>[1];
+    readonly timing?: Parameters<typeof installThreadTurnTimingRoutes>[1];
+    readonly automation?: Parameters<typeof installThreadAutomationRoutes>[1];
+    readonly scripts?: Parameters<typeof installThreadProjectScriptsRoutes>[1];
     readonly collaboration?: Parameters<typeof installThreadCollaborationRoutes>[1];
     readonly organization: Parameters<typeof installThreadOrganizationRoutes>[1];
     readonly steer: Parameters<typeof installThreadSteerRoutes>[1];
@@ -495,6 +507,12 @@ export function createApp(options: AppOptions): Hono {
       return c.json({ available });
     });
     // 授权中间件要先于下面所有路由注册（Hono 按注册顺序走）。
+    // These routes enforce their own current Thread/Session, project and (for
+    // execution) Worker permissions. General session.prompt is not a script grant.
+    if (options.humanThreads?.scripts) installThreadProjectScriptsRoutes(app, options.humanThreads.scripts, principalOf);
+    if (options.humanThreads?.details) installThreadDetailsRoutes(app, options.humanThreads.details, principalOf);
+    if (options.humanThreads?.timing) installThreadTurnTimingRoutes(app, options.humanThreads.timing, principalOf);
+    if (options.humanThreads?.automation) installThreadAutomationRoutes(app, options.humanThreads.automation, principalOf);
     installAccess(app, deps, subjectOf);
     installDevelopmentServicesRoutes(app, options.developmentServices, principalOf);
     options.installDevelopmentBrowser?.(app);
@@ -1325,7 +1343,12 @@ export function createApp(options: AppOptions): Hono {
   app.get('/api/sessions/:sessionId/deliveries', async (c) => {
     if (!deps.deliveries) return c.json([]);
     const rows = await deps.deliveries.recent(c.req.param('sessionId'), 50);
-    return c.json(rows.map(({ payload: _payload, ...rest }) => rest));
+    const ids=rows.map(row=>row.id);
+    const starts = options.turnStarts?.list(c.req.param('sessionId'), ids);
+    const completed = options.turnStarts?.listCompleted(c.req.param('sessionId'), ids);
+    return c.json(rows.map(({ payload: _payload, ...rest }) => ({...rest,
+      ...(starts?.[rest.id] !== undefined ? {runtimeStartedAt:starts[rest.id]} : {}),
+      ...(completed?.[rest.id] ? {runtimeEndedAt:completed[rest.id]!.endedAt} : {})})));
   });
   const deliveryTarget = async (c: Context): Promise<{ ok: true; deliveries: NonNullable<typeof deps.deliveries>; id: string } | { ok: false; response: Response }> => {
     const deliveries = deps.deliveries;

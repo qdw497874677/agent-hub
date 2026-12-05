@@ -34,7 +34,8 @@ test('durable bounded reservation, completion, exact ack and namespace', () => {
     assert.equal(box.reserve(key), 'reserved');
     assert.equal(box.reserve(key), 'duplicate');
     assert.deepEqual(box.pending(), []);
-    const receipt = box.complete(key, event);
+    const receipt = box.complete(key, event, 123456);
+    assert.equal(receipt.endedAt, 123456);
     box.close();
     box = new TurnOutbox(root, 'ws://hub/worker?token=other', 'worker');
     assert.deepEqual(box.pending(), [receipt]);
@@ -46,6 +47,37 @@ test('durable bounded reservation, completion, exact ack and namespace', () => {
     box.close();
     const other = new TurnOutbox(root, 'ws://other/worker', 'worker');
     assert.equal(other.reserve(key), 'reserved'); other.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('invalid optional end telemetry never prevents terminal receipt', () => {
+  const root = temp();
+  try {
+    const box = new TurnOutbox(root, 'ws://hub/worker', 'worker');
+    assert.equal(box.reserve(key), 'reserved');
+    assert.equal(box.complete(key, event, -1).endedAt, undefined);
+    assert.equal(box.pending().length, 1);
+    box.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('runtime start is replayed independently of terminal receipt acknowledgement', () => {
+  const root = temp();
+  try {
+    let box = new TurnOutbox(root, 'ws://hub/worker', 'worker');
+    assert.equal(box.reserve(key), 'reserved');
+    const start = box.started(key, 123456);
+    box.complete(key, event);
+    box.ack(key);
+    box.close();
+    box = new TurnOutbox(root, 'ws://hub/worker', 'worker');
+    assert.deepEqual(box.pending(), []);
+    assert.deepEqual(box.pendingStarts(), [start]);
+    box.ackStart({ ...key, dispatchAttemptId: 'wrong' });
+    assert.deepEqual(box.pendingStarts(), [start]);
+    box.ackStart(key);
+    assert.deepEqual(box.pendingStarts(), []);
+    box.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

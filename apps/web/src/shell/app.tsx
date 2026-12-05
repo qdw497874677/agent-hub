@@ -15,6 +15,8 @@ import { ListView, SearchPalette, type PaletteAction } from '../surfaces/workben
 import { setThemePref } from './theme.ts';
 import { FocusView } from '../surfaces/workbench/focus.tsx';
 import { ManagedThreadChat } from '../surfaces/workbench/managed-thread-chat.tsx';
+import { ThreadDetailsBody } from '../surfaces/workbench/thread-details-body.tsx';
+import { StandaloneThreadDetails } from '../surfaces/workbench/thread-details.tsx';
 import { DraftSession, draftLaunchEnabled } from '../surfaces/workbench/draft-session.tsx';
 import { DeriveDialog, NewTaskDialog } from './dialogs.tsx';
 import { CoordinatorDialog } from '../surfaces/workbench/coordinator-dialog.tsx';
@@ -177,7 +179,13 @@ function ThreadPage({ threadId, ...workbench }: Omit<WorkbenchPageProps, 'route'
   if (thread.data === null) return <LegacyThreadPage key={`${account?.id}:${threadId}`} threadId={threadId} />;
   if (!thread.data) return null;
   openedThread.current = true;
-  if (thread.data.collaborative === true && thread.data.managed === true) return <div className="flex h-full min-h-0 flex-col"><header className="flex min-h-[44px] items-center gap-4 border-b border-hair px-4"><a href="#/" className="flex min-h-[44px] items-center text-sub text-link">返回首页</a><h1 className="text-body font-medium">团队对话</h1></header><ManagedThreadChat thread={thread.data} /></div>;
+  if (thread.data.collaborative === true && thread.data.managed === true) return <StandaloneThreadDetails
+    identity={JSON.stringify([account?.id, threadId, thread.data.sessionId, thread.data.bindingId])}
+    header={<><a href="#/" className="flex min-h-11 items-center text-sub text-link">返回首页</a><h1 className="text-body font-medium">团队对话</h1></>}
+    details={account && <ThreadDetailsBody subject={{ kind: 'thread', id: threadId }} accountId={account.id}
+      sessionId={thread.data.sessionId} bindingId={thread.data.bindingId}/>}>
+    <ManagedThreadChat thread={thread.data}/>
+  </StandaloneThreadDetails>;
   if (!anchorSession.current) anchorSession.current = thread.data.sessionId;
   return <Workspace {...workbench} thread={thread.data} route={{ page: 'project', projectId: thread.data.projectId, view: 'focus', sessionId: thread.data.managed ? anchorSession.current : thread.data.sessionId }} />;
 }
@@ -819,7 +827,7 @@ function Workspace({ route, settingsOpen, verifiedLocation, unavailableLocation,
         </Drawer>
       ) : null}
       <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-        {interrupted ? <div data-testid="stream-status" role="status" className="absolute left-1/2 top-12 z-30 flex w-max max-w-[calc(100%-1rem)] -translate-x-1/2 items-center gap-3 rounded-control border border-hair bg-panel px-3 text-meta text-secondary shadow-lg">
+        {interrupted ? <div data-testid="stream-status" role="status" className="flex shrink-0 items-center justify-center gap-3 border-b border-hair bg-panel px-3 text-meta text-secondary">
           <span>实时连接未就绪，记录可能不是最新</span>
           <button type="button" onClick={reconnect} className="min-h-[44px] shrink-0 text-sage underline underline-offset-2 focus-visible:ring-2 focus-visible:ring-ring">立即重连</button>
         </div> : null}

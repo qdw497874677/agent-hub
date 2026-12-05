@@ -60,6 +60,24 @@ export async function projectOfSession(
   return null;
 }
 
+/** A taskless Thread may use a registered directory originally created outside
+ * its project. Neither the mutable workspace claim alone nor the historical
+ * project alone grants browsing; they must identify the same live placement. */
+export async function projectForSessionFiles(
+  deps: ProjectLookupDeps & { workspaces: Pick<WorkspaceRepository, 'byId' | 'linksOf'> },
+  session: Pick<Session,'taskId'|'groupId'|'originProjectId'|'workspaceId'|'workerId'|'botId'>
+): Promise<Project | null> {
+  if (session.taskId !== null || session.groupId || session.botId || !session.originProjectId || !session.workspaceId)
+    return projectOfSession(deps, session);
+  const w = await deps.workspaces.byId(session.workspaceId);
+  if (!w || !isUsable(w) || w.workerId !== session.workerId) return null;
+  if (w.kind === 'long_lived') {
+    const owners = await deps.workspaces.linksOf(w.id);
+    if (owners.length !== 1 || owners[0]?.projectId !== session.originProjectId) return null;
+  } else if (w.projectId !== session.originProjectId) return null;
+  return deps.projects.byId(session.originProjectId);
+}
+
 /**
  * 一条会话实际在哪个目录干活：听它的工作空间。没有工作空间（或已删除）时退回项目的默认工作空间；
  * 都没有 root 为空串，调用方必须拒绝，不能把它当成 /。

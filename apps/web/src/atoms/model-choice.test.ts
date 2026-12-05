@@ -33,7 +33,8 @@ test('按会话记账，互不影响', () => {
 
 test('OpenCode draft is intent rather than a current-model observation', async () => {
   const { pickerModelDisplay, promptModelSelection, switchBlocksPrompt } = await import('./model-choice.ts');
-  assert.deepEqual(pickerModelDisplay('old/model', '', (v) => v, true), { title: '', short: '沿用会话模型', status: '沿用会话模型' });
+  assert.deepEqual(pickerModelDisplay('old/model', '', (v) => v, true), { title: 'old/model', short: 'model', status: '当前模型' });
+  assert.equal(pickerModelDisplay('', '', (v) => v, false, 'startup/model').status, '启动设置，未确认');
   assert.deepEqual(pickerModelDisplay('old/model', 'new/model', (v) => v, true), { title: 'new/model', short: 'model', status: '已选模型（随消息发送）' });
   assert.equal(pickerModelDisplay('old/model', undefined, (v) => v, true).status, '当前模型');
   assert.deepEqual(promptModelSelection('opencode', { agentId: 'opencode', model: 'new/model' }), { agentId: 'opencode', model: 'new/model' });

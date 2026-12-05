@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatRoute } from '../../shell/route.ts';
 import { threadRequest } from './thread-draft-storage.ts';
+import { StandaloneThreadDetails } from './thread-details.tsx';
 
 interface LegacyThread { threadId: string; projectId: string; sessionId: string; readOnly: true; canSend: false }
 interface HistoricalEvent { cursor: number; seq: number; at: number; event: Record<string, unknown> }
@@ -52,9 +53,16 @@ export function LegacyThreadPage({ threadId }: { threadId: string }) {
     window.addEventListener('focus', refresh);
     return () => { controller.current?.abort(); window.removeEventListener('focus', refresh); };
   }, [load]);
-  return <main className="min-h-0 flex-1 overflow-y-auto bg-canvas">
+  return <StandaloneThreadDetails identity={`history:${threadId}`}
+    header={<h1 className="text-body font-medium text-primary">历史对话</h1>}
+    details={thread && <section aria-label="历史来源" className="space-y-1 py-4">
+      <h3 className="text-sub font-semibold text-primary">历史来源</h3>
+      <p className="text-sub text-secondary">原会话的只读记录，不是新的执行会话。</p>
+      <a className="inline-flex min-h-11 items-center text-sub text-link underline" href={formatRoute({ page: 'project', projectId: thread.projectId, view: 'focus', sessionId: thread.sessionId })}>打开原会话</a>
+    </section>}>
+    <main className="min-h-0 flex-1 overflow-y-auto bg-canvas">
     <div className="mx-auto max-w-3xl space-y-4 p-4 sm:p-6">
-      <header className="border-b border-hair pb-4"><h1 className="text-title text-primary">历史对话</h1><p className="mt-1 text-sub text-secondary">只读记录。原会话中的工作和审批不受影响。</p>
+      <header className="border-b border-hair pb-4"><p className="mt-1 text-sub text-secondary">只读记录。原会话中的工作和审批不受影响。</p>
         {thread ? <a className="mt-2 inline-flex min-h-11 items-center text-sub text-link underline" href={formatRoute({ page: 'project', projectId: thread.projectId, view: 'focus', sessionId: thread.sessionId })}>返回原会话</a> : null}
       </header>
       {state === 'loading' ? <p role="status" className="text-sub text-secondary">正在读取历史对话…</p> : null}
@@ -64,5 +72,5 @@ export function LegacyThreadPage({ threadId }: { threadId: string }) {
       {requireReindex ? <p role="status" className="text-sub text-secondary">部分历史尚未建立索引，请稍后重试。 <button className="text-link underline" onClick={() => void load(0)}>重新读取</button></p> : null}
       {hasMore ? <button type="button" className="min-h-11 text-sub text-link underline" disabled={state === 'more'} onClick={() => void load(events.at(-1)?.cursor ?? 0)}>{state === 'more' ? '正在读取…' : '加载更多'}</button> : null}
     </div>
-  </main>;
+  </main></StandaloneThreadDetails>;
 }

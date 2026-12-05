@@ -85,7 +85,7 @@ export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'ses
       return ok({receipt:found.kind==='found'?found.receipt:null});
     },
     async send(principal:Principal|null,threadId:string,input:ThreadTurnInput) {
-      if (!validId(threadId)||!validId(input.messageId)||!input.text.trim()||input.text.length>32000) return err(invalid('消息参数不合法'));
+      if (!validId(threadId)||!validId(input.messageId)||/^(manual_|scheduled_)/.test(input.messageId)||!input.text.trim()||input.text.length>32000) return err(invalid('消息参数不合法'));
       if (input.attachmentIds?.length) return err(conflict('暂不支持附件'));
       for (let attempt=0;attempt<4;attempt++) {
         const initial=await read(principal,threadId); if (!initial.ok) return initial;
@@ -109,6 +109,24 @@ export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'ses
         if (result) return result;
       }
       return err(changed());
+    },
+    async sendAutomation(principal:Principal,threadId:string,input:{key:string;text:string;selection:{agentId:string;model:string};allowed:()=>boolean}) {
+      if(!validId(threadId)||!validId(input.key)||!input.text.trim()||input.text.length>32000)return err(invalid('自动化参数不合法'));
+      const initial=await read(principal,threadId);if(!initial.ok)return initial;
+      return deps.queue.run(initial.value.binding.sessionId,async()=>{
+        const r=await read(principal,threadId);if(!r.ok)return r;
+        const {binding:b,actor,version,expires}=r.value;
+        if(actor.user.id!==b.accountId)return err(denied());
+        if(input.selection.agentId!==b.agentId||input.selection.model!==b.model)return err(changed());
+        const check=await launch.check(b);if(!check.ok)return check;
+        const fence=()=>version===store.threadLaunch.version()&&deps.now()<expires&&check.value()&&input.allowed();
+        if(!fence())return err(changed());
+        const event={kind:'prompt' as const,text:input.text,promptActor:'system' as const,clientMessageId:input.key};
+        const admitted=records.admit({binding:b,messageId:input.key,text:input.text,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,event,now:deps.now(),fence,automationKey:input.key});
+        if(admitted.kind!=='accepted')return err(changed());
+        deps.stream.publish({sessionId:asSessionId(b.sessionId),seq:admitted.seq,event:admitted.event,status:admitted.status});
+        return ok({receipt:admitted.receipt});
+      });
     }
   };
 }

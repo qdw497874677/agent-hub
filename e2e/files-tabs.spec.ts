@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
-import { backToChat, openSessionTool } from './session-tools.ts';
+import { backToChat, openSessionTool, openThreadDetails } from './session-tools.ts';
 
 /**
  * 会话工具切换：手机内联、桌面按容器宽度停靠，390 与 1280 都要好用。
@@ -41,18 +41,11 @@ for (const [name, width, height] of [['mobile-390', 390, 844], ['desktop-1280', 
     await page.setViewportSize({ width, height });
     const { projectId, sid } = await setup(page, baseURL!);
     await page.goto(`/#/p/${projectId}/focus/${sid}`);
-    const tabs = page.getByTestId('session-tabs');
-    if (width < 420) await expect(tabs).toHaveCount(0);
-    else await expect(tabs).toBeVisible();
     await expect(page.getByTestId('session-back-to-chat')).toHaveCount(0);
-    if (width < 420) {
-      await page.getByTestId('session-more-trigger').click();
-      await expect(page.getByTestId('session-more-tool-changes')).toHaveText('改动 1');
-      await page.keyboard.press('Escape');
-    } else {
-      await expect(page.getByTestId('session-tab-changes')).toHaveAccessibleName('改动 1');
-      await expect(page.getByTestId('session-tab-changes')).toHaveAttribute('aria-pressed', 'false');
-    }
+    const details = await openThreadDetails(page);
+    await expect(details.getByRole('button', { name: '查看会话改动 · 1 个文件' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(details).toBeHidden();
     await expect(page.getByRole('log', { name: '会话记录' })).toBeVisible();
     const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
     expect(await fits()).toBe(true);
@@ -90,15 +83,15 @@ for (const [name, width, height] of [['mobile-390', 390, 844], ['desktop-1280', 
     await page.screenshot({ path: `${SHOTS}/changes-${name}.png` });
 
     // 工具是独立开关：键盘打开，Escape 返回对话并把焦点交还入口。
-    const fileButton = page.getByTestId(width < 420 ? 'session-more-trigger' : 'session-tab-files');
-    if (width < 420) await fileButton.click();
-    const keyboardEntry = width < 420 ? page.getByTestId('session-more-tool-files') : fileButton;
+    const fileButton = page.getByRole('button', { name: '对话详情', exact: true });
+    await fileButton.focus();
+    await page.keyboard.press('Enter');
+    const keyboardEntry = details.getByRole('button', { name: '在 Hub 中查看文件' });
     await keyboardEntry.focus();
     await page.keyboard.press('Enter');
-    if (width >= 420) await expect(fileButton).toHaveAttribute('aria-pressed', 'true');
     await expect(files).toBeVisible();
     await page.keyboard.press('Escape');
-    if (width >= 420) await expect(fileButton).toHaveAttribute('aria-pressed', 'false');
+    await expect(files).toBeHidden();
     await expect(fileButton).toBeFocused();
     await openSessionTool(page, 'files');
     await backToChat(page);
@@ -109,7 +102,7 @@ for (const [name, width, height] of [['mobile-390', 390, 844], ['desktop-1280', 
     await openSessionTool(page, 'details');
     await page.getByTestId('open-files').click();
     if (width < 768) await expect(page.getByTestId('session-back-to-chat')).toBeVisible();
-    else await expect(page.getByTestId('session-tab-files')).toHaveAttribute('aria-pressed', 'true');
+    else await expect(page.getByTestId('session-tool-panel')).toHaveAttribute('data-active-tool', 'files');
     await expect(page.getByTestId('files-panel-files')).toBeVisible();
     await expect(page.getByTestId('open-files')).toBeHidden();
     await expect(page.getByTestId('files-browser')).toHaveCount(0);
@@ -156,10 +149,8 @@ for (const [name, width, height] of [['mobile-390', 390, 844], ['desktop-1280', 
     await openSessionTool(page, 'changes');
     await expect(changes.getByTestId('files-error').first()).toContainText('机器离线');
     await expect(changes.getByTestId('change-row')).toHaveCount(0);
-    if (width < 420) {
-      await page.getByTestId('session-more-trigger').click();
-      await expect(page.getByTestId('session-more-tool-changes')).toHaveText('改动');
-      await page.keyboard.press('Escape');
-    } else await expect(page.getByTestId('session-tab-changes')).toHaveAccessibleName('改动');
+    const details = await openThreadDetails(page);
+    await expect(details.getByRole('button', { name: /^查看会话改动/ })).toHaveText('查看会话改动');
+    await page.keyboard.press('Escape');
   });
 }

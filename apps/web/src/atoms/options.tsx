@@ -223,7 +223,7 @@ export function OptionControls({ options, values, onChange, sessionId, agentLabe
               current={{ id: session.agentId, label: agentLabel, rows, notice: session.agentId === 'opencode' ? undefined : !hasModel ? { text: '运行时未报告模型', warning: true }
                 : !currentModel && !nextText ? { text: '当前模型未确认', warning: true }
                 : undefined }}
-              currentModel={currentModel} draftModel={session.agentId === 'opencode' ? entry.modelSelection?.agentId === session.agentId ? entry.modelSelection.model : '' : undefined} freshness={freshness} onOpenChange={setPickerOpen} alternatives={handoff.alternatives} catalogNotice={handoff.notice}
+              currentModel={currentModel} startupModel={session.model} draftModel={session.agentId === 'opencode' ? entry.modelSelection?.agentId === session.agentId ? entry.modelSelection.model : '' : undefined} freshness={freshness} onOpenChange={setPickerOpen} alternatives={handoff.alternatives} catalogNotice={handoff.notice}
               next={session.agentId === 'opencode' ? undefined : deferred && deferredRow ? { text: nextText!, target: `${deferredRow.label} · ${deferredRow.source}` } : nextText && nextTarget ? { text: nextText, target: nextTarget } : undefined} disabled={disabled} pending={waiting} onOpen={modelSwitch.recheckEligibility}
               className={`${compact ? `min-w-[44px] ${mobile ? 'min-h-[44px] flex-1 basis-0' : 'shrink basis-auto option-control'} ${CHIP}` : 'rounded-sm border border-hair bg-card px-1 py-0.5'} max-w-[180px] text-meta text-secondary outline-none hover:border-strong focus:border-ring`}
             />

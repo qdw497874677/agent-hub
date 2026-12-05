@@ -367,6 +367,36 @@ test('tagged definitive end preserves background subagent resync without idle st
   } finally { await sessions.closeAll(); ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
+test('provider limits request only reads exact live Codex generation on originating socket', async () => {
+  let calls=0, release: (()=>void)|undefined, wait=false;
+  const runtime: AgentRuntime = { descriptor:{...descriptor(),id:asAgentId('codex')}, async start() {
+    return {ok:true,value:{...fakeSession('s','live',[]),nativeSessionRef:()=> 'ref',async readProviderLimits() {
+      calls++; if(wait) await new Promise<void>(resolve=>{release=resolve;});
+      return [{label:'Codex primary (300 min)',remaining:50,total:100}];
+    }}};
+  }};
+  const {ctx,sessions,handlers}=setup(runtime);
+  const socket=Object.assign(new EventEmitter(),{readyState:1}); ctx.socket=socket as typeof ctx.socket; ctx.accepted=true;
+  const read=handlers.get('session.provider_limits_read')!;
+  assert.ok(read);
+  const signal=new AbortController().signal, input={sessionId:'s',startAttemptId:'start',workspaceRoot:'/tmp',agentSessionRef:'ref'};
+  assert.deepEqual(await read(input,{signal}),{limits:null});
+  await sessions.run(startCommand('s','/tmp',{agentId:'codex',startAttemptId:'start'}));
+  assert.deepEqual(await read({...input,agentSessionRef:'wrong'},{signal}),{limits:null});
+  assert.deepEqual(await read({...input,startAttemptId:'wrong'},{signal}),{limits:null});
+  assert.deepEqual(await read({...input,workspaceRoot:'/wrong'},{signal}),{limits:null});
+  ctx.accepted=false;
+  assert.deepEqual(await read(input,{signal}),{limits:null});
+  ctx.accepted=true;
+  assert.equal(calls,0);
+  assert.deepEqual(await read(input,{signal}),{limits:[{label:'Codex primary (300 min)',remaining:50,total:100}]});
+  wait=true; const pending=read(input,{signal});
+  await new Promise<void>(resolve=>setImmediate(resolve));
+  ctx.socket=Object.assign(new EventEmitter(),{readyState:1}) as typeof ctx.socket;
+  release!(); assert.deepEqual(await pending,{limits:null});
+  await sessions.closeAll();
+});
+
 test('live inspection is read-only, hello-bound and fenced through reserve and cutover', async () => {
   const log: string[] = [];
   let current: string | null = 'old', ref = 'ref';

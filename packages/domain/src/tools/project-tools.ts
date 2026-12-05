@@ -112,8 +112,8 @@ export function createProjectToolProvider(deps: ProjectToolDeps): ToolProvider {
 
       if (name === 'run.checks') {
         const subject = await deps.subjectOf(ctx.grant.sessionId);
-        const allowed = await authorizeProject(deps.access, subject, project, 'project.update');
-        if (!allowed.ok) return err(forbidden('跑不了这个项目的检查命令：需要能改这个项目的权限（创建者、被共享的人或团队 owner / admin）'));
+        const allowed = await authorizeProject(deps.access, subject, project, 'project.scripts.run');
+        if (!allowed.ok) return err(forbidden('跑不了这个项目的检查命令：需要项目脚本运行权限'));
         const checks = project.checks;
         if (checks.length === 0) {
           return ok({ ran: false, project_id: project.id, checks: [], reason: '这个项目还没有声明检查命令：请项目所有者先在项目设置里加上（最多 5 条）' });

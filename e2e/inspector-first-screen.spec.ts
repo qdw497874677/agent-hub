@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
+import { openSessionRecords } from './session-tools.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { currentRun } from './run-id.ts';
 
@@ -58,22 +59,6 @@ async function seed(page: Page, baseURL: string) {
   return { project, session };
 }
 
-async function openDetails(page: Page) {
-  const panel = page.getByRole('complementary', { name: '会话详情' });
-  await panel.waitFor({ state: 'visible', timeout: 2_000 }).catch(() => undefined);
-  if (await panel.isVisible()) return panel;
-  const narrow = (page.viewportSize()?.width ?? 1280) < 768;
-  if (narrow) {
-    await page.getByTestId('session-more-trigger').click();
-    await page.getByTestId('session-more-details').click();
-    await page.getByRole('menuitem', { name: '详情' }).click();
-  } else {
-    await page.getByRole('button', { name: '详情', exact: true }).click();
-  }
-  await expect(panel).toBeVisible();
-  return panel;
-}
-
 /** 手动闸门：用来把请求卡在「进行中」，断言完再放行。 */
 function gate() {
   let release!: () => void;
@@ -121,7 +106,7 @@ test('首屏：配置摘要在前、诊断收起；写失败回滚并保留其�
 
   await page.goto(`/#/p/${project.id}/focus/${session.id}`);
   await page.reload();
-  const panel = await openDetails(page);
+  const panel = await openSessionRecords(page);
   const section = panel.getByTestId('project-grant');
   await expect(section).toBeVisible({ timeout: 20_000 });
 
@@ -218,7 +203,7 @@ test('320 宽：首屏不横向溢出，诊断与上下文细节默认折叠但�
 
   await page.goto(`/#/p/${project.id}/focus/${session.id}`);
   await page.reload();
-  const panel = await openDetails(page);
+  const panel = await openSessionRecords(page);
   const grant = panel.getByTestId('project-grant');
   await expect(grant).toBeVisible({ timeout: 20_000 });
   const mcp = panel.getByTestId('session-mcp');
@@ -280,7 +265,7 @@ test('320 宽：首屏不横向溢出，诊断与上下文细节默认折叠但�
   // 桌面（≥768px）默认就是摊开的：同样的面板不用先点，开关直接能拨。
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.reload();
-  const wide = await openDetails(page);
+  const wide = await openSessionRecords(page);
   await expect(wide.getByTestId('project-grant-summary')).toHaveText('默认全关');
   await expect(wide.locator('[data-testid="project-grant-row"]').first()).toBeVisible();
   await expect(wide.getByTestId('session-mcp-summary')).toHaveText('2 个 · 关掉 1 个');

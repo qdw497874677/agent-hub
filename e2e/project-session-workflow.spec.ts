@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test, expect, type APIResponse, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
+import { openSessionRecords } from './session-tools.ts';
 import { e2eWorkerPath, e2eWorkerRoots } from './isolation.ts';
 import { GITHUB_ORIGIN, GITHUB_REPO, startGitOrigin, type GitOrigin } from './workspace-delegation-origin.ts';
 
@@ -60,19 +61,6 @@ type Delegation = {
   baseSha: string;
 };
 
-async function openDetails(page: Page): Promise<void> {
-  const panel = page.getByRole('complementary', { name: '会话详情' });
-  if (await panel.isVisible().catch(() => false)) return;
-  if ((page.viewportSize()?.width ?? 1280) < 768) {
-    await page.getByTestId('session-more-trigger').click();
-    await page.getByTestId('session-more-details').click();
-    await page.getByRole('menuitem', { name: /^详情/ }).click();
-  } else {
-    await page.getByRole('button', { name: '详情', exact: true }).click();
-  }
-  await expect(panel).toBeVisible();
-}
-
 async function openSession(page: Page, projectId: string, sessionId: string): Promise<void> {
   await page.goto(`/#/p/${projectId}/focus/${sessionId}`);
   await page.reload();
@@ -82,7 +70,8 @@ async function openSession(page: Page, projectId: string, sessionId: string): Pr
 async function sendPrompt(page: Page, text: string): Promise<void> {
   const box = page.getByRole('textbox', { name: '发送消息' });
   await box.fill(text);
-  const send = page.locator('button[title="发送（⌘↵）"]');
+  const send = page.getByTestId('composer-primary-action');
+  await expect(send).toHaveAccessibleName('发送');
   await expect(send).toBeEnabled();
   await send.click();
 }
@@ -429,7 +418,7 @@ test('§38 组合验收：真实派工来源 → 结构化交接 → 验收方�
 
     // ── Prompt 1：只审查汇报，不调用交接；两次显式授权触发登录令牌刷新，但不重启 Worker ──
     await openSession(page, project.id, sender.id);
-    await openDetails(page);
+    await openSessionRecords(page);
     await enableScopes(page, sender.id, ['message:send', 'project:read']);
     const senderGrant = await jsonResponse<{ grant: { scopes: string[] } | null }>(
       await page.request.get(`/api/sessions/${sender.id}/project-tool-grant`),
@@ -478,8 +467,7 @@ test('§38 组合验收：真实派工来源 → 结构化交接 → 验收方�
 
     // 验收方在真实 UI 里看到结构化交接，但默认不唤醒。
     await openSession(page, project.id, receiver.id);
-    await openDetails(page);
-    const inboxPanel = page.getByRole('complementary', { name: '会话详情' });
+    const inboxPanel = await openSessionRecords(page);
     const handoffRow = inboxPanel.getByTestId('agent-message-row').filter({ hasText: `handoff-${tag}` });
     await expect(handoffRow).toBeVisible();
     await expect(handoffRow.getByTestId('agent-message-quiet')).toContainText('不唤醒');

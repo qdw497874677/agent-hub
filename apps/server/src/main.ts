@@ -125,8 +125,15 @@ import { createSqliteBotWork, createSqliteModelFavorites, createSqliteThreadAppr
 import { createThreadLaunchService } from './thread-launch.ts';
 import { createThreadAuthorship, createTeamMemberships, createSqliteThreadCollaboration } from '@agent-hub/storage-sqlite';
 import { createThreadCollaborationService } from './thread-collaboration.ts';
+import { createSqliteTurnStarts } from '@agent-hub/storage-sqlite';
+import { createThreadDetailsService } from './thread-details.ts';
+import { createThreadTurnTimingService } from './thread-turn-timing.ts';
+import { createThreadProjectScriptsService } from './thread-project-scripts.ts';
 import { parseTeamThreadEnvironments, findTeamThreadEnvironment, teamThreadStart } from './team-thread-runtime-policy.ts';
 import { createThreadTurnsService } from './thread-turns.ts';
+import { createThreadAutomationService } from './thread-automation.ts';
+import { createThreadAutomationAuthority } from './thread-automation-authority.ts';
+import { createSqliteThreadAutomation } from '@agent-hub/storage-sqlite';
 import { createThreadDispatchService, type ThreadDispatchAdapters } from './thread-dispatch.ts';
 import { createThreadEventsService } from './thread-events.ts';
 import { createThreadApprovalService } from './thread-approval.ts';
@@ -242,6 +249,7 @@ await mkdir(dataDir, { recursive: true });
 console.log(`[hub] 数据目录：${dataDir}`);
 
 const store = openSqliteStore(join(dataDir, 'hub.db'));
+const turnStarts = createSqliteTurnStarts(store.db);
 // Bot v2（ADR 0040）：开关打开才迁移、挂路由、注入 preamble 与 bot 工具。迁移幂等，不改旧 doc。
 const botsV2Enabled = readEnv(BOTS_V2_FLAG) === '1';
 if (botsV2Enabled) {
@@ -344,7 +352,8 @@ const deps: Deps = {
       const result = store.threadDispatch.managed(binding.threadId)
         ? await threadDispatch.check(binding, deliveryId) : await threadLaunch.check(binding, deliveryId);
       if (!result.ok) return result;
-      return result.value() ? ok(undefined) : err(unavailable('对话授权已变化'));
+      const automated=await threadAutomation.checkDelivery(binding.threadId,deliveryId);
+      return result.value() && automated.ok && automated.value() ? ok(undefined) : err(unavailable('对话授权已变化'));
     }
   },
   botDirect: {
@@ -603,6 +612,8 @@ const deps: Deps = {
         const managed = store.threadDispatch.managed(threadBinding.threadId);
         const allowed = managed ? await threadDispatch.check(threadBinding, delivery.id) : await threadLaunch.check(threadBinding, delivery.id);
         if (!allowed.ok || !allowed.value()) return err({...unavailable('对话的权限或落点已变化，消息未发送'), ...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
+        const automationAllowed=await threadAutomation.checkDelivery(threadBinding.threadId,delivery.id);
+        if(!automationAllowed.ok||!automationAllowed.value()||!allowed.value())return err({...unavailable('自动化授权已变化，消息未发送'),...(effective.kind==='prompt'?{deliveryDeferred:true as const}:{})});
         if (managed && (!store.threadDispatch.allows(threadBinding.sessionId, delivery.id) ||
           (effective.kind === 'prompt' && (!effective.startAttemptId || !effective.dispatchAttemptId || !gateway.supportsTurnReceipt?.(asSessionId(threadBinding.sessionId), threadBinding.workerId, effective.startAttemptId))))) {
           return err({...unavailable('对话的执行授权已变化'), ...(effective.kind === 'prompt' ? {deliveryDeferred:true as const} : {})});
@@ -719,11 +730,13 @@ const botEventSource = botsV2Enabled ? createBotEventSource({
   ...(Number(readEnv('HUB_BOT_EVENT_EVERY_MS')) > 0 ? { everyMs: Number(readEnv('HUB_BOT_EVENT_EVERY_MS')), intervalMs: Math.min(15_000, Number(readEnv('HUB_BOT_EVENT_EVERY_MS'))) } : {})
 }) : null;
 // 消息 / 群聊 / 收件箱 / 连接器 / 调度 / 出站：整块装配在 wire-connectors.ts，这里只按原顺序调用。
+let resolveThreadAutomation!:(service:ReturnType<typeof createThreadAutomationService>)=>void;
+const threadAutomationReady=new Promise<ReturnType<typeof createThreadAutomationService>>(resolve=>{resolveThreadAutomation=resolve;});
 const {
   messageBus, groupChat, inbox, releaseDelivery, persistentAgents, botOfSession, subjectOf,
   githubClient, teamTokenOf, githubReposFor, pullRequestRepo, gitHostTokens, feishuReplies, fakeReplies,
   connectorHub, taskProgress, dispatcher, enqueueDispatch, channelReply, fake: fakeChannelHooks
-} = wireConnectors({ deps, store, log, readEnv, secretKey, sessionLane, schedules, botAutomations: {
+} = wireConnectors({ deps, store, log, readEnv, secretKey, sessionLane, schedules, threadAutomations:{tick:async now=>(await threadAutomationReady).tick(now)}, botAutomations: {
   // botsV2 在后面才建：这里延迟取。flag 关时恒为 null，全走旧路径。
   spawn: async (bindingId) => botsV2 ? botsV2.automations.spawn(bindingId) : null,
   deliver: async (sessionId, text, author) => botsV2 ? botsV2.automations.deliver(sessionId, text, author) : null,
@@ -857,6 +870,7 @@ function hasTeamRuntime(b:ThreadRuntimeBinding) {
     e.workerId===b.workerId && e.workspaceRoot===b.root && serverGateway?.gateway.supportsTeamThreadEnvironment?.(e,b.root))===true;
 }
 const threadDispatch = createThreadDispatchService(deps, store, threadLaunch, store.threadDispatch, {
+  automationAllowed:async (threadId,deliveryId)=>{const service=await threadAutomationReady;const result=await service.checkIntent(threadId,deliveryId);return result.ok&&result.value();},
   collaboration: { access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment,hasEnvironment:hasTeamRuntime,teamEnvironment:(b,agent,model)=>teamRuntimeSelection(b,agent,model)!==null },
   checkProvider: checkThreadProvider, readyDescriptors: threadDescriptors, targetWindow: threadTargetWindow,
   hubModels: async (actor, projectId) => {
@@ -878,6 +892,10 @@ const threadDispatch = createThreadDispatchService(deps, store, threadLaunch, st
 // previously managed topics. Reconcile committed heads after a process restart.
 schedules.every(1_000, () => { void threadDispatch.reconcile().catch(() => log('对话队首未推进，已保留原消息')); });
 const threadTurnRows = createSqliteThreadTurns(store.db);
+const threadOrganizationRows = createSqliteThreadOrganization(store.db);
+const threadTurns = createThreadTurnsService(deps, store, threadLaunch, threadTurnRows);
+const threadAutomation = createThreadAutomationService({turns:threadTurns,managed:threadDispatch,records:createSqliteThreadAutomation(store.db),now:deps.now,loadPrincipal:id=>loadActor(store.users,store.access,id,'thread-automation'),collaborativeAuthority:createThreadAutomationAuthority({deps,store,records:store.threadDispatch,collaboration:{access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment}})});
+resolveThreadAutomation(threadAutomation);
 const threadAuthorship=createThreadAuthorship(store.db);
 const collaborationAuthority={access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment,verifyDelivery:threadDispatch.check,promptAuthor:threadAuthorship.get};
 const threadCollaboration=createThreadCollaborationService(deps,store,threadTurnRows,collaborationRows,hasTeamRuntime);
@@ -1562,8 +1580,18 @@ serverGateway = createServerGateway({
       void requeueRefusedPrompt({ ...deps, deliveries: store.deliveries }, sessionId, deliveryId).catch(() => log('重新排队未提交的消息失败'));
     });
   },
-  onTurnReceipt(workerId, sessionId, startAttemptId, dispatchAttemptId, event) {
-    return orderedWorkerFrame(() => ingestTurnReceipt(deps, workerId, sessionId, startAttemptId, dispatchAttemptId, event));
+  onTurnStarted: async (workerId, sessionId, startAttemptId, dispatchAttemptId, deliveryId, startedAt) =>
+    turnStarts.record(workerId, sessionId, startAttemptId, dispatchAttemptId, deliveryId, startedAt),
+  onTurnReceipt(workerId, sessionId, startAttemptId, dispatchAttemptId, event, endedAt) {
+    return orderedWorkerFrame(async () => {
+      const accepted = await ingestTurnReceipt(deps, workerId, sessionId, startAttemptId, dispatchAttemptId, event);
+      if (accepted && event.deliveryId && event.outcomeUnknown !== true && endedAt !== undefined) {
+        // Telemetry must not delay a terminal acknowledgement or change its meaning.
+        try { turnStarts.recordEnd(workerId, sessionId, startAttemptId, dispatchAttemptId, event.deliveryId, endedAt); }
+        catch { log('未记录本轮工作时长；结束回执已处理'); }
+      }
+      return accepted;
+    });
   },
   onTurnReceiptRefused(workerId, sessionId, deliveryId, startAttemptId, dispatchAttemptId) {
     return orderedWorkerFrame(async () => !modelResumes.byId(sessionId) && await frameAccepted(deps, workerId, sessionId)
@@ -1918,20 +1946,38 @@ const projectGitProbe = await setupProjectGitProbe({
   db: store.db,
   secretKey
 });
+const threadEvents = createThreadEventsService(deps, store, store.threadEvents,threadApprovals,collaborationAuthority);
 const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agentTasks: store.agentTasks, dispatcher, onCreated: enqueueDispatch }, waitOptions: optionWaiters.wait, optionConfirmations: optionWaiters, guard,
   botConversations,
   ...(botsV2 ? { botsV2 } : {}),
   botWork,
   modelFavorites: createSqliteModelFavorites(store.db),
+  turnStarts,
   threadDrafts: createSqliteThreadDrafts(store.db),
   humanThreads: {
     collaboration:threadCollaboration,
-    organization: createThreadOrganizationService(deps,store,threadTurnRows,createSqliteThreadOrganization(store.db)),
+    details: createThreadDetailsService(deps, store, {
+      current: threadTurnRows.byThread, canonical: threadOrganizationRows.canonical, shared: collaborationAuthority.enrolled, grant:collaborationAuthority.access,
+      files: filesService, git: gitService, directory: developmentDirectory, metrics:workerMetrics,
+      workerLabel: id => serverGateway?.workers().find(worker=>worker.workerId===id)?.label,
+      async readLocalLimits(input) {
+        const gateway=serverGateway;
+        if (!gateway?.workers().some(w=>w.workerId===input.workerId && w.state==='online' && w.origin==='local')) return;
+        const ready=startReadiness(input.sessionId,input.workerId);
+        if (ready.state!=='ready') return;
+        const limits=await gateway.readProviderLimits({...input,startAttemptId:ready.startAttemptId});
+        return limits ? [...limits] : undefined;
+      },
+    }),
+    scripts: createThreadProjectScriptsService(deps,store,threadTurnRows,threadOrganizationRows,collaborationAuthority),
+    organization: createThreadOrganizationService(deps,store,threadTurnRows,threadOrganizationRows),
     steer: createThreadSteerService(deps,store,threadLaunch,createSqliteThreadSteer(store.db),deps.gateway,collaborationAuthority),
     launch: threadLaunch,
-    turns: createThreadTurnsService(deps, store, threadLaunch, threadTurnRows),
+    turns: threadTurns,
     dispatch: threadDispatch,
-    events: createThreadEventsService(deps, store, store.threadEvents,threadApprovals,collaborationAuthority),
+    automation: threadAutomation,
+    timing: createThreadTurnTimingService(deps,store,threadEvents,threadTurnRows,collaborationAuthority),
+    events: threadEvents,
     approvals: threadApprovals,
     legacy: createLegacyThreadView(deps, store, {
       bySession: id => lookupLegacyThread(store.db, id),

@@ -7,7 +7,7 @@ import { createProjectUseCase, setProjectRepoUseCase } from './projects.ts';
 import { parseRepo } from '../project.ts';
 import { createTaskUseCase } from './tasks.ts';
 import { deriveSessionUseCase } from './sessions.ts';
-import { adoptLocalWorkspacesUseCase, freeName, prepareLongLivedWorkspaceUseCase, workspaceViewsUseCase } from './workspaces.ts';
+import { adoptLocalWorkspacesUseCase, freeName, prepareLongLivedWorkspaceUseCase, projectForSessionFiles, workspaceViewsUseCase } from './workspaces.ts';
 import { newWorkspace, type Workspace } from '../workspace.ts';
 
 const fake: AgentDescriptor = {
@@ -44,6 +44,20 @@ test('新建项目可以不选目录：没有工作空间，派生时要求先�
   assert.equal((await w.deps.workspaces.byProject(w.project.id)).length, 0);
   const derived = await deriveSessionUseCase(w.deps, { taskId: w.task.id, agentId: 'fake', model: '' });
   assert.equal(derived.ok, false);
+});
+
+test('taskless Thread files require the originating project to still own the exact linked workspace on that Worker',async()=>{
+  const {deps,project}=await folderless();
+  const w=newWorkspace({kind:'long_lived',source:'linked',projectId:null,teamId:null,workerId:'remote-1',path:'/srv/work/readable',now:1});
+  assert.ok(w.ok);await deps.workspaces.save(w.value);
+  const session={taskId:null,workspaceId:w.value.id,workerId:'remote-1',originProjectId:project.id};
+  const read=()=>projectForSessionFiles(deps,session);
+  assert.equal(await read(),null);
+  await deps.workspaces.claim({workspaceId:w.value.id,projectId:project.id,linkedAt:2,linkedBy:null});
+  assert.equal((await read())?.id,project.id);
+  assert.equal(await projectForSessionFiles(deps,{...session,workerId:'another'}),null);
+  await deps.workspaces.unlink(project.id,w.value.id);
+  assert.equal(await read(),null);
 });
 
 test('给了目录的新项目：目录登记成第一个持久工作空间（linked）', async () => {

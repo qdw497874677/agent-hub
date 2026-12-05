@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page, type Route } from '@playwright/test';
 import { loginByApi } from './login.ts';
+import { openSessionRecords } from './session-tools.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 
 /**
@@ -62,14 +63,7 @@ for (const width of [1280, 390]) {
     await expect(page.getByTestId('msg-user').first()).toContainText('我是本人');
     await expect(page.getByTestId('msg-author'), '只有一个人说过话：不标').toHaveCount(0);
 
-    if (width < 768) {
-      await page.getByTestId('session-more-trigger').click();
-      await page.getByTestId('session-more-details').click();
-      await page.getByRole('menuitem', { name: /^详情/ }).click();
-    } else {
-      await page.getByRole('button', { name: '详情' }).click();
-    }
-    const sheet = page.getByRole('complementary', { name: '会话详情' });
+    const sheet = await openSessionRecords(page);
     const rows = sheet.getByTestId('activity-row');
     await expect(rows.filter({ hasText: '开了会话' })).toHaveCount(1);
     await expect(rows.filter({ hasText: '停下' })).toHaveCount(1);

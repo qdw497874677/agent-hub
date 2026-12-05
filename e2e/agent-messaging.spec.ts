@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, expect, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
+import { openSessionRecords } from './session-tools.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { piModel } from './hub-model.ts';
 
@@ -79,10 +80,7 @@ test('A ask B：B 这一轮结束后回复排回 A；审计按 traceId 串起来
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/p/${w.project}/focus/${a}`);
-  await page.getByTestId('session-more-trigger').click();
-  await page.getByTestId('session-more-details').click();
-  await page.getByRole('menuitem', { name: /^详情/ }).click();
-  const panel = page.getByRole('complementary', { name: '会话详情' }).getByTestId('session-messages');
+  const panel = (await openSessionRecords(page)).getByTestId('session-messages');
   await expect(panel.getByTestId('agent-message-row').first()).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
   await panel.scrollIntoViewIfNeeded();
@@ -131,10 +129,7 @@ test('没权限 / 找不到 / 派生要人批：拒绝有审计；批准卡片�
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`/#/p/${w.project}/focus/${a}`);
-  await page.getByTestId('session-more-trigger').click();
-  await page.getByTestId('session-more-details').click();
-  await page.getByRole('menuitem', { name: /^详情/ }).click();
-  const card = page.getByRole('complementary', { name: '会话详情' }).getByTestId('spawn-approval');
+  const card = (await openSessionRecords(page)).getByTestId('spawn-approval');
   await expect(card).toContainText('role:reviewer');
   await expect(card).toContainText('请求目标：role:reviewer');
   await expect(card).toContainText('提问');
@@ -174,8 +169,7 @@ test('桌面派生请求区分目标，批准正确请求；空目标不猜测',
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`/#/p/${w.project}/focus/${a}`);
-  await page.getByRole('toolbar', { name: '会话工具' }).getByRole('button', { name: '详情' }).click();
-  const panel = page.getByRole('complementary', { name: '会话详情' });
+  const panel = await openSessionRecords(page);
   const firstCard = panel.getByTestId('spawn-approval').filter({ hasText: '第一个请求' });
   const secondCard = panel.getByTestId('spawn-approval').filter({ hasText: '第二个请求' });
   await expect(firstCard).toContainText('请求目标：role:reviewer');

@@ -18,7 +18,7 @@ import { err, ok, type Result } from '../result.ts';
 import { FILES_LIMITS, isBrowsablePath, isSensitivePath, OPEN_WORKSPACE_LIMITS, patchOnlyTouches, withoutSensitiveDiff } from '../workspace-files.ts';
 import { authorizeProject, authorizeSession, type AccessPolicy } from './authorization.ts';
 import { gitFor, routeOf } from './machine-dirs.ts';
-import { locationsOf, projectOfSession, type SessionLocation, type SessionLocationMember } from './workspaces.ts';
+import { locationsOf, projectForSessionFiles, projectOfSession, type SessionLocation, type SessionLocationMember } from './workspaces.ts';
 
 /**
  * 工作空间文件浏览（ADR 0025 · P1，只读 + 单文件下载）。会话 → 工作空间 → 那台机器上的 WorkspaceBrowser。
@@ -138,7 +138,7 @@ export function createWorkspaceFilesService(deps: WorkspaceFilesDeps) {
     }
     const session = await deps.sessions.byId(asSessionId(sessionId));
     // 容器会话（#221 步骤 7）没有任务：按组合工作空间找回项目。
-    const project = session ? await projectOfSession(deps, session) : null;
+    const project = session ? await projectForSessionFiles(deps, session) : null;
     const seen = await authorizeSession(deps.access, subject, project, session, 'session.read');
     if (!seen.ok) return seen;
     const allowed = await authorizeProject(deps.access, subject, project, 'workspace.files.read');
@@ -235,6 +235,13 @@ export function createWorkspaceFilesService(deps: WorkspaceFilesDeps) {
   };
 
   return {
+    /** Exact committed comparison, through the same session/files/member authorization boundary. */
+    async compareBranch(subject: Subject | null, sessionId: string, branch: string, expectedRepo: string, member?: string) {
+      const found = await locate(subject, sessionId, { member });
+      if (!found.ok) return found;
+      if (found.value.container || !found.value.browser.compareBranch) return err(unavailable('分支比较不可用'));
+      return found.value.browser.compareBranch(found.value.root, branch, expectedRepo);
+    },
     /** Check review access without contacting the worker, so offline drafts remain accessible. */
     async authorizeReview(subject: Subject | null, sessionId: string): Promise<Result<void, DomainError>> {
       const session = await deps.sessions.byId(asSessionId(sessionId));

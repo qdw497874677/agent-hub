@@ -31,6 +31,7 @@ export interface SessionModelScope {
 export interface SessionModelPickerProps {
   readonly current: SessionModelScope;
   readonly currentModel: string;
+  readonly startupModel?: string;
   /** Draft intent, never a runtime observation. Empty string follows the session model. */
   readonly draftModel?: string;
   readonly freshness: { readonly agent: boolean; readonly model: boolean };
@@ -83,7 +84,7 @@ function fallbackFocus(scope?: Element | null) {
     .find(visible);
 }
 
-export function SessionModelPicker({ current, currentModel, draftModel, freshness, onOpenChange, next, alternatives, catalogNotice, pending, className = '', disabled, onOpen }: SessionModelPickerProps) {
+export function SessionModelPicker({ current, currentModel, startupModel, draftModel, freshness, onOpenChange, next, alternatives, catalogNotice, pending, className = '', disabled, onOpen }: SessionModelPickerProps) {
   const [open, setOpen] = useState(false);
   const [touch, setTouch] = useState(false);
   const [module, setModule] = useState(loadedPanel);
@@ -96,7 +97,8 @@ export function SessionModelPicker({ current, currentModel, draftModel, freshnes
   const origin = useRef<Element | null>(null);
   const anchorVisible = useRef(true);
   const selection = useRef<SessionModelRow | null>(null);
-  const { title, short, status: modelStatus } = pickerModelDisplay(currentModel, draftModel, (model) => current.rows.find((row) => row.id === model)?.label ?? model, freshness.model);
+  const { title, short, status: modelStatus } = pickerModelDisplay(currentModel, draftModel, (model) => current.rows.find((row) => row.id === model)?.label ?? model, freshness.model, startupModel);
+  const observation = draftModel && (currentModel || startupModel) ? `；${currentModel ? (freshness.model ? '当前模型' : '最近报告的模型，当前未确认') : '启动设置，未确认'} ${currentModel || startupModel}` : '';
   const agentStatus = freshness.agent ? '会话 Agent，运行中' : '会话 Agent';
   const Body = module?.PickerPanel;
   const Content = module?.PopoverContent;
@@ -183,16 +185,16 @@ export function SessionModelPicker({ current, currentModel, draftModel, freshnes
   }}>
     <BasePopover.Trigger ref={trigger} type="button" className={`flex min-w-0 items-center gap-1.5 text-left max-md:min-h-[44px] max-md:min-w-[44px] [@media(pointer:coarse)]:min-h-[44px] [@media(pointer:coarse)]:min-w-[44px] ${FOCUS} ${className}`}
       data-testid="session-model-trigger"
-      aria-label={`Agent 与模型：${agentStatus} ${current.label} · ${modelStatus}${title ? ` ${title}` : ''}${pending ? '（切换中…）' : ''}`}
+      aria-label={`Agent 与模型：${agentStatus} ${current.label} · ${modelStatus}${title ? ` ${title}` : ''}${observation}${pending ? '（切换中…）' : ''}`}
       aria-busy={pending || loading || undefined} aria-describedby={loadStatus ? loadStatusId : undefined} disabled={disabled}
-      title={loadStatus || `${agentStatus}：${current.label} · ${modelStatus}${title ? `：${title}` : ''}`}
+      title={loadStatus || `${agentStatus}：${current.label} · ${modelStatus}${title ? `：${title}` : ''}${observation}`}
       onPointerEnter={(event) => { if (event.pointerType === 'mouse') preloadPanel(); }}
       onPointerDown={preloadPanel}
       onKeyDown={(event) => { if (loading && event.key === 'Tab') setOpen(false); }}
       onClick={(event) => event.stopPropagation()} onDoubleClick={(event) => event.stopPropagation()}>
       <span className="flex shrink-0"><SessionAgentMark agentId={current.id} size={14} /></span>
       <span className={`min-w-0 flex-1 truncate ${loadFailed ? 'text-warning' : ''}`}>{loadFailed ? '未载入' : short}</span>
-      {draftModel === undefined && !freshness.model && title ? <span className="shrink-0 text-tertiary">上次</span> : null}
+      {!draftModel && !freshness.model && title ? <span className="shrink-0 text-tertiary">{currentModel ? '上次' : '启动设置'}</span> : null}
       {pending ? <span title="正在切换" className="shrink-0 text-warning"><Icon name="activity" size={13} /></span> : null}
       {loadFailed ? <Icon name="warning" size={12} className="shrink-0 text-warning" />
         : loading ? <Icon name="activity" size={12} className="shrink-0 text-secondary" />

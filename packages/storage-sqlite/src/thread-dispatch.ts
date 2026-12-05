@@ -5,13 +5,14 @@ import type { LaunchBinding, LaunchReceipt } from './thread-launch.ts';
 import { toSession } from './mappers.ts';
 import { inTransaction } from './tx.ts';
 import { initializeThreadSteerSchema } from './thread-steer.ts';
+import { createSqliteThreadAutomation } from './thread-automation.ts';
 
 /** Authorized, frozen at submission. No runtime is created until promotion. */
 export type ManagedThreadDisclosure = {mode:'only-this'|'with-history';sourceSessionId:string|null;sourceBindingId:string|null;sourceCursor:number|null;policyId:string|null;recipientScope:string;historyHash:string|null};
 export type ManagedHistoryConsent = {accountId:string;threadId:string;projectId:string;workerId:string;sourceAgentId:string;sourceModel:string;targetAgentId:string;targetModel:string;policyId:string;recipientScope:string;sourceBindingId:string;sourceCursor:number};
 export type ManagedThreadIntent = {
   accountId:string; threadId:string; projectId:string; messageId:string; turnId:string; deliveryId:string;
-  text:string; agentId:string; model:string; disclosure:ManagedThreadDisclosure; explicitHistoryConsent:boolean;
+  text:string; agentId:string; model:string; disclosure:ManagedThreadDisclosure; explicitHistoryConsent:boolean; automationKey?:string;
 };
 export type ManagedThreadHead = Omit<ManagedThreadIntent,'explicitHistoryConsent'> & { ordinal:number; state:'queued'|'granted'|'completed'|'not-sent'; bindingId:string|null; sessionId:string|null; seq:number|null };
 export type ManagedThreadEnroll = { accountId:string; projectId:string; receipt:LaunchReceipt; binding:LaunchBinding };
@@ -38,6 +39,7 @@ export interface ManagedThreadDispatch {
   allows(sessionId:string,deliveryId:string):boolean;
   ownedTurn(threadId:string,turnId:string):ManagedThreadHead|undefined;
   byDelivery(sessionId:string,deliveryId:string):ManagedThreadHead|undefined;
+  automation(threadId:string,turnId:string):{key:string;allowed:boolean}|undefined;
 }
 
 export function initializeNotSentFactSchema(db:DatabaseSync):void {
@@ -85,6 +87,7 @@ export function initializeManagedThreadSchema(db:DatabaseSync):void {
 }
 export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session:Session)=>void):ManagedThreadDispatch {
   initializeManagedThreadSchema(db);
+  createSqliteThreadAutomation(db);
   const hash=(i:ManagedThreadIntent)=>createHash('sha256').update(JSON.stringify([i.accountId,i.threadId,i.projectId,i.messageId,i.text,i.agentId,i.model,i.disclosure.mode,i.disclosure.sourceSessionId,i.disclosure.sourceBindingId,i.disclosure.sourceCursor,i.disclosure.policyId,i.disclosure.recipientScope,i.disclosure.historyHash])).digest('hex');
   const unpack=(r:Record<string,unknown>):ManagedThreadHead=>({accountId:String(r.account_id),threadId:String(r.thread_id),projectId:String(r.project_id),messageId:String(r.message_id),turnId:String(r.turn_id),deliveryId:String(r.delivery_id),text:String(r.text),agentId:String(r.agent_id),model:String(r.model),disclosure:JSON.parse(String(r.disclosure)) as ManagedThreadDisclosure,ordinal:Number(r.ordinal),state:r.state==='queued'?'queued':r.state==='completed'?'completed':r.state==='not-sent'?'not-sent':'granted',bindingId:r.binding_id==null?null:String(r.binding_id),sessionId:r.session_id==null?null:String(r.session_id),seq:r.seq==null?null:Number(r.seq)});
   const lookup=(accountId:string,threadId:string,messageId:string)=>{const r=db.prepare('SELECT * FROM human_thread_intents WHERE account_id=? AND thread_id=? AND message_id=?').get(accountId,threadId,messageId);return r?unpack(r):undefined;};
@@ -134,6 +137,8 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
     submit(i,fence) {return inTransaction(db,()=>{
       if(!fence())return {kind:'changed'};
       const m=db.prepare('SELECT * FROM human_thread_managed WHERE thread_id=? AND project_id=?').get(i.threadId,i.projectId); if(!m)return {kind:'missing'};
+      if(i.automationKey&&!db.prepare(`SELECT 1 FROM thread_automation_occurrences o JOIN thread_automations s ON s.id=o.schedule_id AND s.thread_id=o.thread_id WHERE o.key=? AND o.thread_id=? AND o.actor_id=? AND o.state='pending' AND o.revision=s.revision AND s.enabled=1 AND s.prompt=? AND s.agent_id=? AND s.model=?`).get(i.automationKey,i.threadId,i.accountId,i.text,i.agentId,i.model))return {kind:'changed'};
+      if(i.automationKey&&i.disclosure.mode!=='only-this')return {kind:'changed'};
       const fields=[i.accountId,i.threadId,i.projectId,i.messageId,i.turnId,i.deliveryId,i.agentId,i.model];
       const d=i.disclosure;
       if(fields.some(x=>typeof x!=='string'||!x||Buffer.byteLength(x)>256)||typeof i.text!=='string'||!i.text.trim()||Buffer.byteLength(i.text)>65536||!d||!['only-this','with-history'].includes(d.mode)||typeof d.recipientScope!=='string'||!d.recipientScope||Buffer.byteLength(d.recipientScope)>256||!(d.policyId===null||(typeof d.policyId==='string'&&Buffer.byteLength(d.policyId)<=256)))return {kind:'limit'};
@@ -152,6 +157,10 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
       if(Number(n.n)>=1000)return {kind:'limit'};
       const ordinal=Number(n.last)+1;
       db.prepare("INSERT INTO human_thread_intents VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'queued',NULL,NULL,NULL)").run(i.threadId,ordinal,i.accountId,i.projectId,i.messageId,i.turnId,i.deliveryId,i.text,i.agentId,i.model,JSON.stringify(d),hash(i));
+      if(i.automationKey) {
+        db.prepare('INSERT INTO thread_automation_deliveries VALUES(?,?,?,?)').run(i.automationKey,i.threadId,i.turnId,i.deliveryId);
+        db.prepare("UPDATE thread_automation_occurrences SET state='accepted',receipt=? WHERE key=? AND state='pending'").run(JSON.stringify({threadId:i.threadId,turnId:i.turnId,deliveryId:i.deliveryId}),i.automationKey);
+      }
       if(source&&i.explicitHistoryConsent) db.prepare('INSERT OR IGNORE INTO human_thread_history_consent VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(i.accountId,i.threadId,i.projectId,String(source.worker_id),String(source.agent_id),String(source.model),i.agentId,i.model,d.policyId!,d.recipientScope,String(d.sourceBindingId),Number(d.sourceCursor));
       return {kind:'accepted',head:lookup(i.accountId,i.threadId,i.messageId)!};
     });},
@@ -191,6 +200,7 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
     allows(sessionId,deliveryId) {return !!db.prepare('SELECT 1 FROM human_thread_managed WHERE session_id=? AND delivery_id=?').get(sessionId,deliveryId);},
     ownedTurn(threadId,turnId) {const r=db.prepare('SELECT * FROM human_thread_intents WHERE thread_id=? AND turn_id=?').get(threadId,turnId);return r?unpack(r):undefined;},
     byDelivery(sessionId,deliveryId) {const r=db.prepare("SELECT * FROM human_thread_intents WHERE session_id=? AND delivery_id=? AND state IN ('granted','completed')").get(sessionId,deliveryId);return r?unpack(r):undefined;},
+    automation(threadId,turnId) {const r=db.prepare(`SELECT o.key,(o.state='accepted' AND s.enabled=1 AND s.revision=o.revision AND NOT EXISTS(SELECT 1 FROM thread_automation_fences f WHERE f.occurrence_key=o.key)) allowed FROM thread_automation_deliveries p JOIN thread_automation_occurrences o ON o.key=p.occurrence_key AND o.thread_id=p.thread_id JOIN thread_automations s ON s.id=o.schedule_id AND s.thread_id=o.thread_id WHERE p.thread_id=? AND p.turn_id=?`).get(threadId,turnId);return r?{key:String(r.key),allowed:Number(r.allowed)===1}:undefined;},
     promote(i) {return inTransaction(db,()=>{
       if(!i.fence())return {kind:'changed'};
       const m=db.prepare('SELECT * FROM human_thread_managed WHERE thread_id=?').get(i.threadId), h=head(i.threadId);
@@ -215,7 +225,9 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
         if(i.team) db.prepare('INSERT INTO human_thread_team_bindings VALUES(?,?)').run(b.sessionId,i.threadId);
         s=c;
       }
-      if(i.event.text!==h.text||i.event.clientMessageId!==h.messageId||i.event.promptActor!=='account'||i.event.author?.id!==h.accountId)throw new Error('invalid managed prompt');
+      const automation=db.prepare(`SELECT o.state,s.enabled,s.revision,o.revision occurrence_revision FROM thread_automation_deliveries p JOIN thread_automation_occurrences o ON o.key=p.occurrence_key AND o.thread_id=p.thread_id JOIN thread_automations s ON s.id=o.schedule_id AND s.thread_id=o.thread_id WHERE p.thread_id=? AND p.turn_id=? AND p.delivery_id=?`).get(h.threadId,h.turnId,h.deliveryId);
+      if(automation&&(automation.state!=='accepted'||Number(automation.enabled)!==1||automation.revision!==automation.occurrence_revision))return {kind:'changed'};
+      if(i.event.text!==h.text||i.event.clientMessageId!==h.messageId||(automation?i.event.promptActor!=='system'||!!i.event.author:i.event.promptActor!=='account'||i.event.author?.id!==h.accountId))throw new Error('invalid managed prompt');
       if(db.prepare("SELECT 1 FROM message_delivery WHERE session_id=? AND kind='prompt' AND state IN ('queued','sending','undelivered')").get(s.id))throw new Error('target session has pending delivery');
       const next=applyEvent(s,i.event,i.now);
       db.prepare('INSERT INTO journal(session_id,seq,type,payload,at,turn) VALUES(?,?,?,?,?,?)').run(s.id,next.lastSeq,'prompt',JSON.stringify(i.event),i.now,next.turn);

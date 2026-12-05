@@ -1,19 +1,10 @@
 import { expect, type Page } from '@playwright/test';
+import { openThreadDetails } from './session-tools.ts';
 
 export async function openDevelopmentServices(page: Page) {
   const panel = page.getByTestId('development-services-panel');
   if (await panel.isVisible()) return panel;
-  const header = page.getByTestId('focus-header');
-  await expect(header).toBeVisible();
-  const focus = page.locator('[data-focus-view]');
-  const direct = header.getByTestId('development-services-trigger');
-  const compact = await focus.evaluate((element) => element.getBoundingClientRect().width < 768);
-  if (!compact) {
-    await direct.click();
-  } else {
-    await header.getByTestId('session-more-trigger').click();
-    await page.getByTestId('session-more-development-services').click();
-  }
+  await (await openThreadDetails(page)).getByRole('button', { name: '打开开发服务工作台' }).click();
   await expect(panel).toBeVisible();
   return panel;
 }

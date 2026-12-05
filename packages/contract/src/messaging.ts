@@ -65,6 +65,10 @@ export interface DeliveryDto {
   id: string; sessionId: string; seq: number; kind: 'prompt';
   state: 'queued' | 'sending' | 'delivered' | 'undelivered' | 'cancelled';
   attempt: number; nextAt: number | null; lastError: string | null; createdAt: number; updatedAt: number;
+  /** Worker-attested RuntimeSession.prompt invocation, when available for this exact dispatch. */
+  runtimeStartedAt?: number;
+  /** Worker-observed end, only when matched to the same verified terminal receipt. */
+  runtimeEndedAt?: number;
 }
 
 // ---- 「等我处理」（ADR 0031 D1） ----

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { loginByApi } from './login.ts';
+import { openSessionRecords as openDetails } from './session-tools.ts';
 import { ensureFakeWorker, FAKE_AGENT_ID, stopFakeWorker } from './fake-worker.ts';
 import { currentRun } from './run-id.ts';
 
@@ -57,22 +58,6 @@ async function seed(page: Page, baseURL: string) {
   // 会话落在假 ACP 机器上，不是本机：本机 pi 的就绪探测超时不该拖垮这个用例。
   expect(session.workerId, '会话应该落在假 ACP 机器上').toBe(workerId);
   return { project, task, session, headers };
-}
-
-async function openDetails(page: Page) {
-  const panel = page.getByRole('complementary', { name: '会话详情' });
-  await panel.waitFor({ state: 'visible', timeout: 2_000 }).catch(() => undefined);
-  if (await panel.isVisible()) return panel;
-  const narrow = (page.viewportSize()?.width ?? 1280) < 768;
-  if (narrow) {
-    await page.getByTestId('session-more-trigger').click();
-    await page.getByTestId('session-more-details').click();
-    await page.getByRole('menuitem', { name: '详情' }).click();
-  } else {
-    await page.getByRole('button', { name: '详情', exact: true }).click();
-  }
-  await expect(panel).toBeVisible();
-  return panel;
 }
 
 async function gotoSession(page: Page, projectId: string, sessionId: string) {

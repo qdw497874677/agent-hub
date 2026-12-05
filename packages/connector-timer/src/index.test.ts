@@ -44,6 +44,21 @@ test('tick：CAS 抢到才触发；抢不到不发', async () => {
   assert.equal(emitted.length, 1);
 });
 
+test('thread-owned timer driver runs without any bot bindings', async () => {
+  const seen:number[]=[];
+  const ctx:InboundContext={now:()=>123,bindings:async()=>[],advance:async()=>false,emit:async()=>{},skip:async()=>{},seen:async()=>false};
+  await timerTick(ctx,{tick:async now=>{seen.push(now);}});
+  assert.deepEqual(seen,[123]);
+});
+
+test('a failing thread driver does not starve existing bot timers',async()=>{
+  const b={id:'b',enabled:true,pausedReason:null,nextRunAt:0,params:{everyMin:10,prompt:'bot'},name:'n'} as unknown as ConnectorBinding;
+  const emitted:InboundEvent[]=[];
+  const ctx:InboundContext={now:()=>1,bindings:async()=>[b],advance:async()=>true,emit:async(_id,e)=>{emitted.push(e);},skip:async()=>{},seen:async()=>false};
+  await assert.rejects(timerTick(ctx,{tick:async()=>{throw new Error('driver failed');}}),/driver failed/);
+  assert.equal(emitted.length,1);
+});
+
 test('墙钟定时：先认领下一次；到点触发；晚太久跳过', async () => {
   const { planCron } = await import('./index.ts');
   const now = Date.UTC(2026, 11, 4, 0, 30); // 上海 08:30
