@@ -6,10 +6,11 @@ import type { ThreadIdentity } from '../../shell/app.tsx';
 import { managedRequest, usableSteer, steerReceiptMatches, type SteerAvailability, type SteerIntent, type SteerReceipt } from './managed-thread-steer.ts';
 import { choiceKey, ManagedComposer, ManagedTimeline, type ManagedChoice, type ManagedEvent } from './managed-thread-view.tsx';
 import { ManagedThreadApproval } from './managed-thread-approval.tsx';
+import { ThreadCollaboration } from './thread-collaboration.tsx';
 
 type Intent = { messageId: string; text: string; selection: { agentId: string; model: string }; disclosure: 'only-this' | 'with-history'; usePreviousConsent?: true };
-type Receipt = { threadId: string; turnId: string; messageId: string; ordinal: number; state: 'queued' | 'granted' | 'completed'; bindingId?: string; sessionId?: string; deliveryId?: string };
-type Saved = { steerPending?: SteerIntent | null; text: string; pending: Intent | null; consentConflict?: boolean; receipt?: Receipt | null; receipts?: Receipt[] };
+type Receipt = { threadId: string; turnId: string; messageId: string; ordinal: number; state: 'queued' | 'granted' | 'completed' | 'not-sent'; reason?: string; bindingId?: string; sessionId?: string; deliveryId?: string };
+type Saved = { steerPending?: SteerIntent | null; text: string; pending: Intent | null; consentConflict?: boolean; receipt?: Receipt | null; receipts?: Receipt[]; notSent?: string };
 type Page = { events: ManagedEvent[]; nextCursor: number; hasMore: boolean };
 const empty: Saved = { text: '', pending: null };
 
@@ -58,7 +59,7 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
   const busyRef = useRef(false);
   const cursorRef = useRef(0);
   const choicesVersion = useRef(0);
-  const onDenied = useCallback(() => { alive.current = false; setDenied(true); controller.current.abort(); }, []);
+  const onDenied = useCallback(() => { alive.current = false; setDenied(true); controller.current.abort(); choicesVersion.current++; setEvents([]); setChoices([]); setSelected(''); setAvailability(null); savedRef.current = empty; setSaved(empty); }, []);
   const request = useCallback(async <T,>(path: string, init?: RequestInit) => {
     const response = await managedRequest<T>(accountId, path, init);
     if (response.status === 403) onDenied();
@@ -98,9 +99,9 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
     const timer = window.setInterval(() => { if (alive.current && !loadingRef.current) void loadEvents(cursorRef.current); }, 4000);
     return () => { alive.current = false; controller.current.abort(); window.clearInterval(timer); };
   }, [loadEvents, denied]);
-  useEffect(() => { if (!denied) void loadChoices(); }, [loadChoices, denied]);
+  useEffect(() => { if (!denied && thread.canSend) void loadChoices(); else { choicesVersion.current++; setChoices([]); setSelected(''); setChoiceError(''); } }, [loadChoices, denied, thread.canSend]);
   useEffect(() => {
-    if (denied) return;
+    if (denied || !thread.canSend) { setAvailability(null); return; }
     let active = true;
     const abort = new AbortController();
     const refresh = async () => {
@@ -112,27 +113,33 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
     void refresh();
     const timer = window.setInterval(() => void refresh(), 4000);
     return () => { active = false; abort.abort(); window.clearInterval(timer); };
-  }, [request, base, thread.bindingId, thread.agentId, thread.model, denied]);
+  }, [request, base, thread.bindingId, thread.agentId, thread.model, thread.canSend, denied]);
   useEffect(() => {
-    if (denied) return;
+    if (denied || (!thread.canSend && !(savedRef.current.receipts?.length))) return;
     const checkReceipts = async () => {
       for (const receipt of savedRef.current.receipts ?? []) {
         try {
           const response = await request<{ receipt: Receipt | null }>(`${base}/turns/receipts/${encodeURIComponent(receipt.messageId)}`, { signal: controller.current.signal });
           if (!alive.current) return;
           const next = response.status === 200 ? response.data.receipt : null;
-          if (!next || next.messageId !== receipt.messageId || next.threadId !== thread.threadId || next.turnId !== receipt.turnId || !['queued', 'granted', 'completed'].includes(next.state)) continue;
-          persist({ ...savedRef.current, receipts: (savedRef.current.receipts ?? []).filter(item => item.messageId !== receipt.messageId).concat(next.state === 'queued' ? [next] : []) });
-          if (next.state !== 'queued') { setStatus('消息已受理，运行结果见对话记录。'); void queries.invalidateQueries({ queryKey: ['thread', accountId, thread.threadId] }); }
+          if (!next || next.messageId !== receipt.messageId || next.threadId !== thread.threadId || next.turnId !== receipt.turnId || !['queued', 'granted', 'completed', 'not-sent'].includes(next.state)) continue;
+          if (!persist({ ...savedRef.current, receipts: (savedRef.current.receipts ?? []).filter(item => item.messageId !== receipt.messageId).concat(next.state === 'queued' ? [next] : []), ...(next.state === 'not-sent' ? { notSent: typeof next.reason === 'string' ? next.reason : '消息未发送。' } : {}) })) continue;
+          if (next.state === 'not-sent') setStatus('');
+          else if (next.state !== 'queued') { setStatus('消息已受理，运行结果见对话记录。'); void queries.invalidateQueries({ queryKey: ['thread', accountId, thread.threadId] }); }
         } catch { /* keep receipt until it can be checked */ }
       }
     };
     void checkReceipts();
     const timer = window.setInterval(() => void checkReceipts(), 4000);
     return () => window.clearInterval(timer);
-  }, [request, base, thread.threadId, accountId, persist, queries, denied]);
+  }, [request, base, thread.threadId, thread.canSend, accountId, persist, queries, denied]);
   const accept = (receipt: Receipt | null | undefined, intent: Intent) => {
-    if (!receipt || receipt.threadId !== thread.threadId || receipt.messageId !== intent.messageId || !receipt.turnId || !['queued', 'granted', 'completed'].includes(receipt.state)) return false;
+    if (!receipt || receipt.threadId !== thread.threadId || receipt.messageId !== intent.messageId || !receipt.turnId || !['queued', 'granted', 'completed', 'not-sent'].includes(receipt.state)) return false;
+    if (receipt.state === 'not-sent') {
+      if (!persist({ ...savedRef.current, pending: null, consentConflict: false, receipt: null, notSent: typeof receipt.reason === 'string' ? receipt.reason : '消息未发送，原文已保留。' })) return false;
+      setStatus('');
+      return true;
+    }
     if (receipt.state === 'queued') { if (!persist({ ...savedRef.current, text: savedRef.current.text === intent.text ? '' : savedRef.current.text, pending: null, consentConflict: false, receipt: null, receipts: [...(savedRef.current.receipts ?? []).filter(item => item.messageId !== receipt.messageId), receipt] })) return false; setStatus('已排队，尚未开始执行。可以继续写下一条。'); }
     else {
       if (receipt.state === 'granted' && (!receipt.bindingId || !receipt.sessionId || !receipt.deliveryId)) return false;
@@ -212,8 +219,11 @@ function ManagedThreadChatForAccount({ thread, accountId }: { thread: ThreadIden
   const effectiveDisclosure = changed ? (target?.historyAvailable ? confirmedTarget === confirmationKey ? disclosure === 'approved' && !target.historyApproved ? '' : disclosure : target.historyApproved && !consentRejected ? 'approved' : '' : 'only-this') : 'only-this';
   if (denied) return <p role="alert" className="p-4 text-sub text-secondary">当前账号无法访问此对话。</p>;
   return <div className="flex min-h-0 flex-1 flex-col" data-testid="managed-thread-chat">
-    <div className="min-h-0 flex-1 overflow-y-auto"><ManagedTimeline events={events} sourceLabel={item => item.agentId ? `${item.agentId}${item.model ? ` · ${item.model}` : ''}` : null} hasMore={hasMore} loading={loading} error={error} onMore={() => void loadEvents(cursor)} onRetry={() => void loadEvents(0, true)} approval={row => accountId ? <ManagedThreadApproval key={`${row.cursor}:${JSON.stringify(row.action)}`} threadId={thread.threadId} accountId={accountId} canControl={thread.canSend} row={row} onDenied={onDenied} /> : null} /></div>
+    <ThreadCollaboration threadId={thread.threadId} accountId={accountId} onDenied={onDenied} />
+    <div className="min-h-0 flex-1 overflow-y-auto"><ManagedTimeline accountId={accountId} events={events} sourceLabel={item => item.agentId ? `${item.agentId}${item.model ? ` · ${item.model}` : ''}` : null} hasMore={hasMore} loading={loading} error={error} onMore={() => void loadEvents(cursor)} onRetry={() => void loadEvents(0, true)} approval={row => accountId ? <ManagedThreadApproval key={`${row.cursor}:${JSON.stringify(row.action)}`} threadId={thread.threadId} accountId={accountId} canControl={thread.canSend} row={row} onDenied={onDenied} /> : null} /></div>
     {choiceError ? <p role="alert" className="mx-auto w-full max-w-3xl px-4 text-meta text-rust">{choiceError} <button className="underline" onClick={() => void loadChoices()}>重试</button></p> : null}
+    {saved.notSent ? <p role="status" className="mx-auto w-full max-w-3xl px-4 text-sub text-secondary">消息未发送。{saved.notSent} <button type="button" className="min-h-[44px] text-link underline" onClick={() => { const { notSent: _notSent, ...rest } = savedRef.current; persist(rest); }}>知道了</button></p> : null}
+    {!thread.canSend && status ? <p role="status" className="mx-auto w-full max-w-3xl px-4 text-sub text-secondary">{status}</p> : null}
     {!thread.canSend ? <p className="mx-auto w-full max-w-3xl px-4 py-2 text-sub text-secondary">此对话为只读。</p> : <ManagedComposer choices={choices} selected={selected} onSelect={value => { setSelected(value); setDisclosure(''); setConfirmedTarget(''); setConsentRejected(false); }} text={saved.text} onText={text => { persist({ ...savedRef.current, text }); }} disabled={!target || !!choiceError} sendBlocked={!effectiveDisclosure || (mode === 'steer' && !steerReady)} busy={busy} pending={!!saved.pending || !!saved.steerPending} mode={mode} steerAvailable={steerReady} onMode={setMode} recoverable={recoverableSteer && !!saved.steerPending} onRecover={recoverSteer} status={status} disclosure={changed ? <fieldset className="mb-3 border-t border-hair pt-2 text-sub text-secondary"><legend className="sr-only">分享范围</legend><p className="mb-2">发送给 {target?.label}。新 Agent 不会自动继承历史或授权。</p>{target?.historyAvailable ? <><label className="mr-4 inline-flex min-h-11 items-center gap-2"><input type="radio" name="thread-disclosure" checked={confirmedTarget === confirmationKey && disclosure === 'only-this'} onChange={() => { setDisclosure('only-this'); setConfirmedTarget(confirmationKey); }} />仅发送本条</label><label className="inline-flex min-h-11 items-center gap-2"><input type="radio" name="thread-disclosure" checked={confirmedTarget === confirmationKey && disclosure === 'with-history'} onChange={() => { setDisclosure('with-history'); setConfirmedTarget(confirmationKey); }} />同时分享当前可用历史</label>{target.historyApproved ? <label className="inline-flex min-h-11 items-center gap-2"><input type="radio" name="thread-disclosure" checked={effectiveDisclosure === 'approved'} onChange={() => { setDisclosure('approved'); setConfirmedTarget(confirmationKey); }} />使用已确认的历史分享范围</label> : null}<p className="text-meta">分享范围以提交时的历史为准，不包含之后的回复。</p></> : <p>仅发送本条；当前不能分享历史。</p>}</fieldset> : undefined} onSend={() => { if (target && mode === 'steer' && steerReady) { void submitSteer({ messageId: `msg_${newClientMessageId()}`, text: saved.text, selection: { agentId: target.agentId, model: target.model }, expectedTurnId: availability.turnId }); return; } if (target && effectiveDisclosure) void submit({ messageId: `msg_${newClientMessageId()}`, text: saved.text, selection: { agentId: target.agentId, model: target.model }, disclosure: effectiveDisclosure === 'approved' ? 'with-history' : effectiveDisclosure, ...(effectiveDisclosure === 'approved' ? { usePreviousConsent: true as const } : {}) }); }} onCheck={() => void (saved.steerPending ? checkSteer() : check())} />}
   </div>;
 }

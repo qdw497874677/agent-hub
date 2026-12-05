@@ -1,6 +1,7 @@
 import { AttentionInbox } from '../../atoms/attention.tsx';
 import { GlobalMenuButton, useShellInboxOpen } from '../../shell/workbench-shell.tsx';
 import { TaskQueue } from './task-queue.tsx';
+import { ThreadCollaborationInbox } from './thread-collaboration-inbox.tsx';
 import { RefreshButton, useRefresh } from '../../atoms/refresh-button.tsx';
 import {
   useDeferredValue,
@@ -311,6 +312,7 @@ export function HomePage({
                 </p>
               ) : null}
               <TaskQueue />
+              <ThreadCollaborationInbox />
             </div>
           )}
           {creating ? (

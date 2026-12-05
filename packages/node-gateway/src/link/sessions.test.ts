@@ -23,6 +23,7 @@ import type { WorkerLinkOptions } from './ctx.ts';
 import { installSessions } from './sessions.ts';
 import type { Transport } from './transport.ts';
 import { TurnOutbox } from './turn-outbox.ts';
+import { teamThreadEnvironmentDigest } from '../team-thread-environment.ts';
 
 type StartCommand = Extract<ServerToWorker, { kind: 'start_session' }>;
 interface TaggedSession extends RuntimeSession {
@@ -108,6 +109,56 @@ function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}) {
   } as unknown as Transport;
   return { ctx, sessions: installSessions(ctx, transport), frames, handlers };
 }
+
+test('team environment starts require negotiated exact isolated runtime and never reuse legacy processes', async () => {
+  let legacy = 0, isolated = 0, resolved = 0;
+  const log: string[] = [];
+  const legacyRuntime: AgentRuntime = { descriptor: descriptor(), async start(spec) { legacy++; return { ok: true, value: fakeSession(spec.sessionId, 'legacy', log) }; } };
+  const isolatedRuntime: AgentRuntime = { descriptor: descriptor(), async start(spec) { isolated++; return { ok: true, value: fakeSession(spec.sessionId, `isolated${isolated}`, log) }; } };
+  const environment = { teamId: 't', projectId: 'p', workspaceId: 'ws', workerId: 'w1', agentId: 'echo', model: 'm', imageId: `sha256:${'a'.repeat(64)}`, volumeName: 'project-volume' };
+  const { ctx, sessions } = setup(legacyRuntime, { teamThreadRuntime: { async readyEnvironments() { return [{ environment, workspaceRoot: '/volume' }]; }, async resolve(input) { resolved++; return input.workspaceRoot === '/volume' ? isolatedRuntime : null; } } });
+  ctx.socket = Object.assign(new EventEmitter(), { readyState: 1 }) as typeof ctx.socket;
+  const command = startCommand('s', '/volume', { startAttemptId: 'one', options: { model: 'm' }, teamThreadEnvironment: environment });
+  try {
+    await sessions.run(command);
+    assert.equal(resolved, 0); assert.equal(legacy, 0);
+    ctx.accepted = true; ctx.teamThreadEnvironmentAccepted = true;
+    ctx.teamThreadProofs.add(teamThreadEnvironmentDigest(environment, '/volume')); ctx.teamThreadProofExpiresAt = Date.now() + 30_000;
+    await sessions.run({ ...command, teamThreadEnvironment: { ...environment, workerId: 'wrong' } });
+    await sessions.run({ ...command, provider: { slug: 'x', name: 'x', protocol: 'openai-chat', baseUrl: 'http://x', apiKey: 'secret', models: [], via: 'direct' } });
+    assert.equal(resolved, 0); assert.equal(legacy, 0);
+    await sessions.run(command);
+    assert.equal(isolated, 1); assert.equal(legacy, 0);
+    await sessions.run({ ...command, startAttemptId: 'two' });
+    assert.equal(isolated, 2); assert.ok(log.includes('dispose:isolated1'));
+    await sessions.run({ ...command, workspaceRoot: '/wrong', startAttemptId: 'three' });
+    assert.equal(isolated, 2); assert.equal(legacy, 0);
+  } finally { await sessions.closeAll(); }
+});
+
+test('team environment prompts require the exact current isolated start generation', async () => {
+  let prompts = 0;
+  const environment = { teamId:'t', projectId:'p', workspaceId:'ws', workerId:'w1', agentId:'echo', model:'m', imageId:`sha256:${'a'.repeat(64)}`, volumeName:'v' };
+  const runtime: AgentRuntime = { descriptor: descriptor(), async start(spec) { return {ok:true,value:{...fakeSession(spec.sessionId,'isolated',[]),async prompt(){prompts++;return {ok:true,value:undefined};}}}; } };
+  const {ctx,sessions} = setup(runtime,{teamThreadRuntime:{async readyEnvironments(){return [{environment,workspaceRoot:'/volume'}];},async resolve(){return runtime;}}});
+  ctx.socket = Object.assign(new EventEmitter(),{readyState:1}) as typeof ctx.socket;
+  ctx.accepted = true; ctx.teamThreadEnvironmentAccepted = true;
+  const digest = teamThreadEnvironmentDigest(environment,'/volume');
+  ctx.teamThreadProofs.add(digest); ctx.teamThreadProofExpiresAt = Date.now()+30_000;
+  const prompt = {kind:'prompt' as const,sessionId:'s',text:'hello',parts:[],startAttemptId:'gen',expectedTeamThreadEnvironment:digest};
+  try {
+    await sessions.run(startCommand('s','/volume',{startAttemptId:'gen',options:{model:'m'},teamThreadEnvironment:environment}));
+    await sessions.run({...prompt,expectedTeamThreadEnvironment:'a'.repeat(64)});
+    await sessions.run({...prompt,startAttemptId:'wrong'});
+    await sessions.run({...prompt,expectedTeamThreadEnvironment:undefined});
+    assert.equal(prompts,0);
+    await sessions.run(prompt);
+    assert.equal(prompts,1);
+    ctx.teamThreadProofs.clear();
+    await sessions.run(prompt);
+    assert.equal(prompts,1);
+  } finally {await sessions.closeAll();}
+});
 
 test('model proof is rechecked after asynchronous attachment work', async () => {
   const root = mkdtempSync(join(tmpdir(), 'turn-model-attachment-'));

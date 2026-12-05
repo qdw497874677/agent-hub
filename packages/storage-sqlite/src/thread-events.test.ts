@@ -56,7 +56,8 @@ test('accepted steer facts enter shared cursor exactly once, without journal or 
     db.exec(`INSERT INTO human_threads VALUES('t','u','p',1); INSERT INTO sessions(id,agent_id,model,origin_kind,status,last_seq,created_at,updated_at,created_by,origin_project_id) VALUES('s','a','m','root','running',0,1,1,'u','p');
       INSERT INTO human_thread_bindings VALUES('b','t','s','u','p','w','worker','/tmp','a','m','{}');
       INSERT INTO journal VALUES('s',1,'prompt','{"kind":"prompt","text":"initial"}',1,1);
-      INSERT INTO human_thread_turns VALUES('turn','t','b','s','delivery',1);`);
+      INSERT INTO human_thread_turns VALUES('turn','t','b','s','delivery',1);
+      INSERT INTO human_thread_launch_receipts VALUES('u','draft','command',1,'t','b','turn','s','delivery','hash');`);
     db.prepare("INSERT INTO human_thread_steer_receipts VALUES('t','u','msg','turn',?,?,'supplement','unknown',2)").run(hash,JSON.stringify(target));
     assert.deepEqual(index.page('t',0,10).rows.map(r=>r.cursor),[1]);
     db.exec("INSERT INTO human_thread_steer_receipts VALUES('t','u','pending','turn','hash','{\"sessionId\":\"s\",\"turnId\":\"turn\"}','pending','unknown',2)");
@@ -70,6 +71,14 @@ test('accepted steer facts enter shared cursor exactly once, without journal or 
     assert.deepEqual(db.prepare('SELECT * FROM journal WHERE seq=1').all(),before);
     assert.throws(()=>db.exec("INSERT INTO human_thread_steer_facts VALUES('t','msg','turn','s','supplement',3)"));
     index=createSqliteThreadEvents(db); assert.deepEqual(index.page('t',0,10).rows.map(r=>r.cursor),[1,2,3]);
+    db.exec(`INSERT INTO human_thread_turns VALUES('turn2','t','b','s','delivery2',2);
+      INSERT INTO human_thread_intents(thread_id,ordinal,account_id,project_id,message_id,turn_id,delivery_id,text,agent_id,model,disclosure,semantic_hash,state,binding_id,session_id,seq)
+        VALUES('t',1,'other','p','next','turn2','delivery2','next','a','m','{}','hash','completed','b','s',2);
+      INSERT INTO human_thread_steer_receipts VALUES('t','other','shared','turn2','hash','{"sessionId":"s","turnId":"turn2"}','shared','accepted',5);
+      INSERT INTO human_thread_steer_facts VALUES('t','shared','turn2','s','shared',5);`);
+    assert.deepEqual(index.page('t',0,10).rows.map(r=>r.type),['prompt','steer','text','steer']);
+    db.exec("UPDATE human_thread_steer_receipts SET account_id='u' WHERE message_id='shared'");
+    assert.throws(()=>index.page('t',0,10),/thread steer fact missing/);
   } finally {store.close();rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -85,6 +94,7 @@ test('existing staged journal cursor lineage is copied unchanged before steer al
       INSERT INTO journal VALUES('s',2,'text','{"kind":"text","delta":"second"}',2,1);`);
     let index=createSqliteThreadEvents(db); assert.deepEqual(index.page('t',0,10).rows.map(r=>r.cursor),[1,2]);
     db.exec(`INSERT INTO human_thread_turns VALUES('turn','t','b','s','delivery',1);
+      INSERT INTO human_thread_launch_receipts VALUES('u','draft','command',1,'t','b','turn','s','delivery','hash');
       INSERT INTO human_thread_steer_receipts VALUES('t','u','msg','turn','hash','{"sessionId":"s","turnId":"turn"}','text','accepted',3);
       INSERT INTO human_thread_steer_facts VALUES('t','msg','turn','s','text',4);
       INSERT INTO journal VALUES('s',3,'text','{"kind":"text","delta":"late"}',5,1);`);

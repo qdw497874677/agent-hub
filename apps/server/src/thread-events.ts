@@ -12,6 +12,8 @@ export type ThreadEventsIndex = {
 export type ThreadApprovalAction = {bindingId:string;approvalId:string;turnId:string;deliveryId:string;sourceSeq:number};
 export type ThreadApprovalActionSource = {threadId:string;bindingId:string;sessionId:string;sourceSeq:number;approvalId:string};
 export type ThreadApprovalActions = {actionFor?(principal:Principal,source:ThreadApprovalActionSource):Promise<ThreadApprovalAction|null>};
+export type ThreadCollaboration = {enrolled(threadId:string):boolean;canonical(threadId:string):boolean;access(accountId:string,threadId:string):{canRead:boolean;canSend:boolean;canManage:boolean;stewardId:string;teamId:string;projectId:string;audience:'project';archived:boolean}|null};
+export type ThreadEventAuthority = ThreadCollaboration & {promptAuthor?(threadId:string,bindingId:string,sessionId:string,seq:number):{id:string;name:string}|null};
 
 // Only deliberately selected primitives are exposed. Never return prompt envelopes or provenance.
 const fields:Record<string,readonly string[]> = {
@@ -45,7 +47,8 @@ export function createThreadEventsService(
   deps:Pick<Deps,'access'|'projects'|'sessions'|'now'>,
   store:Pick<SqliteStore,'users'|'access'>,
   index:ThreadEventsIndex,
-  approval?:ThreadApprovalActions
+  approval?:ThreadApprovalActions,
+  collaboration?:ThreadEventAuthority
 ) {
   return {
     async events(principal:Principal|null,id:string,after:number,limit:number) {
@@ -55,7 +58,14 @@ export function createThreadEventsService(
       if (!thread || !anchor || anchor.accountId!==thread.accountId || anchor.projectId!==thread.projectId) return null;
       const actor=await loadActor(store.users,store.access,principal.user.id,'thread-events');
       if (!actor) return null;
-      const project=await authorizeProject(deps.access,actor,await deps.projects.byId(asProjectId(thread.projectId)),'session.read');
+      const enrolled=collaboration?.enrolled(id)??false;
+      const grant=collaboration?.access(actor.user.id,id)??null;
+      if(enrolled!==!!grant || (enrolled&&!collaboration?.canonical(id)))return null;
+      const actualProject=await deps.projects.byId(asProjectId(thread.projectId));
+      if(!actualProject||actualProject.id!==thread.projectId||actualProject.deletedAt!=null)return null;
+      if(grant&&(grant.projectId!==thread.projectId||grant.teamId!==actualProject.teamId||grant.audience!=='project'))return null;
+      const sharedRead=!!grant?.canRead;
+      const project=sharedRead ? {ok:true as const,value:actualProject} : await authorizeProject(deps.access,actor,actualProject,'session.read');
       if (!project.ok) return null;
       let page:ReturnType<ThreadEventsIndex['page']>;
       try { page=index.page(id,after,limit); } catch { return null; }
@@ -67,15 +77,19 @@ export function createThreadEventsService(
       const authorized=new Map(bindings.map(b=>[b.bindingId,b])); authorized.set(anchor.bindingId,anchor);
       for (const binding of authorized.values()) {
         const session=await deps.sessions.byId(asSessionId(binding.sessionId));
-        if (!session || session.originProjectId!==thread.projectId || !(await authorizeSession(deps.access,actor,project.value,session,'session.read')).ok) return null;
+        if (!session || session.originProjectId!==thread.projectId || (!sharedRead && !(await authorizeSession(deps.access,actor,project.value,session,'session.read')).ok)) return null;
       }
       const expires=Math.min(Infinity,...(actor.grants??[]).map(g=>g.expiresAt??Infinity));
       if (version!==index.version() || deps.now()>=expires) return null;
       const events=[];
       for (const row of page.rows) {
-        const source=sources.get(row.bindingId)!; const event=row.origin==='steer' ? {kind:'steer',text:row.payload} : projectEvent(row.type,row.payload);
+        const source=sources.get(row.bindingId)!; const event:Record<string,unknown>=row.origin==='steer' ? {kind:'steer',text:row.payload} : projectEvent(row.type,row.payload);
+        if(row.origin==='journal'&&row.type==='prompt'&&event.kind==='prompt'&&row.sourceSeq!==undefined) {
+          const author=collaboration?.promptAuthor?.(id,row.bindingId,row.sessionId,row.sourceSeq);
+          if(author&&typeof author.id==='string'&&author.id.length>0&&author.id.length<=128&&typeof author.name==='string'&&author.name.length<=256) event.author={id:author.id,name:author.name};
+        }
         let action:ThreadApprovalAction|null=null;
-        const approvalId=row.origin==='journal' && row.type==='approval' && actor.user.id===thread.accountId && approval?.actionFor ? requestedApprovalId(row.payload) : null;
+        const approvalId=row.origin==='journal' && row.type==='approval' && (grant ? grant.canRead&&grant.canSend&&!grant.archived : actor.user.id===thread.accountId) && approval?.actionFor ? requestedApprovalId(row.payload) : null;
         if (approvalId && approval?.actionFor && row.sourceSeq!==undefined) {
           try {
             const proof=await approval.actionFor(principal,{threadId:id,bindingId:row.bindingId,sessionId:row.sessionId,sourceSeq:row.sourceSeq,approvalId});
@@ -84,7 +98,23 @@ export function createThreadEventsService(
         }
         events.push({cursor:row.cursor,...(row.origin==='journal' && row.type==='approval' ? {} : {bindingId:row.bindingId,sessionId:row.sessionId,...(row.sourceSeq===undefined?{}:{sourceSeq:row.sourceSeq}),...(row.origin==='steer'?{turnId:row.turnId,messageId:row.messageId}:{})}),at:row.at,agentId:source.agentId,model:source.model,event,...(action?{action}:{})});
       }
-      if (version!==index.version() || deps.now()>=expires) return null;
+      if(!sharedRead) {
+        const currentProject=await authorizeProject(deps.access,actor,await deps.projects.byId(asProjectId(thread.projectId)),'session.read');
+        if(!currentProject.ok)return null;
+        for(const binding of authorized.values()) {
+          const session=await deps.sessions.byId(asSessionId(binding.sessionId));
+          if(!session||session.originProjectId!==thread.projectId||!(await authorizeSession(deps.access,actor,currentProject.value,session,'session.read')).ok)return null;
+        }
+      }
+      const fresh=collaboration?.access(actor.user.id,id)??null;
+      if ((collaboration?.enrolled(id)??false)!==enrolled || (enrolled&&!collaboration?.canonical(id)) || (!!grant!==!!fresh)||(fresh&&(fresh.projectId!==thread.projectId||fresh.teamId!==actualProject.teamId||fresh.audience!=='project'||(sharedRead&&!fresh.canRead)))||version!==index.version() || deps.now()>=expires) return null;
+      if(grant&&!fresh?.canSend) for(const entry of events) delete entry.action;
+      for(const [n,row] of page.rows.entries()) {
+        if(row.origin!=='journal'||row.type!=='prompt'||row.sourceSeq===undefined||!events[n]!.event.author)continue;
+        const current=collaboration?.promptAuthor?.(id,row.bindingId,row.sessionId,row.sourceSeq);
+        const prior=events[n]!.event.author as {id:string;name:string};
+        if(!current||current.id!==prior.id||current.name!==prior.name)delete events[n]!.event.author;
+      }
       return {events,nextCursor:events.at(-1)?.cursor??after,hasMore:page.hasMore};
     }
   };

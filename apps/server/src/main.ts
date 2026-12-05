@@ -123,6 +123,9 @@ import { createBotConversationService } from './bot-conversation.ts';
 import { createBotWorkService } from './bot-work.ts';
 import { createSqliteBotWork, createSqliteModelFavorites, createSqliteThreadApprovalTurnLookup, createSqliteThreadDrafts, createSqliteThreadOrganization, createSqliteThreadSteer, createSqliteThreadTurns, migrateAutomationsToV2, migrateBotsToV2 } from '@agent-hub/storage-sqlite';
 import { createThreadLaunchService } from './thread-launch.ts';
+import { createThreadAuthorship, createTeamMemberships, createSqliteThreadCollaboration } from '@agent-hub/storage-sqlite';
+import { createThreadCollaborationService } from './thread-collaboration.ts';
+import { parseTeamThreadEnvironments, findTeamThreadEnvironment, teamThreadStart } from './team-thread-runtime-policy.ts';
 import { createThreadTurnsService } from './thread-turns.ts';
 import { createThreadDispatchService, type ThreadDispatchAdapters } from './thread-dispatch.ts';
 import { createThreadEventsService } from './thread-events.ts';
@@ -413,6 +416,49 @@ const deps: Deps = {
       if (!gateway) return err(unavailable('worker 通道尚未就绪'));
       const threadBinding = store.threadLaunch.bySession(command.sessionId);
       const threadDeliveryId = command.kind === 'start_session' ? command.threadDeliveryId : command.kind === 'prompt' ? command.deliveryId : undefined;
+      // A durable team marker survives Hub restarts: never enter personal provider,
+      // tool, asset, MCP or checkpoint preparation for this execution segment.
+      if (store.threadDispatch.isTeamBinding(command.sessionId)) {
+        if (command.kind === 'dispose') return gateway.dispatch(command);
+        const fail = () => err({...unavailable('团队对话执行授权或隔离环境已变化，未发送'),...(command.kind==='prompt'?{deliveryDeferred:true as const}:{})});
+        if (!threadBinding || !store.threadDispatch.managed(threadBinding.threadId) ||
+            (command.kind!=='start_session' && command.kind!=='prompt' && command.kind!=='approval')) return fail();
+        const deliveryId = command.kind==='approval' ? command.expectedTurnApproval?.deliveryId : threadDeliveryId;
+        if (!deliveryId || !store.threadLaunch.ownsDelivery(command.sessionId,deliveryId) || !store.threadDispatch.allows(command.sessionId,deliveryId)) return fail();
+        const intent=store.threadDispatch.byDelivery(command.sessionId,deliveryId);
+        if (!intent || intent.state!=='granted') return fail();
+        const environment=teamRuntimeSelection(threadBinding,threadBinding.agentId,threadBinding.model);
+        if (!environment) return fail();
+        const teamStart=command.kind==='start_session' ? teamThreadStart(command,environment,deliveryId) : null;
+        if (command.kind==='start_session' && (!threadLaunch.matchesStart(threadBinding,command) || !teamStart)) return fail();
+        if (command.kind==='prompt' && (!command.startAttemptId || !command.dispatchAttemptId || command.parts.length || command.turnModel)) return fail();
+        if (command.kind==='approval' && (!command.expectedTurnApproval || command.author?.id!==intent.accountId)) return fail();
+        const delivery=await store.deliveries.byId(deliveryId);
+        if (!delivery || delivery.sessionId!==command.sessionId || (command.kind==='start_session' ? delivery.state!=='queued' && delivery.state!=='undelivered' : delivery.state!=='sending')) return fail();
+        if (command.kind==='prompt' && (!delivery.payload || typeof delivery.payload!=='object' || !('text' in delivery.payload) || delivery.payload.text!==command.text)) return fail();
+        if (command.kind==='prompt') {
+          const current=await store.deliveries.dispatchBinding(deliveryId);
+          if (!current || current.workerId!==threadBinding.workerId || current.startAttemptId!==command.startAttemptId || current.dispatchAttemptId!==command.dispatchAttemptId) return fail();
+        }
+        if (command.kind==='approval') {
+          const expected=command.expectedTurnApproval!;
+          const current=await store.deliveries.dispatchBinding(deliveryId);
+          const active=await store.deliveries.inFlight(command.sessionId);
+          const events=await deps.sessions.eventsAfter(command.sessionId,0 as never);
+          const approvals=events.filter(e=>e.event.kind==='approval' && e.event.id===command.approvalId);
+          if (active?.id!==deliveryId || !current || current.workerId!==threadBinding.workerId || current.startAttemptId!==expected.startAttemptId || current.dispatchAttemptId!==expected.dispatchAttemptId || approvals.length!==1 || approvals[0]!.event.kind!=='approval' || approvals[0]!.event.phase!=='request' || typeof approvals[0]!.event.expiresAt!=='number' || approvals[0]!.event.expiresAt<=deps.now() || !gateway.supportsTurnApproval?.(command.sessionId,threadBinding.workerId,expected.startAttemptId)) return fail();
+        }
+        const allowed=await threadDispatch.check(threadBinding,deliveryId);
+        if (!allowed.ok || !allowed.value() || !store.threadDispatch.allows(command.sessionId,deliveryId) || !teamRuntimeSelection(threadBinding,threadBinding.agentId,threadBinding.model)) return fail();
+        if (command.kind !== 'start_session') {
+          const attempt = command.kind === 'prompt' ? command.startAttemptId : command.expectedTurnApproval?.startAttemptId;
+          if (!attempt || !gateway.supportsTeamThreadGeneration?.(command.sessionId, threadBinding.workerId, attempt, environment, threadBinding.root)) return fail();
+        }
+        if (command.kind==='prompt' && (!gateway.supportsTurnReceipt?.(command.sessionId,threadBinding.workerId,command.startAttemptId!) || startReadiness(command.sessionId).state!=='ready' || (startReadiness(command.sessionId) as {startAttemptId?:string}).startAttemptId!==command.startAttemptId)) return fail();
+        if (command.kind==='start_session') return gateway.dispatch(teamStart!);
+        const { workspaceRoot, ...tuple } = environment;
+        return gateway.dispatch({ ...command, expectedTeamThreadEnvironment: { environment: tuple, workspaceRoot } });
+      }
       if (threadBinding && (command.kind === 'start_session' || command.kind === 'prompt')) {
         if (!threadDeliveryId || !store.threadLaunch.ownsDelivery(command.sessionId, threadDeliveryId) ||
           (command.kind === 'start_session' && !threadLaunch.matchesStart(threadBinding, command))) return err(unavailable('对话执行段不接受独立启动或发送'));
@@ -772,7 +818,19 @@ const threadTargetWindow: ThreadDispatchAdapters['targetWindow'] = async (worker
   const size = option && optionValues(option).find(row => row.value === model)?.metadata?.contextWindow;
   return typeof size === 'number' && Number.isSafeInteger(size) && size > 0 ? size : null;
 };
+const teamMemberships = createTeamMemberships(store.db);
+const collaborationRows = createSqliteThreadCollaboration(store.db, teamMemberships);
+const teamEnvironmentRows = parseTeamThreadEnvironments(readEnv('HUB_TEAM_THREAD_ENVIRONMENTS') ?? undefined);
+type ThreadRuntimeBinding = {threadId:string;projectId:string;workspaceId:string;workerId:string;root:string};
+function teamRuntimeSelection(b: ThreadRuntimeBinding, agentId:string, model:string) {
+  const original=collaborationRows.binding(b.threadId);
+  if (!original || original.projectId!==b.projectId || original.workerId!==b.workerId || original.workspaceId!==b.workspaceId || original.root!==b.root) return null;
+  const entry=findTeamThreadEnvironment(teamEnvironmentRows,{teamId:original.teamId,projectId:b.projectId,workerId:b.workerId,workspaceId:b.workspaceId,workspaceRoot:b.root,agentId,model});
+  if (!entry || !serverGateway?.gateway.supportsTeamThreadEnvironment?.(entry,b.root)) return null;
+  return entry;
+}
 const threadDispatch = createThreadDispatchService(deps, store, threadLaunch, store.threadDispatch, {
+  collaboration: { access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment,teamEnvironment:(b,agent,model)=>teamRuntimeSelection(b,agent,model)!==null },
   checkProvider: checkThreadProvider, readyDescriptors: threadDescriptors, targetWindow: threadTargetWindow,
   hubModels: async (actor, projectId) => {
     const project = await store.projects.byId(asProjectId(projectId));
@@ -793,16 +851,25 @@ const threadDispatch = createThreadDispatchService(deps, store, threadLaunch, st
 // previously managed topics. Reconcile committed heads after a process restart.
 schedules.every(1_000, () => { void threadDispatch.reconcile().catch(() => log('对话队首未推进，已保留原消息')); });
 const threadTurnRows = createSqliteThreadTurns(store.db);
+const threadAuthorship=createThreadAuthorship(store.db);
+const collaborationAuthority={access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment,verifyDelivery:threadDispatch.check,promptAuthor:threadAuthorship.get};
+const threadCollaboration=createThreadCollaborationService(deps,store,threadTurnRows,collaborationRows,b=>{
+  const active=store.threadDispatch.activeBinding(b.threadId);
+  return !!active && teamRuntimeSelection(b,active.agentId,active.model)!==null;
+});
 const threadApprovals = createThreadApprovalService(deps, store, threadLaunch, threadTurnRows, (thread, binding, turn, delivery) => {
   const row = store.db.prepare(`SELECT t.session_id AS sessionId,b.account_id AS accountId,b.project_id AS projectId,t.seq
     FROM human_thread_turns t JOIN human_thread_bindings b ON b.id=t.binding_id AND b.thread_id=t.thread_id AND b.session_id=t.session_id
     WHERE t.thread_id=? AND t.binding_id=? AND t.id=? AND t.delivery_id=?`).get(thread, binding, turn, delivery);
-  return row ? {sessionId:String(row.sessionId),accountId:String(row.accountId),projectId:String(row.projectId),seq:Number(row.seq)} : null;
+  if (!row) return null;
+  const author=threadAuthorship.get(thread,binding,String(row.sessionId),Number(row.seq));
+  return author?.deliveryId===delivery && author.turnId===turn
+    ? {sessionId:String(row.sessionId),accountId:author.id,projectId:author.projectId,seq:author.seq} : null;
 }, {
   turnForDelivery: createSqliteThreadApprovalTurnLookup(store.db),
   approvalEvidence: async ({sessionId,workerId,startAttemptId,dispatchAttemptId,deliveryId,approvalId}) =>
     await deps.gateway.inspectTurnApproval?.({sessionId:asSessionId(sessionId),workerId,startAttemptId,dispatchAttemptId,deliveryId,approvalId}) ?? false
-});
+},collaborationAuthority);
 const workspaceSweeps = createSqliteWorkspaceSweeps(store.db);
 // 清理（ADR 0027 阶段 3）：按 PR 合并 / 任务结束判断，删工作空间时一起删检查点 ref
 deps.cleanup = {
@@ -1344,6 +1411,10 @@ const agentHandoff = createAgentHandoffService({
 
 serverGateway = createServerGateway({
   token,
+  authorizeTeamThreadEnvironment:({environment:e,workspaceRoot})=>{
+    const found=findTeamThreadEnvironment(teamEnvironmentRows,{...e,workspaceRoot});
+    return !!found && found.imageId===e.imageId && found.volumeName===e.volumeName;
+  },
   onDevelopmentBrowserEvent: (workerId, generation, event) => remoteBrowser?.event(workerId, generation, event),
   onDevelopmentBrowserDisconnected: (workerId, generation) => remoteBrowser?.disconnected(workerId, generation),
   authenticate: (hello) => authenticateWorker(enrollmentDeps, hello),
@@ -1819,12 +1890,13 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
   modelFavorites: createSqliteModelFavorites(store.db),
   threadDrafts: createSqliteThreadDrafts(store.db),
   humanThreads: {
+    collaboration:threadCollaboration,
     organization: createThreadOrganizationService(deps,store,threadTurnRows,createSqliteThreadOrganization(store.db)),
-    steer: createThreadSteerService(deps,store,threadLaunch,createSqliteThreadSteer(store.db),deps.gateway),
+    steer: createThreadSteerService(deps,store,threadLaunch,createSqliteThreadSteer(store.db),deps.gateway,collaborationAuthority),
     launch: threadLaunch,
     turns: createThreadTurnsService(deps, store, threadLaunch, threadTurnRows),
     dispatch: threadDispatch,
-    events: createThreadEventsService(deps, store, store.threadEvents,threadApprovals),
+    events: createThreadEventsService(deps, store, store.threadEvents,threadApprovals,collaborationAuthority),
     approvals: threadApprovals,
     legacy: createLegacyThreadView(deps, store, {
       bySession: id => lookupLegacyThread(store.db, id),

@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { teamThreadEnvironmentDigest, TEAM_THREAD_PROOF_TTL_MS } from './team-thread-environment.ts';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { ProcessInfo, WorkspaceBrowser } from '@agent-hub/domain';
 import { createRemoteBrowsers } from './remote-workspace-browser.ts';
@@ -10,6 +11,8 @@ import {
   PROTOCOL_MISMATCH_CLOSE,
   PROTOCOL_VERSION,
   WORKER_CAPABILITY_BRANCH_ATTEMPT,
+  WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1,
+  WORKER_CAPABILITY_TEAM_THREAD_GENERATION_V1,
   WORKER_CAPABILITY_DURABLE_DELIVERY,
   WORKER_CAPABILITY_METRICS,
   WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1,
@@ -149,6 +152,8 @@ export interface SessionStartMetadata {
 }
 
 export interface GatewayHooks {
+  /** Independent Hub operator policy; omission denies every team environment start. */
+  authorizeTeamThreadEnvironment?(input: { environment: import('@agent-hub/domain').TeamThreadEnvironment; workspaceRoot: string }): boolean;
   onDevelopmentBrowserEvent?(workerId: string, generation: string, event: DevelopmentBrowserEvent): void;
   onDevelopmentBrowserDisconnected?(workerId: string, generation: string): void;
   readonly token: string | null;
@@ -363,6 +368,10 @@ interface Registered {
   turnApproval: boolean;
   turnApprovalInspect: boolean;
   threadSteer: boolean;
+  teamThreadEnvironment: boolean;
+  teamThreadGeneration: boolean;
+  teamThreadProofs: Set<string>;
+  teamThreadProofExpiresAt: number;
   helloSessions: Set<string>;
   optionReceipt: boolean;
   branchAttempt: boolean;
@@ -549,6 +558,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     workerId: string; socket: WebSocket; attemptId: string; startedAt: number;
     state: 'starting' | 'ready' | 'failed'; reason?: 'runtime' | 'configuration';
     modelResume?: { ref: string; model: string; proven: boolean };
+    teamThreadEnvironmentDigest?: string;
     receiptDispatch?: { deliveryId: string; dispatchAttemptId: string };
     deliveries: Map<string, number>; seen: Uint8Array;
   }>();
@@ -704,6 +714,19 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     const readiness = sessionStartReadiness(sessionId, workerId);
     return readiness.state === 'ready' && readiness.startAttemptId === startAttemptId;
   }
+  function supportsTeamThreadEnvironment(environment: import('@agent-hub/domain').TeamThreadEnvironment, workspaceRoot: string): boolean {
+    const entry = online(environment.workerId);
+    if (!entry?.teamThreadEnvironment || !entry.socket || entry.socket.readyState !== WebSocket.OPEN || !canInvoke(entry.capabilities, 'sessions')
+      || Date.now() >= entry.teamThreadProofExpiresAt || !entry.teamThreadProofs.has(teamThreadEnvironmentDigest(environment, workspaceRoot))) return false;
+    try { return hooks.authorizeTeamThreadEnvironment?.({ environment, workspaceRoot }) === true; } catch { return false; }
+  }
+  function supportsTeamThreadGeneration(sessionId: SessionId, workerId: string, startAttemptId: string, environment: import('@agent-hub/domain').TeamThreadEnvironment, workspaceRoot: string): boolean {
+    const start = starts.get(sessionId);
+    const readiness = sessionStartReadiness(sessionId, workerId);
+    return !!online(workerId)?.teamThreadGeneration && environment.workerId === workerId && readiness.state === 'ready' && readiness.startAttemptId === startAttemptId
+      && start?.teamThreadEnvironmentDigest === teamThreadEnvironmentDigest(environment, workspaceRoot)
+      && supportsTeamThreadEnvironment(environment, workspaceRoot);
+  }
   function supportsTurnModel(sessionId: SessionId, workerId: string, startAttemptId: string): boolean {
     return !!online(workerId)?.turnModel && supportsTurnReceipt(sessionId, workerId, startAttemptId);
   }
@@ -807,6 +830,15 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       const error = forbidden(capabilityDenied(needed as WorkerCapability));
       return { ok: false, error: command.kind === 'prompt' && command.deliveryId ? { ...error, deliveryDeferred: true } : error };
     }
+    if (command.kind === 'start_session' && command.teamThreadEnvironment) {
+      const e = command.teamThreadEnvironment;
+      if (!entry.teamThreadGeneration || !supportsTeamThreadEnvironment(e, command.workspaceRoot) || e.workerId !== workerId || e.agentId !== command.agentId || command.options['model'] !== e.model
+          || !command.startAttemptId || command.resume !== null || command.branch || command.branchAttemptId || command.requireModelResume
+          || command.requireModelResumeCutover || command.tools || command.mcp?.length || command.provider || command.assetIds?.length
+          || (command.assetDigests && Object.keys(command.assetDigests).length) || Object.keys(command.options).some((key) => key !== 'model')
+          || !serverToWorkerSchema.safeParse(command).success)
+        return { ok: false, error: conflict('Team Thread environment is unavailable or unauthorized; command not sent') };
+    }
     if (command.kind === 'start_session' && command.branchAttemptId !== undefined) {
       if (!command.branch || command.resume !== null || !command.branchAttemptId || command.branchAttemptId.length > 128)
         return { ok: false, error: invalid('branchAttemptId requires a valid branch and attempt id') };
@@ -816,6 +848,16 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       const readiness = sessionStartReadiness(command.sessionId as SessionId, workerId);
       if (readiness.state !== 'ready' || readiness.startAttemptId !== command.startAttemptId) {
         return { ok: false, error: { ...conflict('Session start readiness changed before prompt dispatch; command not sent'), deliveryDeferred: true } };
+      }
+    }
+    if ((command.kind === 'prompt' || command.kind === 'approval') && command.expectedTeamThreadEnvironment !== undefined) {
+      const attempt = command.kind === 'prompt' ? command.startAttemptId : command.expectedTurnApproval?.startAttemptId;
+      const start = starts.get(command.sessionId);
+      if (!attempt || !start || start.state !== 'ready' || start.workerId !== workerId || start.socket !== entry.socket || start.attemptId !== attempt
+        || start.teamThreadEnvironmentDigest !== command.expectedTeamThreadEnvironment || Date.now() >= entry.teamThreadProofExpiresAt
+        || !entry.teamThreadGeneration || !entry.teamThreadEnvironment || !entry.teamThreadProofs.has(command.expectedTeamThreadEnvironment)) {
+        const error = conflict('Team Thread generation changed; command not sent');
+        return { ok: false, error: command.kind === 'prompt' ? { ...error, deliveryDeferred: true } : error };
       }
     }
     if (command.kind === 'prompt' && command.dispatchAttemptId !== undefined &&
@@ -1147,6 +1189,15 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     }
     if (command.kind === 'start_session') {
       const entry = online(command.workerId);
+      if (command.teamThreadEnvironment) {
+        const e = command.teamThreadEnvironment;
+        if (!entry?.teamThreadGeneration || !supportsTeamThreadEnvironment(e, command.workspaceRoot) || e.workerId !== command.workerId || e.agentId !== command.agentId || command.options['model'] !== e.model
+          || !command.startAttemptId || command.resume !== null || command.branch || command.branchAttemptId || command.requireModelResume
+          || command.requireModelResumeCutover || command.tools || command.mcp?.length || command.provider || command.assetIds?.length
+          || (command.assetDigests && Object.keys(command.assetDigests).length) || Object.keys(command.options).some((key) => key !== 'model')
+          || !serverToWorkerSchema.safeParse(toWire(command)).success)
+          return { ok: false, error: conflict('Team Thread environment is unavailable or unauthorized; command not sent') };
+      }
       const explicitAttempt = command.startAttemptId;
       if (command.provider?.relayCatalog !== undefined && (command.agentId !== 'opencode' || !supportsOpenCodeRelayCatalog(command.workerId)))
         return { ok: false, error: conflict('Worker cannot accept an attested OpenCode relay catalog; command not sent') };
@@ -1208,7 +1259,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
       const attemptId = entry?.sessionStartReady && entry.durableDelivery ? explicitAttempt ?? randomUUID() : undefined;
       if (attemptId && entry?.socket) {
         managedSessions.add(command.sessionId);
-        starts.set(command.sessionId, { workerId: command.workerId, socket: entry.socket, attemptId, startedAt: now(), state: 'starting', ...(modelResume ? { modelResume } : {}), deliveries: new Map(), seen: new Uint8Array(32_768) });
+        starts.set(command.sessionId, { workerId: command.workerId, socket: entry.socket, attemptId, startedAt: now(), state: 'starting', ...(modelResume ? { modelResume } : {}), ...(command.teamThreadEnvironment ? { teamThreadEnvironmentDigest: teamThreadEnvironmentDigest(command.teamThreadEnvironment, command.workspaceRoot) } : {}), deliveries: new Map(), seen: new Uint8Array(32_768) });
       }
       const sent = sendTo(command.workerId, { ...wire, ...(attemptId ? { startAttemptId: attemptId } : {}) });
       if (sent.ok) placement.set(command.sessionId, command.workerId);
@@ -1222,6 +1273,14 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     if (workerId === undefined) {
       if (command.kind === 'prompt' && command.deliveryId) return { ok: false, error: { ...unavailable('Session placement changed before prompt dispatch; command not sent'), deliveryDeferred: true } };
       return { ok: false, error: unavailable('这条会话此刻没有托管在任何 Worker 上') };
+    }
+    if ((command.kind === 'prompt' || command.kind === 'approval') && command.expectedTeamThreadEnvironment) {
+      const { environment, workspaceRoot } = command.expectedTeamThreadEnvironment;
+      const attempt = command.kind === 'prompt' ? command.startAttemptId : command.expectedTurnApproval?.startAttemptId;
+      if (!attempt || !supportsTeamThreadGeneration(command.sessionId, workerId, attempt, environment, workspaceRoot)) {
+        const error = conflict('Team Thread generation changed; command not sent');
+        return { ok: false, error: command.kind === 'prompt' ? { ...error, deliveryDeferred: true } : error };
+      }
     }
     if (command.kind === 'dispose') {
       optionRequests.delete(command.sessionId);
@@ -1473,6 +1532,13 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
             ('via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId) && canInvoke(verdict.capabilities ?? null,'sessions') &&
             frame.capabilities?.includes(WORKER_CAPABILITY_THREAD_STEER_V1) === true && frame.capabilities.includes(WORKER_CAPABILITY_TURN_RECEIPT_V1) &&
             frame.capabilities.includes(WORKER_CAPABILITY_DURABLE_DELIVERY) && frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
+          teamThreadEnvironment: !!hooks.authorizeTeamThreadEnvironment && frame.origin === 'remote' &&
+            ('via' in verdict && verdict.via === 'credential' && verdict.enrollment?.workerId === frame.workerId) &&
+            canInvoke(verdict.capabilities ?? null, 'sessions') && frame.capabilities?.includes(WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1) === true &&
+            frame.capabilities.includes(WORKER_CAPABILITY_SESSION_START_READY),
+          teamThreadGeneration: frame.capabilities?.includes(WORKER_CAPABILITY_TEAM_THREAD_GENERATION_V1) === true,
+          teamThreadProofs: new Set(),
+          teamThreadProofExpiresAt: 0,
           helloSessions: new Set(frame.sessions),
           optionReceipt: frame.capabilities?.includes(WORKER_CAPABILITY_OPTION_RECEIPT) === true,
           branchAttempt: frame.capabilities?.includes(WORKER_CAPABILITY_BRANCH_ATTEMPT) === true,
@@ -1525,7 +1591,7 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
             kind: 'welcome',
             accepts: [WORKER_CAPABILITY_METRICS, WORKER_CAPABILITY_NATIVE_BRANCH, WORKER_CAPABILITY_SESSION_START_READY,
               ...(entry.developmentBrowser ? [WORKER_CAPABILITY_DEVELOPMENT_BROWSER_V1] : []),
-              ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []), ...(entry.turnModel ? [WORKER_CAPABILITY_TURN_MODEL_V1] : []), ...(entry.turnApproval ? [WORKER_CAPABILITY_TURN_APPROVAL_V1] : []), ...(entry.turnApprovalInspect ? [WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1] : []), ...(entry.threadSteer ? [WORKER_CAPABILITY_THREAD_STEER_V1] : [])],
+              ...(entry.turnReceipts ? [WORKER_CAPABILITY_TURN_RECEIPT_V1] : []), ...(entry.turnModel ? [WORKER_CAPABILITY_TURN_MODEL_V1] : []), ...(entry.turnApproval ? [WORKER_CAPABILITY_TURN_APPROVAL_V1] : []), ...(entry.turnApprovalInspect ? [WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1] : []), ...(entry.threadSteer ? [WORKER_CAPABILITY_THREAD_STEER_V1] : []), ...(entry.teamThreadEnvironment ? [WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1] : [])],
             heartbeat: { intervalMs: policy.intervalMs, missLimit: policy.missLimit, echoMs: policy.echoMs },
             ...(entry.capabilities ? { capabilities: [...entry.capabilities] } : {})
           } satisfies ServerToWorker)
@@ -1568,6 +1634,13 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
 
       if (!entry || entry.socket !== socket || registry.get(entry.workerId) !== entry || socket.readyState !== WebSocket.OPEN) return; // 当前连接以外的帧不算
       entry.lastSeenAt = now();
+
+      if (frame.type === 'team_thread_environments_v1') {
+        if (!entry.teamThreadEnvironment || !canInvoke(entry.capabilities, 'sessions')) return;
+        entry.teamThreadProofs = new Set(frame.digests);
+        entry.teamThreadProofExpiresAt = Date.now() + TEAM_THREAD_PROOF_TTL_MS;
+        return;
+      }
 
       if (frame.type === 'development_browser_v1') {
         if (!entry.developmentBrowser || entry.kicked) return;
@@ -2058,6 +2131,8 @@ export function createServerGateway(hooks: GatewayHooks, options: GatewayOptions
     acceptModelResume,
     sessionStartReadiness,
     supportsTurnReceipt,
+    supportsTeamThreadEnvironment,
+    supportsTeamThreadGeneration,
     supportsTurnModel,
     supportsTurnApproval,
     retrySessionStart(sessionId: SessionId, workerId?: string | null): void {
@@ -2389,6 +2464,7 @@ function toWire(command: WorkerCommand): ServerToWorker {
     case 'start_session':
       return {
         kind: 'start_session',
+        ...(command.teamThreadEnvironment ? { teamThreadEnvironment: command.teamThreadEnvironment } : {}),
         sessionId: command.sessionId,
         taskId: command.taskId,
         agentId: command.agentId,
@@ -2432,6 +2508,7 @@ function toWire(command: WorkerCommand): ServerToWorker {
         ...(command.deliveryId ? { deliveryId: command.deliveryId } : {}),
         ...(command.startAttemptId === undefined ? {} : { startAttemptId: command.startAttemptId }),
         ...(command.dispatchAttemptId === undefined ? {} : { dispatchAttemptId: command.dispatchAttemptId }),
+        ...(command.expectedTeamThreadEnvironment === undefined ? {} : { expectedTeamThreadEnvironment: teamThreadEnvironmentDigest(command.expectedTeamThreadEnvironment.environment, command.expectedTeamThreadEnvironment.workspaceRoot) }),
         ...(command.turnModel === undefined ? {} : { expectedTurnModel: { agentId: command.turnModel.head.selection.agentId, model: command.turnModel.head.selection.model, agentSessionRef: command.turnModel.agentSessionRef } }),
         ...(command.messageOrigin === undefined ? {} : { messageOrigin: command.messageOrigin })
       };
@@ -2440,7 +2517,7 @@ function toWire(command: WorkerCommand): ServerToWorker {
     case 'dispose':
       return { kind: 'dispose', sessionId: command.sessionId };
     case 'approval':
-      return { kind: 'approval', sessionId: command.sessionId, approvalId: command.approvalId, decision: command.decision, ...(command.author ? { author: { ...command.author } } : {}), ...(command.expectedTurnApproval ? { expectedTurnApproval: { ...command.expectedTurnApproval } } : {}) };
+      return { kind: 'approval', sessionId: command.sessionId, approvalId: command.approvalId, decision: command.decision, ...(command.author ? { author: { ...command.author } } : {}), ...(command.expectedTurnApproval ? { expectedTurnApproval: { ...command.expectedTurnApproval } } : {}), ...(command.expectedTeamThreadEnvironment ? { expectedTeamThreadEnvironment: teamThreadEnvironmentDigest(command.expectedTeamThreadEnvironment.environment, command.expectedTeamThreadEnvironment.workspaceRoot) } : {}) };
     case 'compact':
       return { kind: 'compact', sessionId: command.sessionId, ...(command.instructions ? { instructions: command.instructions } : {}) };
     case 'set_option':

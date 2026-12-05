@@ -114,3 +114,21 @@ test('accepted steer projection keeps original binding and turn, with current so
   const forged=await service.events(alice,'t',1,10);assert.ok(forged);assert.deepEqual(forged.events[0]!.event,{kind:'unavailable'});
   revoked=true;assert.equal(await service.events(alice,'t',0,10),null);
 });
+
+test('shared read is a fresh independent grant and canonical account prompt carries author',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'thread-shared-view-'));const store=openSqliteStore(join(dir,'db'));t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
+  await store.users.save(alice.user);const index=createSqliteThreadEvents(store.db);
+  store.db.exec(`INSERT INTO projects(id,name,root_path,created_at,team_id,created_by) VALUES('p','P','/synthetic',1,'team','u'); INSERT INTO human_threads VALUES('t','u','p',1);
+    INSERT INTO sessions(id,agent_id,model,origin_kind,status,last_seq,created_at,updated_at,created_by,origin_project_id) VALUES('s','a','m','root','running',0,1,1,'u','p');
+    INSERT INTO human_thread_bindings VALUES('b','t','s','u','p','w','worker','/tmp','a','m','{}'); INSERT INTO human_thread_turns VALUES('turn','t','b','s','delivery',1);
+    INSERT INTO human_thread_launch_receipts VALUES('u','draft','command',1,'t','b','turn','s','delivery','hash');
+    INSERT INTO journal VALUES('s',1,'prompt','{"kind":"prompt","text":"hello","promptActor":"account","author":{"id":"author","name":"Actual","extra":"secret"}}',1,1);`);
+  const world=inMemoryDeps(),access=createAccessPolicy({users:store.users,settings:store.settings,enrollment:store.enrollment,gateway:world.deps.gateway});
+  let allowed=true,missing=false,canonical=true,canonicalCalls=0,expireCanonical=false;const collaboration={enrolled:()=>true,canonical:()=>canonical&&(!expireCanonical||++canonicalCalls===1),access:()=>missing?null:({canRead:allowed,canSend:false,canManage:false,stewardId:'other',teamId:'team',projectId:'p',audience:'project' as const,archived:false}),promptAuthor:()=>({id:'author',name:'Actual'})};
+  const service=createThreadEventsService({...world.deps,access,projects:store.projects,sessions:store.sessions},store,index,undefined,collaboration);
+  const result=await service.events(alice,'t',0,10);assert.ok(result);assert.deepEqual(result.events[0]!.event.author,{id:'author',name:'Actual'});
+  missing=true;assert.equal(await service.events(alice,'t',0,10),null);missing=false;
+  allowed=false;assert.ok(await service.events(alice,'t',0,10));
+  canonical=false;assert.equal(await service.events(alice,'t',0,10),null);
+  canonical=true;expireCanonical=true;assert.equal(await service.events(alice,'t',0,10),null);assert.ok(canonicalCalls>=2);
+});

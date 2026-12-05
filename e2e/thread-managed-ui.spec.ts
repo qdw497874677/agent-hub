@@ -34,7 +34,7 @@ for (const width of [1280, 390]) {
           return route.fulfill({ response, json: { ...data, humanThread: { threadId: id, projectId: project.id } } });
         });
         let received: Record<string, unknown>[] = [];
-        let phase: 'abort' | 'queue' | 'reject' = 'abort';
+        let phase: 'abort' | 'queue' | 'reject' | 'not-sent' = 'abort';
         let approved = false;
         let approvalLive = true;
         let ambiguous = false;
@@ -61,7 +61,7 @@ for (const width of [1280, 390]) {
           if (url.pathname.includes('/approvals/')) { approvalWrites.push({ url: url.pathname, body: route.request().postDataJSON(), account: route.request().headers()['x-hub-expected-account'] }); if (ambiguous) return route.abort(); return route.fulfill({ status: 202, json: {} }); }
           if (url.pathname.endsWith('/events') && url.searchParams.get('limit') === '1') return route.fulfill({ json: { events: [url.searchParams.get('after') === '4' ? (approvalLive ? otherApproval() : { ...otherApproval(), action: undefined }) : approvalEvent()], nextCursor: 5, hasMore: false } });
           if (url.pathname.endsWith('/events')) return route.fulfill({ json: { events: Number(url.searchParams.get('after')) ? [] : [ { cursor: 1, bindingId: 'binding-a', sessionId: real.thread.sessionId, sourceSeq: 1, at: 1, agentId: 'opencode', model: 'fake/m2', event: { kind: 'text', delta: '来自 A 的历史' } }, { cursor: 2, bindingId: 'binding-a', sessionId: real.thread.sessionId, sourceSeq: 2, at: 2, agentId: 'opencode', model: 'fake/m2', event: { kind: 'text', delta: '，继续' } }, { cursor: 3, bindingId: 'binding-b', sessionId: 'session-b', sourceSeq: 1, at: 3, agentId: 'other', model: 'model-b', event: { kind: 'text', delta: '来自 B 的历史' } }, approvalEvent(), otherApproval(), { cursor: 6, at: 6, event: { kind: 'approval', phase: 'request', title: '已过期审批', expiresAt: Date.now() - 1000 }, action: { ...action, approvalId: 'expired', sourceSeq: 6 } } ], nextCursor: 6, hasMore: false } });
-          if (url.pathname.includes('/receipts/')) return route.fulfill({ json: { receipt: phase === 'queue' ? { threadId: id, turnId: 'turn-2', messageId: received[0].messageId, ordinal: 2, state: 'queued' } : null } });
+          if (url.pathname.includes('/receipts/')) return route.fulfill({ json: { receipt: phase === 'queue' || phase === 'not-sent' ? { threadId: id, turnId: 'turn-2', messageId: received[0].messageId, ordinal: 2, state: phase === 'queue' ? 'queued' : 'not-sent', reason: phase === 'not-sent' ? '作者权限已撤销，未发送' : undefined } : null } });
           if (url.pathname.endsWith('/turns') && route.request().method() === 'POST') {
             const body = route.request().postDataJSON() as Record<string, unknown>; received.push(body);
             if (phase === 'abort') return route.abort();
@@ -115,6 +115,8 @@ for (const width of [1280, 390]) {
         expect(received).toHaveLength(1);
         await expect(page.getByLabel('继续对话')).toBeEnabled();
         await page.getByLabel('继续对话').fill('下一条草稿');
+        phase = 'not-sent';
+        await expect(page.getByText(/消息未发送。作者权限已撤销，未发送/)).toBeVisible({ timeout: 10000 });
         await page.reload();
         await expect(page.getByLabel('继续对话')).toHaveValue('下一条草稿');
         approved = true; phase = 'reject';
@@ -178,7 +180,7 @@ for (const width of [1280, 390]) {
         expect(steerWrites).toHaveLength(2);
         expect(managedHeaders.every(Boolean)).toBe(true);
         forbid = true;
-        await expect(page.getByText('当前账号无法访问此对话。')).toBeVisible({ timeout: 10000 });
+        await expect(page.getByText(/当前账号无法访问此对话。|对话不存在或无权访问。/)).toBeVisible({ timeout: 10000 });
         await expect(page.getByText('来自 A 的历史，继续')).toHaveCount(0);
         forbid = false; await page.reload();
         await expect(page.getByLabel('继续对话')).toHaveValue('不应丢失的草稿');

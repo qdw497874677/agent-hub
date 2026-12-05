@@ -143,7 +143,9 @@ export type SubjectOf = (c: Context) => Subject | null;
 export function installAuth(app: Hono, options: AuthOptions): { principalOf: PrincipalOf; subjectOf: SubjectOf } {
   const { accounts } = options;
   // 守门中间件认出的身份，路由里直接取，不再查一遍库。
-  const principals = new WeakMap<Request, Principal | null>();
+  // Body-size middleware may replace req.raw after checking a streamed body.
+  // The authenticated identity belongs to this request context, not the body wrapper.
+  const principals = new WeakMap<Context, Principal | null>();
   const backoff = createLoginBackoff(accounts.now);
   const limiter = createRateLimiter({ max: options.loginRateMax ?? 30, windowMs: 15 * 60 * 1000, now: accounts.now });
   const mailLimiter = createRateLimiter({ max: options.mailRateMax ?? 5, windowMs: 60 * 60 * 1000, now: accounts.now });
@@ -189,7 +191,7 @@ export function installAuth(app: Hono, options: AuthOptions): { principalOf: Pri
   const csrfFailed = (c: Context) => c.json({ error: { code: 'forbidden', message: 'CSRF 校验失败，刷新页面再试' } }, 403);
   /** /api/auth/* 是开放前缀，要身份的那几个路由自己查身份和 CSRF。 */
   const signedIn = (c: Context): Principal | Response => {
-    const principal = principals.get(c.req.raw) ?? null;
+    const principal = principals.get(c) ?? null;
     if (!principal) return unauthorized(c);
     if (c.req.method !== 'GET' && !csrfOk(c)) return csrfFailed(c);
     return principal;
@@ -208,7 +210,7 @@ export function installAuth(app: Hono, options: AuthOptions): { principalOf: Pri
   app.use('/api/*', async (c, next) => {
     const path = c.req.path;
     const principal = await withAccess(options.access, await authenticate(accounts, readLoginCookie(c)), accounts.now());
-    principals.set(c.req.raw, principal);
+    principals.set(c, principal);
     if (OPEN.some((open) => (open.endsWith('/') ? path.startsWith(open) : path === open))) return next();
 
     if (principal) {
@@ -224,7 +226,7 @@ export function installAuth(app: Hono, options: AuthOptions): { principalOf: Pri
   });
 
   app.get('/api/auth/state', async (c) => {
-    const principal = principals.get(c.req.raw) ?? null;
+    const principal = principals.get(c) ?? null;
     const state: AuthState = {
       user: principal ? toDto(principal.user) : null,
       // 还没有主人时总能注册（认领第一个账号），否则看开关。
@@ -280,7 +282,7 @@ export function installAuth(app: Hono, options: AuthOptions): { principalOf: Pri
   });
 
   app.post('/api/auth/logout', async (c) => {
-    const principal = principals.get(c.req.raw) ?? null;
+    const principal = principals.get(c) ?? null;
     if (principal) {
       await logout(accounts, principal);
       await securityEvent(accounts, principal.user, 'auth.logout', principal.user.email, '', client(c).ip);
@@ -398,7 +400,7 @@ export function installAuth(app: Hono, options: AuthOptions): { principalOf: Pri
     return c.json({ ok: true });
   });
 
-  const principalOf: PrincipalOf = (c) => principals.get(c.req.raw) ?? null;
+  const principalOf: PrincipalOf = (c) => principals.get(c) ?? null;
   const subjectOf: SubjectOf = (c) => principalOf(c);
   return { principalOf, subjectOf };
 }

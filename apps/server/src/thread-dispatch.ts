@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { asProjectId, asSessionId, authorizeProject, authorizeSession, authorizeWorker, buildAgentHandoffHistory, conflict, err, forbidden, invalid, ok, optionValues, parseHubModel, prepareDerivedSession, type AgentDescriptor, type AgentHandoffDeliveryEvidence, type DomainError, type JournalEntry, type Principal, type ProviderProtocol, type Result } from '@agent-hub/domain';
+import { asProjectId, asSessionId, authorizeProject, authorizeSession, authorizeWorker, buildAgentHandoffHistory, conflict, err, forbidden, invalid, ok, optionValues, parseHubModel, prepareDerivedSession, prepareTeamThreadBinding, type AgentDescriptor, type AgentHandoffDeliveryEvidence, type DomainError, type JournalEntry, type Principal, type ProviderProtocol, type Result } from '@agent-hub/domain';
 import type { ManagedThreadDispatch, ManagedThreadHead, SqliteStore } from '@agent-hub/storage-sqlite';
 import { loadActor } from './role-session.ts';
 import type { ThreadLaunchService } from './thread-launch.ts';
@@ -16,28 +16,53 @@ export type ThreadDispatchAdapters={
   actualPayloadText?(sessionId:string,deliveryId:string):Promise<string|null>;
   /** Project-scoped, caller-visible Hub model IDs; omitted means no extra Hub catalog. */
   hubModels?(actor:Principal,projectId:string):Promise<readonly string[]>;
+  collaboration?: {
+    enrolled(threadId:string):boolean;
+    canonical(threadId:string):boolean;
+    access(accountId:string,threadId:string):{canRead:boolean;canSend:boolean;canManage:boolean;stewardId:string;teamId:string;archived:boolean}|null;
+    teamEnvironment(binding:Binding,agentId:string,model:string):boolean;
+  };
 };
 export type ManagedTurnInput={messageId:string;text:string;selection:{agentId:string;model:string};disclosure:'only-this'|'with-history';usePreviousConsent?:true;attachmentIds?:string[]};
 const id=(x:string)=>/^[a-zA-Z0-9_.:-]{1,128}$/.test(x);
 const denied=()=>forbidden('无权访问此线程');
 const changed=()=>conflict('线程或授权已变化，请重试');
-const receipt=(h:ManagedThreadHead)=>({threadId:h.threadId,turnId:h.turnId,messageId:h.messageId,ordinal:h.ordinal,state:h.state,...(h.state==='granted'&&h.bindingId&&h.sessionId&&h.seq!==null?{bindingId:h.bindingId,sessionId:h.sessionId,deliveryId:h.deliveryId,seq:h.seq}:{})});
+const receipt=(h:ManagedThreadHead)=>({threadId:h.threadId,turnId:h.turnId,messageId:h.messageId,ordinal:h.ordinal,state:h.state,...(h.state==='not-sent'?{reason:'作者权限或团队执行环境已撤销，未发送'}:{}),...(h.state==='granted'&&h.bindingId&&h.sessionId&&h.seq!==null?{bindingId:h.bindingId,sessionId:h.sessionId,deliveryId:h.deliveryId,seq:h.seq}:{})});
 
 export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'users'|'access'|'threadLaunch'>,launch:ThreadLaunchService,records:ManagedThreadDispatch,adapters:ThreadDispatchAdapters) {
   const version=()=>store.threadLaunch.version();
   const expiry=(actor:Principal)=>Math.min(Infinity,...(actor.grants??[]).map(g=>g.expiresAt??Infinity));
   const fence=(v:string,actor:Principal)=>()=>version()===v && deps.now()<expiry(actor);
+  const access=(accountId:string,threadId:string)=>adapters.collaboration?.access(accountId,threadId)??null;
+  const enrolled=(threadId:string)=>adapters.collaboration?.enrolled(threadId)===true;
+  const teamFence=(v:string,a:Principal,b:Binding,agentId:string,model:string,teamId:string)=>()=>{const c=access(a.user.id,b.threadId);return fence(v,a)()&&!!c&&!c.archived&&c.canRead&&c.canSend&&c.teamId===teamId&&adapters.collaboration?.teamEnvironment(b,agentId,model)===true;};
   async function actor(userId:string) { return loadActor(store.users,store.access,userId,'thread-dispatch'); }
   async function readable(principal:Principal|null,threadId:string) {
     if(!principal||principal.via||!deps.access||!records.managed(threadId)) return err(denied());
     const v=version(), a=await actor(principal.user.id), b=records.activeBinding(threadId), original=records.originalBinding(threadId);
     if(!a||!b||!original) return err(denied());
+    const session=await deps.sessions.byId(asSessionId(b.sessionId));
+    if(!session||session.originProjectId!==b.projectId) return err(denied());
+    const team=access(a.user.id,threadId);
+    if(enrolled(threadId)&&!team)return err(denied());
+    if(team) {
+      if(!adapters.collaboration?.canonical(threadId))return err(denied());
+      if(!team.canRead) {
+        const project=await authorizeProject(deps.access,a,await deps.projects.byId(asProjectId(b.projectId)),'session.read');
+        if(!project.ok || !(await authorizeSession(deps.access,a,project.value,session,'session.read')).ok)return err(denied());
+        if(!fence(v,a)()||!adapters.collaboration.canonical(threadId))return err(changed());
+        return ok({actor:a,binding:b,original,session,project:project.value,version:v,team});
+      }
+      const project=await deps.projects.byId(asProjectId(b.projectId)); if(!project)return err(denied());
+      if(!fence(v,a)()||!access(a.user.id,threadId)?.canRead||!adapters.collaboration.canonical(threadId))return err(changed());
+      return ok({actor:a,binding:b,original,session,project,version:v,team});
+    }
+    if(records.isTeamBinding(b.sessionId)) return err(denied());
     const project=await authorizeProject(deps.access,a,await deps.projects.byId(asProjectId(b.projectId)),'session.read');
     if(!project.ok) return project;
-    const session=await deps.sessions.byId(asSessionId(b.sessionId));
-    if(!session||session.originProjectId!==b.projectId||!(await authorizeSession(deps.access,a,project.value,session,'session.read')).ok) return err(denied());
+    if(!(await authorizeSession(deps.access,a,project.value,session,'session.read')).ok) return err(denied());
     if(!fence(v,a)()) return err(changed());
-    return ok({actor:a,binding:b,original,session,project:project.value,version:v});
+    return ok({actor:a,binding:b,original,session,project:project.value,version:v,team:null});
   }
   async function sourceAllowed(a:Principal,b:Binding) {
     const project=await deps.projects.byId(asProjectId(b.projectId)), s=await deps.sessions.byId(asSessionId(b.sessionId));
@@ -45,7 +70,7 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
     return s;
   }
   function policy(b:Binding,agentId:string,model:string) { return adapters.historyPolicy({projectId:b.projectId,workerId:b.workerId,sourceAgentId:b.agentId,sourceModel:b.model,targetAgentId:agentId,targetModel:model}); }
-  function consent(b:Binding,agentId:string,model:string,cursor:number,policyId:string) { return {accountId:b.accountId,threadId:b.threadId,projectId:b.projectId,workerId:b.workerId,sourceAgentId:b.agentId,sourceModel:b.model,targetAgentId:agentId,targetModel:model,policyId,recipientScope:'exact-source-cursor',sourceBindingId:b.bindingId,sourceCursor:cursor}; }
+  function consent(b:Binding,agentId:string,model:string,cursor:number,policyId:string,accountId=b.accountId) { return {accountId,threadId:b.threadId,projectId:b.projectId,workerId:b.workerId,sourceAgentId:b.agentId,sourceModel:b.model,targetAgentId:agentId,targetModel:model,policyId,recipientScope:'exact-source-cursor',sourceBindingId:b.bindingId,sourceCursor:cursor}; }
   async function offering(b:Binding,agentId:string,model:string) {
     const all=await adapters.readyDescriptors(b.workerId), matches=all?.filter(d=>d.id===agentId&&(d.models.includes(model)||!!parseHubModel(model))&&d.capabilities?.prompt?.state==='available')??[];
     if(matches.length!==1) return false;
@@ -63,25 +88,26 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
     return placed;
   }
   async function history(a:Principal,b:Binding,agentId:string,model:string,cursor:number,text:string,policyId:string|null) {
-    if(!policyId||policy(b,agentId,model)!==policyId||!await sourceAllowed(a,b)) return null;
+    const team=access(a.user.id,b.threadId);
+    if(!policyId||policy(b,agentId,model)!==policyId||!(team?team.canRead&&team.canSend&&!team.archived&&adapters.collaboration?.teamEnvironment(b,agentId,model):await sourceAllowed(a,b))) return null;
     const window=await adapters.targetWindow(b.workerId,agentId,model); if(window===null) return null;
     try { const data=await adapters.history(b.sessionId,cursor); const result=buildAgentHandoffHistory({sourceSessionId:b.sessionId,cursor,entries:data.entries,deliveries:data.deliveries,windowTokens:window,currentText:text}); return result.text?result.deliveryText:null; } catch { return null; }
   }
-  let running=false;
+  let running=false, cursor='';
   return {
     managed:(threadId:string)=>records.managed(threadId),
     async get(principal:Principal|null,threadId:string) {
       if(!id(threadId)) return err(invalid('线程 ID 不合法'));
       const r=await readable(principal,threadId); if(!r.ok) return r;
-      const b=r.value.binding, check=r.value.actor.user.id===b.accountId?await launch.check(b):null;
+      const b=r.value.binding, check=!r.value.team&&r.value.actor.user.id===b.accountId?await launch.check(b):null;
       if(!fence(r.value.version,r.value.actor)()) return err(changed());
-      return ok({thread:{threadId:b.threadId,projectId:b.projectId,sessionId:b.sessionId,bindingId:b.bindingId,agentId:b.agentId,model:b.model,canSend:!!check?.ok&&check.value(),managed:true as const}});
+      return ok({thread:{threadId:b.threadId,projectId:b.projectId,sessionId:b.sessionId,bindingId:b.bindingId,agentId:b.agentId,model:b.model,canSend:r.value.team?!!(r.value.team.canSend&&!r.value.team.archived&&adapters.collaboration?.teamEnvironment(r.value.original,b.agentId,b.model)):!!check?.ok&&check.value(),managed:true as const,...(r.value.team?{collaborative:true as const}:{})}});
     },
     async choices(principal:Principal|null,threadId:string) {
       const r=await readable(principal,threadId); if(!r.ok) return r;
       const {actor:a,binding:b,session,version:v}=r.value, descriptors=await adapters.readyDescriptors(b.workerId)??[];
-      if(a.user.id!==b.accountId) return err(denied());
-      if(!(await authorizeWorker(deps.access,a,b.workerId)).ok) return err(denied());
+      if(r.value.team ? !r.value.team.canSend||r.value.team.archived : a.user.id!==b.accountId) return err(denied());
+      if(!r.value.team&&!(await authorizeWorker(deps.access,a,b.workerId)).ok) return err(denied());
       const worker=(await deps.gateway.status()).find(w=>w.workerId===b.workerId&&w.state==='online');
       const hub=await adapters.hubModels?.(a,b.projectId)??[];
       const choices:{agentId:string;model:string;label:string;historyAvailable:boolean;historyApproved?:boolean}[]=[];
@@ -103,6 +129,7 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
           const model=next.value; if(entry.seen.has(model)) continue; entry.seen.add(model);
           if(!model.trim()||model.length>512) continue;
           const hubModel=!!parseHubModel(model);
+          if(r.value.team&&(hubModel||!adapters.collaboration?.teamEnvironment(r.value.original,entry.d.id,model)))continue;
           if(hubModel) {
             if(!providerChecks.has(model)) { const checked=await adapters.checkProvider(a,b.projectId,model); providerChecks.set(model,checked.ok?checked.value:null); }
             const protocol=providerChecks.get(model);
@@ -126,7 +153,7 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
             }
             if(!projections.has(window)) {truncated=true; continue;}
             c.historyAvailable=projections.get(window)===true;
-            if(c.historyAvailable&&records.allowsHistory(consent(b,c.agentId,c.model,session.lastSeq,p))) c.historyApproved=true;
+            if(c.historyAvailable&&records.allowsHistory(consent(b,c.agentId,c.model,session.lastSeq,p,a.user.id))) c.historyApproved=true;
           }
         } catch { /* fail closed */ }
       }
@@ -136,7 +163,7 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
     async receipt(principal:Principal|null,threadId:string,messageId:string) {
       if(!id(threadId)||!id(messageId)) return err(invalid('ID 不合法'));
       const r=await readable(principal,threadId); if(!r.ok) return r;
-      if(r.value.actor.user.id!==r.value.binding.accountId) return err(denied());
+      if(r.value.team ? !r.value.team.canRead : r.value.actor.user.id!==r.value.binding.accountId) return err(denied());
       const h=records.lookup(r.value.actor.user.id,threadId,messageId);
       return ok({receipt:h?receipt(h):null});
     },
@@ -144,41 +171,55 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
       if(!id(threadId)||!id(input.messageId)||!input.text?.trim()||input.text.length>32000||!input.selection||!id(input.selection.agentId)||!input.selection.model?.trim()||input.selection.model.length>512||!['only-this','with-history'].includes(input.disclosure)||input.attachmentIds?.length||(input.usePreviousConsent&&input.disclosure!=='with-history')) return err(invalid('消息参数不合法或暂不支持附件'));
       const r=await readable(principal,threadId); if(!r.ok) return r;
       const {actor:a,binding:b,session,version:v}=r.value, {agentId,model}=input.selection;
-      if(a.user.id!==b.accountId) return err(denied());
+      const team=r.value.team, tf=team?teamFence(v,a,r.value.original,agentId,model,team.teamId):null;
+      if(team?!tf!():a.user.id!==b.accountId) return err(denied());
       const prior=records.lookup(a.user.id,threadId,input.messageId);
-      if(prior) return !fence(v,a)()?err(changed()):prior.text===input.text&&prior.agentId===agentId&&prior.model===model&&prior.disclosure.mode===input.disclosure?ok({receipt:receipt(prior)}):err(conflict('消息 ID 已用于不同内容'));
-      const source=(input.disclosure==='with-history'||b.agentId!==agentId||b.model!==model)?await sourceAllowed(a,b):session; if(!source) return err(denied());
-      const place=await target(a,b,agentId,model); if(!place.ok) return place;
+      if(prior) return !(tf??fence(v,a))()?err(changed()):prior.text===input.text&&prior.agentId===agentId&&prior.model===model&&prior.disclosure.mode===input.disclosure?ok({receipt:receipt(prior)}):err(conflict('消息 ID 已用于不同内容'));
+      const source=team?session:(input.disclosure==='with-history'||b.agentId!==agentId||b.model!==model)?await sourceAllowed(a,b):session; if(!source) return err(denied());
+      const place=team?await launch.teamPlacement(r.value.original,agentId,model,team.teamId):await target(a,b,agentId,model); if(!place.ok) return place;
+      if(team&&!await offering(b,agentId,model))return err(denied());
       const window=await adapters.targetWindow(b.workerId,agentId,model);
       if(Buffer.byteLength(input.text)>65536) return err(conflict('消息超过字节上限'));
       try { if(window!==null) buildAgentHandoffHistory({sourceSessionId:b.sessionId,cursor:session.lastSeq,entries:[],deliveries:[],windowTokens:window,currentText:input.text}); } catch { return err(conflict('消息超出目标模型窗口')); }
       let sendSession=source;
-      if(b.agentId!==agentId||b.model!==model) {
+      if(!team&&(b.agentId!==agentId||b.model!==model)) {
         const plan=await prepareDerivedSession(deps,{projectId:b.projectId,workspaceId:b.workspaceId,workerId:b.workerId,agentId,model,options:{},actor:a,...(place.value.protocol?{hubProtocol:place.value.protocol}:{})});
         if(!plan.ok) return plan;
         sendSession=plan.value.session;
         if(sendSession.taskId!==null||sendSession.workerId!==b.workerId||sendSession.workspaceId!==b.workspaceId||sendSession.agentId!==agentId||sendSession.model!==model||Object.keys(sendSession.options).length) return err(changed());
       }
-      const sendAllowed=await authorizeSession(deps.access,a,place.value.project,sendSession,'session.prompt');
-      if(!sendAllowed.ok) return sendAllowed;
+      if(!team) {const sendAllowed=await authorizeSession(deps.access,a,place.value.project,sendSession,'session.prompt'); if(!sendAllowed.ok) return sendAllowed;}
       let policyId:string|null=null, historyHash:string|null=null;
       if(input.disclosure==='with-history') {
         policyId=policy(b,agentId,model);
         const projection=await history(a,b,agentId,model,session.lastSeq,input.text,policyId);
         if(!projection) return err(conflict('历史不可用，请明确选择不带历史继续'));
         historyHash=createHash('sha256').update(projection,'utf8').digest('hex');
-        if(input.usePreviousConsent&&(!policyId||!records.allowsHistory(consent(b,agentId,model,session.lastSeq,policyId)))) return err(conflict('历史授权已变化，请重新确认'));
+        if(input.usePreviousConsent&&(!policyId||!records.allowsHistory(consent(b,agentId,model,session.lastSeq,policyId,a.user.id)))) return err(conflict('历史授权已变化，请重新确认'));
       }
       const disclosure={mode:input.disclosure,sourceSessionId:input.disclosure==='with-history'?b.sessionId:null,sourceBindingId:input.disclosure==='with-history'?b.bindingId:null,sourceCursor:input.disclosure==='with-history'?session.lastSeq:null,policyId,historyHash,recipientScope:'exact-source-cursor'};
-      const result=records.submit({accountId:a.user.id,threadId,projectId:b.projectId,messageId:input.messageId,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,text:input.text,agentId,model,disclosure,explicitHistoryConsent:input.disclosure==='with-history'&&!input.usePreviousConsent},fence(v,a));
+      const result=records.submit({accountId:a.user.id,threadId,projectId:b.projectId,messageId:input.messageId,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,text:input.text,agentId,model,disclosure,explicitHistoryConsent:input.disclosure==='with-history'&&!input.usePreviousConsent},tf??fence(v,a));
       if(result.kind==='accepted'||result.kind==='replay') return ok({receipt:receipt(result.head)});
       return err(changed());
     },
     async check(binding:Binding,deliveryId:string) {
       if(!records.allows(binding.sessionId,deliveryId)) return err(denied());
+      const head=records.byDelivery(binding.sessionId,deliveryId);
+      if(head&&records.isTeamBinding(binding.sessionId)) {
+        const v=version(),a=await actor(head.accountId),team=access(head.accountId,binding.threadId);
+        if(!a||!team)return err(denied());
+        const tf=teamFence(v,a,binding,head.agentId,head.model,team.teamId),session=await deps.sessions.byId(asSessionId(binding.sessionId));
+        if(!tf()||!session||!launch.validReport(binding,session)||!(await launch.teamPlacement(binding,head.agentId,head.model,team.teamId)).ok||!await offering(binding,head.agentId,head.model))return err(denied());
+        if(head.disclosure.mode==='with-history') {
+          const d=head.disclosure,source=d.sourceSessionId&&store.threadLaunch.bySession(d.sourceSessionId);
+          if(!source||source.threadId!==binding.threadId||source.bindingId!==d.sourceBindingId||d.sourceCursor===null)return err(denied());
+          const text=await history(a,source,head.agentId,head.model,d.sourceCursor,head.text,d.policyId), delivered=await adapters.actualPayloadText?.(binding.sessionId,deliveryId);
+          if(!text||createHash('sha256').update(text,'utf8').digest('hex')!==d.historyHash||delivered!==text)return err(denied());
+        }
+        return tf()?ok(()=>tf()&&records.allows(binding.sessionId,deliveryId)):err(changed());
+      }
       const checked=await launch.check(binding,deliveryId); if(!checked.ok) return checked;
       if(!await offering(binding,binding.agentId,binding.model)) return err(denied());
-      const head=records.byDelivery(binding.sessionId,deliveryId);
       if(head?.disclosure.mode==='with-history') {
         const d=head.disclosure, source=d.sourceSessionId&&store.threadLaunch.bySession(d.sourceSessionId), a=await actor(head.accountId);
         if(!a||!source||source.threadId!==binding.threadId||source.bindingId!==d.sourceBindingId||d.sourceCursor===null) return err(denied());
@@ -189,12 +230,29 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
     },
     async reconcile() {
       if(running) return; running=true;
-      try { for(const threadId of records.candidates(100)) {
-        const head=records.head(threadId), b=records.activeBinding(threadId), original=records.originalBinding(threadId); if(!head||!b||!original) continue;
-        const v=version(), a=await actor(head.accountId); if(!a) continue;
+      try { const batch=records.candidates(100,cursor); cursor=batch.length===100?batch[batch.length-1]!:''; for(const threadId of batch) {
+        const b=records.activeBinding(threadId), original=records.originalBinding(threadId); if(!b||!original)continue;
+        const granted=records.granted(threadId);
+        if(granted&&granted.sessionId&&records.isTeamBinding(granted.sessionId)&&enrolled(threadId)) {
+          const v=version(),a=await actor(granted.accountId),c=access(granted.accountId,threadId);
+          const revoked=!a||!c?.canRead||!c.canSend||c.archived||!adapters.collaboration?.teamEnvironment(original,granted.agentId,granted.model);
+          if(revoked) records.cancelUnsent(threadId,granted.ordinal,deps.now(),()=>{const current=access(granted.accountId,threadId);return version()===v&&enrolled(threadId)&&(!a||!current?.canRead||!current.canSend||current.archived||!adapters.collaboration?.teamEnvironment(original,granted.agentId,granted.model));});
+        }
+        const head=records.head(threadId); if(!head)continue;
+        const v=version(), a=await actor(head.accountId), team=access(head.accountId,threadId);
+        if(enrolled(threadId)&&(!a||!team||team.archived||!team.canRead||!team.canSend)) {
+          records.notSent(threadId,head.ordinal,()=>{const c=access(head.accountId,threadId);return version()===v&&enrolled(threadId)&&(!c?.canRead||!c.canSend||c.archived||!a);});
+          continue;
+        }
+        if(!a) continue;
+        const tf=team?teamFence(v,a,original,head.agentId,head.model,team.teamId):null;
+        if(team&&!tf!()) {
+          if(!adapters.collaboration?.teamEnvironment(original,head.agentId,head.model)) records.notSent(threadId,head.ordinal,()=>version()===v&&!adapters.collaboration?.teamEnvironment(original,head.agentId,head.model));
+          continue;
+        }
         const current=await deps.sessions.byId(asSessionId(b.sessionId));
-        const source=(head.disclosure.mode==='with-history'||b.agentId!==head.agentId||b.model!==head.model)?await sourceAllowed(a,b):current; if(!source) continue;
-        const place=await target(a,original,head.agentId,head.model); if(!place.ok) continue;
+        const source=team?current:(head.disclosure.mode==='with-history'||b.agentId!==head.agentId||b.model!==head.model)?await sourceAllowed(a,b):current; if(!source) continue;
+        const place=team?await launch.teamPlacement(original,head.agentId,head.model,team.teamId):await target(a,original,head.agentId,head.model); if(!place.ok||team&&!await offering(original,head.agentId,head.model)) continue;
         let decoratedText=head.text;
         if(head.disclosure.mode==='with-history') {
           const d=head.disclosure, src=d.sourceSessionId&&store.threadLaunch.bySession(d.sourceSessionId);
@@ -205,20 +263,20 @@ export function createThreadDispatchService(deps:Inputs,store:Pick<SqliteStore,'
           try { if(window!==null) buildAgentHandoffHistory({sourceSessionId:b.sessionId,cursor:source.lastSeq,entries:[],deliveries:[],windowTokens:window,currentText:head.text}); } catch {continue;}
         }
         let dest:Binding|undefined;
-        if(b.agentId===head.agentId&&b.model===head.model) dest=b;
+        if(b.agentId===head.agentId&&b.model===head.model&&(!team||records.isTeamBinding(b.sessionId))) dest=b;
         let candidate;
         if(!dest) {
-          const prepared=await prepareDerivedSession(deps,{projectId:original.projectId,workspaceId:original.workspaceId,workerId:original.workerId,agentId:head.agentId,model:head.model,options:{},actor:a,...(place.value.protocol?{hubProtocol:place.value.protocol}:{})});
+          const prepared=team?await prepareTeamThreadBinding(deps,{actor:a,teamId:team.teamId,projectId:original.projectId,workspaceId:original.workspaceId,workerId:original.workerId,root:original.root,agentId:head.agentId,model:head.model,stillAuthorized:tf!}):await prepareDerivedSession(deps,{projectId:original.projectId,workspaceId:original.workspaceId,workerId:original.workerId,agentId:head.agentId,model:head.model,options:{},actor:a,...(place.value.protocol?{hubProtocol:place.value.protocol}:{})});
           if(!prepared.ok) continue;
-          candidate=prepared.value.session;
+          candidate='session' in prepared.value?prepared.value.session:prepared.value;
           if(candidate.taskId!==null||candidate.workerId!==original.workerId||candidate.workspaceId!==original.workspaceId||candidate.agentId!==head.agentId||candidate.model!==head.model||Object.keys(candidate.options).length) continue;
           dest={...original,bindingId:`binding_${randomUUID()}`,sessionId:candidate.id,agentId:head.agentId,model:head.model,options:{}};
         }
         const targetSession=candidate??await deps.sessions.byId(asSessionId(dest.sessionId));
-        if(!targetSession||!(await authorizeSession(deps.access,a,place.value.project,targetSession,'session.prompt')).ok) continue;
-        if(!fence(v,a)()) continue;
+        if(!targetSession||!team&&!(await authorizeSession(deps.access,a,place.value.project,targetSession,'session.prompt')).ok) continue;
+        if(!(tf??fence(v,a))()) continue;
         const event={kind:'prompt' as const,text:head.text,promptActor:'account' as const,clientMessageId:head.messageId,author:{id:a.user.id,name:a.user.displayName}};
-        const promoted=records.promote({threadId,ordinal:head.ordinal,binding:dest,...(candidate?{candidate}:{}),event,decoratedText,now:deps.now(),fence:fence(v,a)});
+        const promoted=records.promote({threadId,ordinal:head.ordinal,binding:dest,...(candidate?{candidate}:{}),event,decoratedText,now:deps.now(),fence:tf??fence(v,a),team:!!team});
         if(promoted.kind==='promoted'&&promoted.head.seq!==null) {
           const updated=await deps.sessions.byId(asSessionId(dest.sessionId));
           if(updated) deps.stream.publish({sessionId:asSessionId(dest.sessionId),seq:promoted.head.seq,event,status:updated.status});

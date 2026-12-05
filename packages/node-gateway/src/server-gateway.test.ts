@@ -20,6 +20,8 @@ import type { ProjectGitBundleImportInput, ProjectGitBundleImporter } from './pr
 import type { RuntimeJob } from '@agent-hub/domain';
 import { RpcFailure, WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1, WORKER_CAPABILITY_MODEL_RESUME_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V1, WORKER_CAPABILITY_MODEL_REVERIFY_V2, WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1, managedRuntimeAssetInstall, managedRuntimeAssetStatus } from '@agent-hub/contract';
 import { WORKER_CAPABILITY_OPENCODE_RELAY_CATALOG_V1 } from '@agent-hub/contract';
+import { WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1, WORKER_CAPABILITY_TEAM_THREAD_GENERATION_V1 } from '@agent-hub/contract';
+import { teamThreadEnvironmentDigest } from './team-thread-environment.ts';
 
 test('OpenCode relay catalog requires negotiation on the current attested socket', async () => {
   const h = await harness({ gateway: { echoMs: 0 } });
@@ -45,6 +47,110 @@ test('OpenCode relay catalog requires negotiation on the current attested socket
     assert.equal(g.supportsOpenCodeRelayCatalog!('current'), false);
     assert.equal((await g.dispatch({ ...start, startAttemptId: 'b' })).ok, false);
   } finally { await h.stop(old, current, ...(replacement ? [replacement] : [])); }
+});
+
+test('team environment requires independently authorized tuple and enrolled capable current worker', async () => {
+  let authorized = false;
+  const h = await harness({ gateway: { echoMs: 0 }, authorizeTeamThreadEnvironment: ({environment, workspaceRoot}) => authorized && environment.teamId === 't' && workspaceRoot === '/volume',
+    onTurnReceipt: async () => true, onTurnReceiptRefused: async () => true,
+    authenticate: async ({workerId}) => workerId === 'shared' ? {ok:true, via:'shared'} : {ok:true, via:'credential', enrollment:{workerId,enrolledBy:'test',createdAt:1}} });
+  const caps = [WORKER_CAPABILITY_SESSION_START_READY, WORKER_CAPABILITY_DURABLE_DELIVERY, WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1, WORKER_CAPABILITY_TEAM_THREAD_GENERATION_V1, 'turn_receipt_v1', 'turn_approval_v1'];
+  const good = await h.connect('good', {capabilities:caps});
+  const old = await h.connect('old', {capabilities:[WORKER_CAPABILITY_SESSION_START_READY]});
+  const shared = await h.connect('shared', {capabilities:caps});
+  const environment = {teamId:'t',projectId:'p',workspaceId:'ws',workerId:'good',agentId:'echo',model:'m',imageId:`sha256:${'a'.repeat(64)}`,volumeName:'vol'};
+  const start = {kind:'start_session' as const, sessionId:asSessionId('team'),workerId:'good',taskId:null,agentId:'echo',workspaceRoot:'/volume',origin:{kind:'derive' as const},resume:null,options:{model:'m'},startAttemptId:'start',teamThreadEnvironment:environment};
+  let replacement: Wire | undefined;
+  try {
+    assert.equal((await h.gateway.gateway.dispatch(start)).ok,false);
+    authorized = true;
+    assert.equal(h.gateway.gateway.supportsTeamThreadEnvironment!(environment, '/volume'), false);
+    good.ws.send(JSON.stringify({type:'team_thread_environments_v1',digests:[teamThreadEnvironmentDigest(environment,'/volume')]}));
+    await until(() => h.gateway.gateway.supportsTeamThreadEnvironment!(environment, '/volume'));
+    for (const workerId of ['old','shared']) assert.equal((await h.gateway.gateway.dispatch({...start,workerId,teamThreadEnvironment:{...environment,workerId}})).ok,false);
+    assert.equal((await h.gateway.gateway.dispatch({...start,workspaceRoot:'/other'})).ok,false);
+    assert.equal((await h.gateway.gateway.dispatch({...start,options:{model:'other'}})).ok,false);
+    assert.equal((await h.gateway.gateway.dispatch(start)).ok,true);
+    await until(() => good.frames.some(f => f.kind === 'start_session'));
+    const frame = good.frames.find(f => f.kind === 'start_session');
+    assert.ok(frame && frame.kind === 'start_session');
+    assert.deepEqual(frame.teamThreadEnvironment, environment);
+    const g = h.gateway.gateway;
+    const team = {environment, workspaceRoot:'/volume'};
+    assert.equal(g.supportsTeamThreadGeneration!(start.sessionId,'good','start',environment,'/volume'),false);
+    good.ws.send(JSON.stringify({type:'session_start_result',sessionId:start.sessionId,startAttemptId:'start',state:'ready'}));
+    await until(() => g.supportsTeamThreadGeneration!(start.sessionId,'good','start',environment,'/volume'));
+    assert.equal(g.supportsTeamThreadGeneration!(start.sessionId,'good','wrong',environment,'/volume'),false);
+    assert.equal(g.supportsTeamThreadGeneration!(start.sessionId,'good','start',{...environment,model:'other'},'/volume'),false);
+    assert.equal(g.supportsTeamThreadGeneration!(start.sessionId,'good','start',environment,'/other'),false);
+    const prompt = {kind:'prompt' as const,sessionId:start.sessionId,text:'hello',parts:[],deliveryId:'delivery',startAttemptId:'start',expectedTeamThreadEnvironment:team};
+    assert.equal((await g.dispatch({...prompt,expectedTeamThreadEnvironment:{...team,workspaceRoot:'/other'}})).ok,false);
+    assert.equal((await g.dispatch(prompt)).ok,true);
+    await until(() => good.frames.some(f => f.kind === 'prompt'));
+    const sentPrompt = good.frames.find(f => f.kind === 'prompt');
+    assert.ok(sentPrompt && sentPrompt.kind === 'prompt');
+    assert.equal(sentPrompt.expectedTeamThreadEnvironment,teamThreadEnvironmentDigest(environment,'/volume'));
+    assert.equal(JSON.stringify(sentPrompt).includes('/volume'),false);
+    const approval = {kind:'approval' as const,sessionId:start.sessionId,approvalId:'approval',decision:'allow' as const,expectedTurnApproval:{startAttemptId:'start',dispatchAttemptId:'dispatch',deliveryId:'delivery'},expectedTeamThreadEnvironment:team};
+    assert.equal((await g.dispatch({...approval,expectedTeamThreadEnvironment:{...team,workspaceRoot:'/other'}})).ok,false);
+    assert.equal((await g.dispatch(approval)).ok,true);
+    await until(() => good.frames.some(f => f.kind === 'approval'));
+    const sentApproval = good.frames.find(f => f.kind === 'approval');
+    assert.ok(sentApproval && sentApproval.kind === 'approval');
+    assert.equal(sentApproval.expectedTeamThreadEnvironment,teamThreadEnvironmentDigest(environment,'/volume'));
+    assert.equal(JSON.stringify(sentApproval).includes('/volume'),false);
+    assert.equal((await g.dispatch({...start,teamThreadEnvironment:undefined,startAttemptId:'ordinary'})).ok,true);
+    good.ws.send(JSON.stringify({type:'session_start_result',sessionId:start.sessionId,startAttemptId:'ordinary',state:'ready'}));
+    await until(() => g.sessionStartReadiness!(start.sessionId,'good').state === 'ready');
+    assert.equal(g.supportsTeamThreadGeneration!(start.sessionId,'good','ordinary',environment,'/volume'),false);
+    assert.equal((await g.dispatch({...prompt,startAttemptId:'ordinary'})).ok,false);
+    assert.equal((await g.dispatch({...approval,expectedTurnApproval:{...approval.expectedTurnApproval,startAttemptId:'ordinary'}})).ok,false);
+    assert.equal((await g.dispatch({...start,startAttemptId:'fresh'})).ok,true);
+    good.ws.send(JSON.stringify({type:'session_start_result',sessionId:start.sessionId,startAttemptId:'fresh',state:'ready'}));
+    await until(() => g.supportsTeamThreadGeneration!(start.sessionId,'good','fresh',environment,'/volume'));
+    assert.equal(old.frames.some(f => f.kind === 'start_session'),false);
+    assert.equal(shared.frames.some(f => f.kind === 'start_session'),false);
+    good.ws.send(JSON.stringify({type:'team_thread_environments_v1',digests:[]}));
+    await until(() => !h.gateway.gateway.supportsTeamThreadEnvironment!(environment, '/volume'));
+    good.ws.send(JSON.stringify({type:'team_thread_environments_v1',digests:[teamThreadEnvironmentDigest(environment,'/volume')]}));
+    await until(() => h.gateway.gateway.supportsTeamThreadEnvironment!(environment, '/volume'));
+    replacement = await h.connect('good', {capabilities:caps});
+    assert.equal(h.gateway.gateway.supportsTeamThreadEnvironment!(environment, '/volume'),false);
+    replacement.ws.send(JSON.stringify({type:'team_thread_environments_v1',digests:[teamThreadEnvironmentDigest(environment,'/volume')]}));
+    await until(() => g.supportsTeamThreadEnvironment!(environment,'/volume'));
+    assert.equal(g.supportsTeamThreadGeneration!(start.sessionId,'good','fresh',environment,'/volume'),false);
+  } finally { await h.stop(good,old,shared,...(replacement ? [replacement] : [])); }
+});
+
+test('team environment real link advertises only backend-probed tuple and revokes on disconnect', async () => {
+  const environment = {teamId:'t',projectId:'p',workspaceId:'ws',workerId:'real',agentId:'echo',model:'m',imageId:`sha256:${'a'.repeat(64)}`,volumeName:'vol'};
+  const h = await harness({gateway:{echoMs:1000},authorizeTeamThreadEnvironment: ({environment:e,workspaceRoot}) => e.teamId === 't' && workspaceRoot === '/private/volume',
+    authenticate: async ({workerId}) => ({ok:true,via:'credential',enrollment:{workerId,enrolledBy:'test',createdAt:1}})});
+  let probes = 0;
+  const link = connectWorkerLink({url:h.url,token:'',credential:'credential',workerId:'real',label:'real',origin:'remote',reconnect:false,runtimes:[],sessionIdleMs:0,
+    teamThreadRuntime:{async readyEnvironments(){ probes++; return [{environment,workspaceRoot:'/private/volume'}]; },async resolve(){return null;}}});
+  try {
+    await until(() => h.gateway.gateway.supportsTeamThreadEnvironment!(environment,'/private/volume'));
+    assert.ok(probes > 0);
+    assert.equal(h.gateway.gateway.supportsTeamThreadEnvironment!({...environment,model:'other'},'/private/volume'),false);
+    assert.equal(h.gateway.gateway.supportsTeamThreadEnvironment!(environment,'/other'),false);
+    assert.equal(JSON.stringify(h.gateway.workers()).includes('/private/volume'),false);
+    await link.close();
+    await until(() => !h.gateway.gateway.supportsTeamThreadEnvironment!(environment,'/private/volume'));
+  } finally { await link.close(); await h.stop(); }
+});
+
+test('team environment failed backend probe never advertises readiness', async () => {
+  const environment = {teamId:'t',projectId:'p',workspaceId:'ws',workerId:'failing',agentId:'echo',model:'m',imageId:`sha256:${'a'.repeat(64)}`,volumeName:'vol'};
+  const h = await harness({gateway:{echoMs:1000},authorizeTeamThreadEnvironment: () => true,
+    authenticate: async ({workerId}) => ({ok:true,via:'credential',enrollment:{workerId,enrolledBy:'test',createdAt:1}})});
+  let probes = 0;
+  const link = connectWorkerLink({url:h.url,token:'',credential:'credential',workerId:'failing',label:'failing',origin:'remote',reconnect:false,runtimes:[],sessionIdleMs:0,
+    teamThreadRuntime:{async readyEnvironments(){ probes++; throw new Error('probe failed'); },async resolve(){throw new Error('must not resolve');}}});
+  try {
+    await until(() => probes > 0);
+    assert.equal(h.gateway.gateway.supportsTeamThreadEnvironment!(environment,'/volume'),false);
+  } finally { await link.close(); await h.stop(); }
 });
 
 interface Call {
@@ -153,6 +259,7 @@ interface Wire {
 }
 
 interface HarnessOptions {
+  readonly authorizeTeamThreadEnvironment?: GatewayHooks['authorizeTeamThreadEnvironment'];
   readonly authenticate?: GatewayHooks['authenticate'];
   readonly localSecret?: string;
   readonly token?: string;
@@ -187,6 +294,7 @@ interface HarnessOptions {
 async function harness(options: HarnessOptions = {}) {
   let helloSeen = false;
   const gateway = createServerGateway({
+    ...(options.authorizeTeamThreadEnvironment ? { authorizeTeamThreadEnvironment: options.authorizeTeamThreadEnvironment } : {}),
     token: options.token ?? null,
     ...(options.localSecret ? { localSecret: options.localSecret } : {}),
     ...(options.authenticate ? { authenticate: options.authenticate } : {}),

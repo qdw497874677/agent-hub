@@ -14,6 +14,7 @@ import { NoTasksHint } from '../surfaces/workbench/empty-tasks.tsx';
 import { ListView, SearchPalette, type PaletteAction } from '../surfaces/workbench/views.tsx';
 import { setThemePref } from './theme.ts';
 import { FocusView } from '../surfaces/workbench/focus.tsx';
+import { ManagedThreadChat } from '../surfaces/workbench/managed-thread-chat.tsx';
 import { DraftSession, draftLaunchEnabled } from '../surfaces/workbench/draft-session.tsx';
 import { DeriveDialog, NewTaskDialog } from './dialogs.tsx';
 import { CoordinatorDialog } from '../surfaces/workbench/coordinator-dialog.tsx';
@@ -154,26 +155,29 @@ function AppPage({ route, ...workbench }: WorkbenchPageProps) {
   return route?.page === 'admin' ? <AdminPage tab={route.tab} /> : <Workspace route={route} {...workbench} />;
 }
 
-export interface ThreadIdentity { threadId: string; projectId: string; sessionId: string; agentId: string; model: string; canSend: boolean; managed?: boolean; bindingId?: string }
+export interface ThreadIdentity { threadId: string; projectId: string; sessionId: string; agentId: string; model: string; canSend: boolean; managed?: boolean; collaborative?: boolean; bindingId?: string }
 function ThreadPage({ threadId, ...workbench }: Omit<WorkbenchPageProps, 'route'> & { threadId: string }) {
   const account = useAccount();
   // Keep the opened workspace/document host anchored while the server changes
   // execution binding. Its Session is independently checked below; current
   // recipient information still comes from the fresh Thread detail.
   const anchorSession = useRef<string | null>(null);
+  const openedThread = useRef(false);
   const thread = useQuery({ queryKey: ['thread', account?.id, threadId], queryFn: async ({ signal }) => {
     if (!account?.id) throw new Error('请先登录');
     const response = await threadRequest<{ thread: ThreadIdentity }>(`/api/threads/${encodeURIComponent(threadId)}`, { signal, headers:{'X-Hub-Expected-Account':account.id} });
     // The Thread API intentionally returns 403 for absent bindings too. The
     // legacy endpoint performs its own independent owner/Session ACL check.
-    if (response.status === 403 || response.status === 404) return null;
+    if (response.status === 403 || response.status === 404) { if (openedThread.current) throw new Error('不可用'); return null; }
     if (response.status !== 200 || response.data.thread?.threadId !== threadId || !response.data.thread.projectId || !response.data.thread.sessionId) throw new Error('不可用');
     return response.data.thread;
-  }, retry: false });
+  }, retry: false, refetchInterval: 4000, refetchOnWindowFocus: 'always' });
   if (thread.isError) return <div role="alert" className="p-6 text-sub text-secondary">对话不存在或无权访问。</div>;
   if (thread.isPending) return <div role="status" className="p-6 text-sub text-secondary">正在读取对话…</div>;
   if (thread.data === null) return <LegacyThreadPage key={`${account?.id}:${threadId}`} threadId={threadId} />;
   if (!thread.data) return null;
+  openedThread.current = true;
+  if (thread.data.collaborative === true && thread.data.managed === true) return <div className="flex h-full min-h-0 flex-col"><header className="flex min-h-[44px] items-center gap-4 border-b border-hair px-4"><a href="#/" className="flex min-h-[44px] items-center text-sub text-link">返回首页</a><h1 className="text-body font-medium">团队对话</h1></header><ManagedThreadChat thread={thread.data} /></div>;
   if (!anchorSession.current) anchorSession.current = thread.data.sessionId;
   return <Workspace {...workbench} thread={thread.data} route={{ page: 'project', projectId: thread.data.projectId, view: 'focus', sessionId: thread.data.managed ? anchorSession.current : thread.data.sessionId }} />;
 }

@@ -29,3 +29,15 @@ TEST_REPO=/absolute/test-checkout PROBE_ROOT=/absolute/new-empty-directory \
 ## 不应开放的路径
 
 尚未证明按账号隔离的 Worker 不可承载“无项目私人工作区”。普通 Worker 的团队使用权、`WORKER_ROOTS` 和随机目录名不是私人沙箱。也不能用一个隐藏的 Project 模拟转换：共享目录可能连 `.agent-hub` 下的私有附件一同公开。在独立执行边界、历史/文件分离和不同账号的实际验收就绪前，不开放无项目执行或转团队发布。
+
+## 团队协作执行环境
+
+**读对话和运行 Agent 分开验收。** 在同一个已托管的项目 Thread 中，先用三个独立测试账号核对邀请、接受、审批、移交、撤权和原消息署名。没有共享环境时，参与者仍可按授权阅读，但不能发送。登录其他人的账号后，不应该因为浏览器有上一个账号的缓存而看到消息、邀请或收据。
+
+允许共享运行是运维操作，不是邀请按钮的副作用：
+
+1. 使用独立登记的远端 Worker，不用旧共享 Worker 凭据。Hub 的 `HUB_TEAM_THREAD_ENVIRONMENTS` 和 Worker 的 `WORKER_TEAM_THREAD_ENVIRONMENTS` 填写 JSON 数组。每项字段为 `teamId`、`projectId`、`workspaceId`、`workerId`、`workspaceRoot`、`agentId`、`model`、`imageId`、`volumeName`，以真实资源为准；不接受通配符。使用不可变的本地镜像 ID，而不是镜像标签。**不要把令牌、Provider 密钥或个人 HOME 放入配置或镜像。**
+2. 专用 Docker 本地卷必须与此项目的已登记工作目录确切对应，并有 `agent-hub.team-id`、`agent-hub.project-id`、`agent-hub.workspace-id`、`agent-hub.worker-id` 四个匹配标签。镜像的固定入口是 `/opt/agent-hub/team-thread-acp`；进程非 root、禁外网、只读根文件系统，只挂载获准的专用卷。这里不支持把任意宿主目录绑进容器，也不表示在线商业模型自动可用。Worker 必须能独立核验目录与卷的真实路径；**不能核验就保持不可发送，不要为通过检查放开 Docker 数据目录权限。**
+3. 在专用测试主机用[独立 OCI 探针](../../e2e/probes/team-thread-oci/run.sh)检查隔离运行；用实际外部 Worker 验证一条消息只进入预期的执行段。移除环境授权或更换 Worker 连接后，旧运行凭证不得继续派发；丢失回执不等于执行已结束。验收时分开记录「邀请／阅读」「队列和真实作者」「容器执行」三个结果，不能用直接启动测试容器替代后端正向验收。
+
+部署验收时给探针设置 `REQUIRE_TEAM_OCI_READY=1`；跳过后端启动不算通过。团队 OCI 模式必须收到此次启动的实际模型回执。该模式尚不支持把 ACP 权限请求转回原作者交互批准，因此一律取消权限请求，不自动选“允许”。这不会改变普通非团队 ACP 进程的既有设置。

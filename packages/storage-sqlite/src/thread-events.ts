@@ -45,15 +45,18 @@ export function createSqliteThreadEvents(db:DatabaseSync) {
     INSERT OR IGNORE INTO human_thread_event_clock_init VALUES(1);
     CREATE TRIGGER IF NOT EXISTS human_thread_event_clock_journal AFTER INSERT ON human_thread_events
     BEGIN INSERT INTO human_thread_event_clock(thread_id,journal_cursor) VALUES(NEW.thread_id,NEW.cursor); END;
-    CREATE TRIGGER IF NOT EXISTS human_thread_event_clock_steer AFTER INSERT ON human_thread_steer_facts
+    DROP TRIGGER IF EXISTS human_thread_event_clock_steer;
+    CREATE TRIGGER human_thread_event_clock_steer AFTER INSERT ON human_thread_steer_facts
     BEGIN
       SELECT CASE WHEN NOT EXISTS (
         SELECT 1 FROM human_thread_steer_receipts r
-        JOIN human_threads h ON h.id=NEW.thread_id AND h.account_id=r.account_id
+        JOIN human_threads h ON h.id=NEW.thread_id
         JOIN human_thread_turns t ON t.id=NEW.turn_id AND t.thread_id=h.id AND t.session_id=NEW.session_id
         JOIN human_thread_bindings b ON b.id=t.binding_id AND b.thread_id=h.id AND b.session_id=t.session_id AND b.account_id=h.account_id AND b.project_id=h.project_id
         JOIN human_thread_event_bindings tracked ON tracked.binding_id=b.id AND tracked.thread_id=b.thread_id AND tracked.session_id=b.session_id
         WHERE r.thread_id=NEW.thread_id AND r.message_id=NEW.message_id AND r.turn_id=NEW.turn_id AND r.state='accepted' AND r.text=NEW.text
+        AND (EXISTS(SELECT 1 FROM human_thread_launch_receipts lr WHERE lr.thread_id=h.id AND lr.turn_id=t.id AND lr.binding_id=b.id AND lr.session_id=t.session_id AND lr.delivery_id=t.delivery_id AND lr.account_id=r.account_id)
+          OR (SELECT count(*) FROM human_thread_intents i WHERE i.thread_id=h.id AND i.turn_id=t.id AND i.binding_id=b.id AND i.session_id=t.session_id AND i.delivery_id=t.delivery_id AND i.seq=t.seq AND i.state IN ('granted','completed') AND i.account_id=r.account_id)=1)
         AND json_valid(r.target) AND json_extract(r.target,'$.sessionId')=NEW.session_id AND json_extract(r.target,'$.turnId')=NEW.turn_id
       ) THEN RAISE(ABORT,'thread steer fact drift') END;
       INSERT INTO human_thread_event_clock(thread_id,message_id) VALUES(NEW.thread_id,NEW.message_id);
@@ -96,9 +99,11 @@ export function createSqliteThreadEvents(db:DatabaseSync) {
         LEFT JOIN journal j ON j.session_id=e.session_id AND j.seq=e.seq
         LEFT JOIN human_thread_steer_facts f ON c.journal_cursor IS NULL AND f.thread_id=c.thread_id AND f.message_id=c.message_id
         LEFT JOIN human_thread_steer_receipts r ON r.thread_id=f.thread_id AND r.message_id=f.message_id AND r.turn_id=f.turn_id AND r.state='accepted' AND r.text=f.text AND json_valid(r.target) AND json_extract(r.target,'$.sessionId')=f.session_id AND json_extract(r.target,'$.turnId')=f.turn_id
-        LEFT JOIN human_threads h ON h.id=f.thread_id AND h.account_id=r.account_id
+        LEFT JOIN human_threads h ON h.id=f.thread_id
         LEFT JOIN human_thread_turns t ON t.id=f.turn_id AND t.thread_id=h.id AND t.session_id=f.session_id
         LEFT JOIN human_thread_bindings b ON b.id=t.binding_id AND b.thread_id=h.id AND b.session_id=t.session_id AND b.account_id=h.account_id AND b.project_id=h.project_id
+          AND (EXISTS(SELECT 1 FROM human_thread_launch_receipts lr WHERE lr.thread_id=h.id AND lr.turn_id=t.id AND lr.binding_id=b.id AND lr.session_id=t.session_id AND lr.delivery_id=t.delivery_id AND lr.account_id=r.account_id)
+            OR (SELECT count(*) FROM human_thread_intents i WHERE i.thread_id=h.id AND i.turn_id=t.id AND i.binding_id=b.id AND i.session_id=t.session_id AND i.delivery_id=t.delivery_id AND i.seq=t.seq AND i.state IN ('granted','completed') AND i.account_id=r.account_id)=1)
         WHERE c.thread_id=? AND c.cursor>? ORDER BY c.cursor LIMIT ?`).all(threadId,after,limit+1) as Record<string,unknown>[];
       const rows:ThreadEventRow[]=raw.map(r=>{
         if(r.journalCursor!==null) {

@@ -68,6 +68,23 @@ test('thread approvals bind owner, exact source, active dispatch and live author
   events=[approval,{seq:3,event:{...approval.event,phase:'resolved'}}];assert.equal((await respond()).ok,false);events=[approval];
   assert.equal(sends.length,0);assert.ok((await respond()).ok);assert.equal(sends.length,1);
   assert.deepEqual((sends[0] as any).expectedTurnApproval,{deliveryId:r.deliveryId,startAttemptId:'start',dispatchAttemptId:'dispatch'});
+  let canRead=true,canSend=true,author='alice',safe=true,missing=false,canonical=true,canonicalCalls=0,expireCanonical=false;
+  const shared=createThreadApprovalService(deps,store,checked,records,()=>({sessionId:r.sessionId,projectId:p.value.id,accountId:author,seq:1}),undefined,{
+    enrolled:()=>true,canonical:()=>canonical&&(!expireCanonical||++canonicalCalls===1),access:()=>missing?null:({canRead,canSend,canManage:false,stewardId:'alice',teamId:'team',projectId:p.value.id,audience:'project',archived:false}),verifyDelivery:async()=>ok(()=>safe)
+  });
+  const sharedRespond=()=>shared.respond(alice,r.threadId,r.bindingId,'a',input);
+  assert.equal((await sharedRespond()).ok,true);
+  const binding=records.byThread(r.threadId)!;let reads=0;
+  const moved=createThreadApprovalService(deps,store,checked,{byThread:()=>++reads>2?{...binding,bindingId:'new-segment'}:binding},source,undefined,{enrolled:()=>true,canonical:()=>true,access:()=>({canRead:true,canSend:true,canManage:false,stewardId:'alice',teamId:'team',projectId:p.value.id,audience:'project',archived:false}),verifyDelivery:async()=>ok(()=>true)});
+  assert.equal((await moved.respond(alice,r.threadId,r.bindingId,'a',input)).ok,false);
+  missing=true;assert.equal((await sharedRespond()).ok,false);missing=false;
+  canonical=false;assert.equal((await sharedRespond()).ok,false);canonical=true;
+  expireCanonical=true;assert.equal((await sharedRespond()).ok,false);assert.ok(canonicalCalls>=2);expireCanonical=false;
+  author='reader';assert.equal((await sharedRespond()).ok,false);author='alice';
+  author='reader';assert.equal((await shared.respond(reader,r.threadId,r.bindingId,'a',input)).ok,true);author='alice';
+  canSend=false;assert.equal((await sharedRespond()).ok,false);canSend=true;
+  canRead=false;assert.equal((await sharedRespond()).ok,false);canRead=true;
+  safe=false;assert.equal((await sharedRespond()).ok,false);
   const app=new Hono();installThreadApprovalRoutes(app,service,()=>alice);
   const url=`http://localhost/api/threads/${r.threadId}/bindings/${r.bindingId}/approvals/a`;
   assert.equal((await app.request(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({...input,extra:true})})).status,400);

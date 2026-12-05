@@ -13,11 +13,11 @@ export type ManagedThreadIntent = {
   accountId:string; threadId:string; projectId:string; messageId:string; turnId:string; deliveryId:string;
   text:string; agentId:string; model:string; disclosure:ManagedThreadDisclosure; explicitHistoryConsent:boolean;
 };
-export type ManagedThreadHead = Omit<ManagedThreadIntent,'explicitHistoryConsent'> & { ordinal:number; state:'queued'|'granted'|'completed'; bindingId:string|null; sessionId:string|null; seq:number|null };
+export type ManagedThreadHead = Omit<ManagedThreadIntent,'explicitHistoryConsent'> & { ordinal:number; state:'queued'|'granted'|'completed'|'not-sent'; bindingId:string|null; sessionId:string|null; seq:number|null };
 export type ManagedThreadEnroll = { accountId:string; projectId:string; receipt:LaunchReceipt; binding:LaunchBinding };
 export type ManagedThreadPromotion = {
   threadId:string; ordinal:number; binding:LaunchBinding; candidate?:Session;
-  event:Extract<SessionEvent,{kind:'prompt'}>; decoratedText:string; now:number; fence:()=>boolean;
+  event:Extract<SessionEvent,{kind:'prompt'}>; decoratedText:string; now:number; fence:()=>boolean; team?:boolean;
 };
 export interface ManagedThreadDispatch {
   enroll(input:ManagedThreadEnroll):void;
@@ -29,7 +29,11 @@ export interface ManagedThreadDispatch {
   allowsHistory(key:ManagedHistoryConsent):boolean;
   lookup(accountId:string,threadId:string,messageId:string):ManagedThreadHead|undefined;
   head(threadId:string):ManagedThreadHead|undefined;
-  candidates(limit:number):string[];
+  granted(threadId:string):ManagedThreadHead|undefined;
+  notSent(threadId:string,ordinal:number,fence:()=>boolean):boolean;
+  cancelUnsent(threadId:string,ordinal:number,now:number,fence:()=>boolean):boolean;
+  isTeamBinding(sessionId:string):boolean;
+  candidates(limit:number,after?:string):string[];
   promote(input:ManagedThreadPromotion):{kind:'promoted';head:ManagedThreadHead}|{kind:'changed'|'blocked'|'missing'};
   allows(sessionId:string,deliveryId:string):boolean;
   ownedTurn(threadId:string,turnId:string):ManagedThreadHead|undefined;
@@ -47,23 +51,43 @@ export function initializeManagedThreadSchema(db:DatabaseSync):void {
     thread_id TEXT NOT NULL REFERENCES human_threads(id), ordinal INTEGER NOT NULL, account_id TEXT NOT NULL,
     project_id TEXT NOT NULL, message_id TEXT NOT NULL, turn_id TEXT NOT NULL UNIQUE, delivery_id TEXT NOT NULL UNIQUE,
     text TEXT NOT NULL, agent_id TEXT NOT NULL, model TEXT NOT NULL, disclosure TEXT NOT NULL, semantic_hash TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('queued','granted','completed')), binding_id TEXT, session_id TEXT, seq INTEGER,
-    PRIMARY KEY(thread_id,ordinal), UNIQUE(thread_id,message_id));
+    state TEXT NOT NULL CHECK(state IN ('queued','granted','completed','not-sent')), binding_id TEXT, session_id TEXT, seq INTEGER,
+    PRIMARY KEY(thread_id,ordinal), UNIQUE(thread_id,account_id,message_id));
     CREATE TABLE IF NOT EXISTS human_thread_history_consent (
       account_id TEXT NOT NULL,thread_id TEXT NOT NULL,project_id TEXT NOT NULL,worker_id TEXT NOT NULL,
       source_agent_id TEXT NOT NULL,source_model TEXT NOT NULL,target_agent_id TEXT NOT NULL,target_model TEXT NOT NULL,
       policy_id TEXT NOT NULL,recipient_scope TEXT NOT NULL,source_binding_id TEXT NOT NULL,source_cursor INTEGER NOT NULL,
-      PRIMARY KEY(account_id,thread_id,project_id,worker_id,source_agent_id,source_model,target_agent_id,target_model,policy_id,recipient_scope,source_binding_id,source_cursor));`);
+      PRIMARY KEY(account_id,thread_id,project_id,worker_id,source_agent_id,source_model,target_agent_id,target_model,policy_id,recipient_scope,source_binding_id,source_cursor));
+    CREATE TABLE IF NOT EXISTS human_thread_team_bindings(session_id TEXT PRIMARY KEY REFERENCES sessions(id),thread_id TEXT NOT NULL REFERENCES human_threads(id));`);
+  inTransaction(db,()=>{
+    const schema=String(db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='human_thread_intents'").get()?.sql??'');
+    if(schema.includes("'not-sent'")) return;
+    db.exec(`ALTER TABLE human_thread_intents RENAME TO human_thread_intents_old;
+      CREATE TABLE human_thread_intents (
+      thread_id TEXT NOT NULL REFERENCES human_threads(id), ordinal INTEGER NOT NULL, account_id TEXT NOT NULL,
+      project_id TEXT NOT NULL, message_id TEXT NOT NULL, turn_id TEXT NOT NULL UNIQUE, delivery_id TEXT NOT NULL UNIQUE,
+      text TEXT NOT NULL, agent_id TEXT NOT NULL, model TEXT NOT NULL, disclosure TEXT NOT NULL, semantic_hash TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('queued','granted','completed','not-sent')), binding_id TEXT, session_id TEXT, seq INTEGER,
+      PRIMARY KEY(thread_id,ordinal), UNIQUE(thread_id,account_id,message_id));
+      INSERT INTO human_thread_intents SELECT * FROM human_thread_intents_old;
+      DROP TABLE human_thread_intents_old;`);
+  });
 }
 export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session:Session)=>void):ManagedThreadDispatch {
   initializeManagedThreadSchema(db);
   const hash=(i:ManagedThreadIntent)=>createHash('sha256').update(JSON.stringify([i.accountId,i.threadId,i.projectId,i.messageId,i.text,i.agentId,i.model,i.disclosure.mode,i.disclosure.sourceSessionId,i.disclosure.sourceBindingId,i.disclosure.sourceCursor,i.disclosure.policyId,i.disclosure.recipientScope,i.disclosure.historyHash])).digest('hex');
-  const unpack=(r:Record<string,unknown>):ManagedThreadHead=>({accountId:String(r.account_id),threadId:String(r.thread_id),projectId:String(r.project_id),messageId:String(r.message_id),turnId:String(r.turn_id),deliveryId:String(r.delivery_id),text:String(r.text),agentId:String(r.agent_id),model:String(r.model),disclosure:JSON.parse(String(r.disclosure)) as ManagedThreadDisclosure,ordinal:Number(r.ordinal),state:r.state==='queued'?'queued':r.state==='completed'?'completed':'granted',bindingId:r.binding_id==null?null:String(r.binding_id),sessionId:r.session_id==null?null:String(r.session_id),seq:r.seq==null?null:Number(r.seq)});
+  const unpack=(r:Record<string,unknown>):ManagedThreadHead=>({accountId:String(r.account_id),threadId:String(r.thread_id),projectId:String(r.project_id),messageId:String(r.message_id),turnId:String(r.turn_id),deliveryId:String(r.delivery_id),text:String(r.text),agentId:String(r.agent_id),model:String(r.model),disclosure:JSON.parse(String(r.disclosure)) as ManagedThreadDisclosure,ordinal:Number(r.ordinal),state:r.state==='queued'?'queued':r.state==='completed'?'completed':r.state==='not-sent'?'not-sent':'granted',bindingId:r.binding_id==null?null:String(r.binding_id),sessionId:r.session_id==null?null:String(r.session_id),seq:r.seq==null?null:Number(r.seq)});
   const lookup=(accountId:string,threadId:string,messageId:string)=>{const r=db.prepare('SELECT * FROM human_thread_intents WHERE account_id=? AND thread_id=? AND message_id=?').get(accountId,threadId,messageId);return r?unpack(r):undefined;};
   const head=(threadId:string)=>{const r=db.prepare("SELECT * FROM human_thread_intents WHERE thread_id=? AND state='queued' ORDER BY ordinal LIMIT 1").get(threadId);return r?unpack(r):undefined;};
   const binding=(sql:string,threadId:string):LaunchBinding|undefined=>{const r=db.prepare(sql).get(threadId);return r?{threadId:String(r.thread_id),bindingId:String(r.id),sessionId:String(r.session_id),accountId:String(r.account_id),projectId:String(r.project_id),workspaceId:String(r.workspace_id),workerId:String(r.worker_id),root:String(r.root),agentId:String(r.agent_id),model:String(r.model),options:JSON.parse(String(r.options))}:undefined;};
   const history=(k:ManagedHistoryConsent)=>!!db.prepare(`SELECT 1 FROM human_thread_history_consent WHERE account_id=? AND thread_id=? AND project_id=? AND worker_id=? AND source_agent_id=? AND source_model=? AND target_agent_id=? AND target_model=? AND policy_id=? AND recipient_scope=? AND source_binding_id=? AND source_cursor>=? LIMIT 1`).get(k.accountId,k.threadId,k.projectId,k.workerId,k.sourceAgentId,k.sourceModel,k.targetAgentId,k.targetModel,k.policyId,k.recipientScope,k.sourceBindingId,k.sourceCursor);
   function safe(grant:Record<string,unknown>):boolean {
+    const cancelled=db.prepare(`SELECT 1 FROM managed_delivery_cancellations c JOIN human_thread_intents i ON i.thread_id=c.thread_id AND i.ordinal=c.ordinal
+      JOIN message_delivery d ON d.id=c.delivery_id AND d.id=i.delivery_id AND d.session_id=i.session_id AND d.seq=i.seq
+      JOIN human_thread_turns t ON t.id=i.turn_id AND t.thread_id=i.thread_id AND t.binding_id=i.binding_id AND t.delivery_id=d.id AND t.session_id=d.session_id AND t.seq=d.seq
+      WHERE c.thread_id=? AND c.ordinal=? AND c.delivery_id=? AND i.state='not-sent' AND d.state='cancelled' AND d.attempt=0
+      AND d.dispatch_worker_id IS NULL AND d.dispatch_start_attempt_id IS NULL AND d.dispatch_attempt_id IS NULL AND d.dispatch_after_seq IS NULL`).get(String(grant.thread_id),Number(grant.ordinal),String(grant.delivery_id));
+    if(cancelled)return true;
     const d=db.prepare(`SELECT d.*,s.worker_id FROM message_delivery d JOIN sessions s ON s.id=d.session_id
       JOIN human_thread_turns t ON t.id=? AND t.binding_id=? AND t.thread_id=? AND t.delivery_id=d.id AND t.session_id=d.session_id AND t.seq=d.seq
       WHERE d.id=? AND d.session_id=? AND d.kind='prompt' AND d.state='delivered'`).get(String(grant.turn_id),String(grant.binding_id),String(grant.thread_id),String(grant.delivery_id),String(grant.session_id));
@@ -90,18 +114,18 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
     },
     submit(i,fence) {return inTransaction(db,()=>{
       if(!fence())return {kind:'changed'};
-      const m=db.prepare('SELECT * FROM human_thread_managed WHERE thread_id=? AND account_id=? AND project_id=?').get(i.threadId,i.accountId,i.projectId); if(!m)return {kind:'missing'};
+      const m=db.prepare('SELECT * FROM human_thread_managed WHERE thread_id=? AND project_id=?').get(i.threadId,i.projectId); if(!m)return {kind:'missing'};
       const fields=[i.accountId,i.threadId,i.projectId,i.messageId,i.turnId,i.deliveryId,i.agentId,i.model];
       const d=i.disclosure;
       if(fields.some(x=>typeof x!=='string'||!x||Buffer.byteLength(x)>256)||typeof i.text!=='string'||!i.text.trim()||Buffer.byteLength(i.text)>65536||!d||!['only-this','with-history'].includes(d.mode)||typeof d.recipientScope!=='string'||!d.recipientScope||Buffer.byteLength(d.recipientScope)>256||!(d.policyId===null||(typeof d.policyId==='string'&&Buffer.byteLength(d.policyId)<=256)))return {kind:'limit'};
       if(d.mode==='only-this' ? d.historyHash!==null : typeof d.historyHash!=='string'||! /^[0-9a-f]{64}$/.test(d.historyHash))return {kind:'conflict'};
-      const old=db.prepare('SELECT * FROM human_thread_intents WHERE thread_id=? AND message_id=?').get(i.threadId,i.messageId);
+      const old=db.prepare('SELECT * FROM human_thread_intents WHERE thread_id=? AND account_id=? AND message_id=?').get(i.threadId,i.accountId,i.messageId);
       if(old)return String(old.semantic_hash)===hash(i)?{kind:'replay',head:unpack(old)}:{kind:'conflict'};
       if(db.prepare('SELECT 1 FROM human_thread_launch_receipts WHERE thread_id=? AND command_id=?').get(i.threadId,i.messageId))return {kind:'conflict'};
       if(db.prepare('SELECT 1 FROM human_thread_steer_receipts WHERE thread_id=? AND message_id=?').get(i.threadId,i.messageId))return {kind:'conflict'};
       if(db.prepare('SELECT 1 FROM human_thread_intents WHERE turn_id=? OR delivery_id=?').get(i.turnId,i.deliveryId)||db.prepare('SELECT 1 FROM human_thread_turns WHERE id=? OR delivery_id=?').get(i.turnId,i.deliveryId))return {kind:'conflict'};
       if(d.mode==='only-this' && (d.sourceSessionId!==null||d.sourceBindingId!==null||d.sourceCursor!==null))return {kind:'conflict'};
-      const source=d.mode==='with-history'?db.prepare('SELECT b.* FROM human_thread_bindings b JOIN sessions s ON s.id=b.session_id WHERE b.thread_id=? AND b.id=? AND b.session_id=? AND b.account_id=? AND b.project_id=? AND s.last_seq>=?').get(i.threadId,d.sourceBindingId,d.sourceSessionId,i.accountId,i.projectId,Number(d.sourceCursor)):undefined;
+      const source=d.mode==='with-history'?db.prepare('SELECT b.* FROM human_thread_bindings b JOIN sessions s ON s.id=b.session_id WHERE b.thread_id=? AND b.id=? AND b.session_id=? AND b.account_id=? AND b.project_id=? AND s.last_seq>=?').get(i.threadId,d.sourceBindingId,d.sourceSessionId,String(m.account_id),i.projectId,Number(d.sourceCursor)):undefined;
       if(d.mode==='with-history' && (!source||d.sourceSessionId!==m.session_id||d.sourceBindingId!==m.binding_id||typeof d.policyId!=='string'||!d.policyId||!Number.isSafeInteger(d.sourceCursor)||Number(d.sourceCursor)<0))return {kind:'conflict'};
       if(d.mode==='only-this'&&i.explicitHistoryConsent)return {kind:'conflict'};
       if(source&&!i.explicitHistoryConsent&&!history({accountId:i.accountId,threadId:i.threadId,projectId:i.projectId,workerId:String(source.worker_id),sourceAgentId:String(source.agent_id),sourceModel:String(source.model),targetAgentId:i.agentId,targetModel:i.model,policyId:d.policyId!,recipientScope:d.recipientScope,sourceBindingId:String(d.sourceBindingId),sourceCursor:Number(d.sourceCursor)}))return {kind:'conflict'};
@@ -118,7 +142,31 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
     targetBinding(threadId,agentId,model) {const rows=db.prepare(`SELECT b.* FROM human_thread_managed m JOIN human_thread_launch_receipts r ON r.thread_id=m.thread_id JOIN human_thread_bindings o ON o.id=r.binding_id JOIN human_thread_bindings b ON b.thread_id=m.thread_id AND b.account_id=m.account_id AND b.project_id=m.project_id AND b.worker_id=o.worker_id AND b.workspace_id=o.workspace_id AND b.root=o.root WHERE m.thread_id=? AND b.agent_id=? AND b.model=? LIMIT 2`).all(threadId,agentId,model);return rows.length===1?binding('SELECT * FROM human_thread_bindings WHERE id=?',String(rows[0]!.id)):undefined;},
     allowsHistory:history,
     lookup,head,
-    candidates(limit) {if(!Number.isSafeInteger(limit)||limit<1||limit>1000)return []; return (db.prepare("SELECT DISTINCT thread_id FROM human_thread_intents WHERE state='queued' ORDER BY thread_id LIMIT ?").all(limit) as {thread_id:string}[]).map(r=>r.thread_id);},
+    granted(threadId) {const r=db.prepare("SELECT i.* FROM human_thread_managed m JOIN human_thread_intents i ON i.thread_id=m.thread_id AND i.ordinal=m.ordinal AND i.delivery_id=m.delivery_id WHERE m.thread_id=? AND i.state='granted'").get(threadId);return r?unpack(r):undefined;},
+    isTeamBinding(sessionId) {return !!db.prepare('SELECT 1 FROM human_thread_team_bindings WHERE session_id=?').get(sessionId);},
+    notSent(threadId,ordinal,fence) {return inTransaction(db,()=>{
+      if(!fence()) return false;
+      const h=head(threadId); if(!h||h.ordinal!==ordinal||h.bindingId!==null||h.sessionId!==null||h.seq!==null) return false;
+      if(db.prepare('SELECT 1 FROM message_delivery WHERE id=?').get(h.deliveryId)||db.prepare('SELECT 1 FROM human_thread_turns WHERE id=? OR delivery_id=?').get(h.turnId,h.deliveryId)) return false;
+      return Number(db.prepare("UPDATE human_thread_intents SET state='not-sent' WHERE thread_id=? AND ordinal=? AND state='queued'").run(threadId,ordinal).changes)===1;
+    });},
+    cancelUnsent(threadId,ordinal,now,fence) {return inTransaction(db,()=>{
+      if(!fence())return false;
+      const row=db.prepare(`SELECT i.* FROM human_thread_managed m JOIN human_thread_intents i ON i.thread_id=m.thread_id AND i.ordinal=m.ordinal AND i.delivery_id=m.delivery_id AND i.turn_id=m.turn_id AND i.binding_id=m.binding_id AND i.session_id=m.session_id
+        JOIN human_thread_turns t ON t.id=i.turn_id AND t.thread_id=i.thread_id AND t.binding_id=i.binding_id AND t.delivery_id=i.delivery_id AND t.session_id=i.session_id AND t.seq=i.seq
+        WHERE m.thread_id=? AND m.ordinal=? AND i.state='granted'`).get(threadId,ordinal);
+      if(!row)return false;
+      const n=db.prepare(`UPDATE message_delivery SET state='cancelled',next_at=NULL,last_error=?,updated_at=? WHERE id=? AND session_id=? AND seq=? AND kind='prompt' AND state IN ('queued','undelivered') AND attempt=0
+        AND dispatch_worker_id IS NULL AND dispatch_start_attempt_id IS NULL AND dispatch_attempt_id IS NULL AND dispatch_after_seq IS NULL
+        AND NOT EXISTS (SELECT 1 FROM journal j WHERE j.session_id=message_delivery.session_id AND j.type='ended' AND CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.deliveryId')=message_delivery.id ELSE 1 END)
+        AND NOT EXISTS (SELECT 1 FROM message_delivery e WHERE e.session_id=message_delivery.session_id AND e.kind='prompt' AND e.state IN ('queued','sending','undelivered') AND (e.created_at<message_delivery.created_at OR (e.created_at=message_delivery.created_at AND e.seq<message_delivery.seq) OR (e.created_at=message_delivery.created_at AND e.seq=message_delivery.seq AND e.id<message_delivery.id)))
+        AND NOT EXISTS (SELECT 1 FROM message_delivery e WHERE e.session_id=message_delivery.session_id AND e.kind='prompt' AND e.state='sending' AND e.id<>message_delivery.id)`).run('作者权限或团队执行环境已撤销，未发送',now,String(row.delivery_id),String(row.session_id),Number(row.seq));
+      if(Number(n.changes)!==1)return false;
+      db.prepare('INSERT INTO managed_delivery_cancellations VALUES(?,?,?)').run(String(row.delivery_id),threadId,ordinal);
+      db.prepare("UPDATE human_thread_intents SET state='not-sent' WHERE thread_id=? AND ordinal=? AND state='granted'").run(threadId,ordinal);
+      return true;
+    });},
+    candidates(limit,after='') {if(!Number.isSafeInteger(limit)||limit<1||limit>1000)return []; return (db.prepare(`SELECT DISTINCT i.thread_id FROM human_thread_intents i LEFT JOIN message_delivery d ON d.id=i.delivery_id WHERE i.thread_id>? AND (i.state='queued' OR (i.state='granted' AND d.state IN ('queued','undelivered') AND d.attempt=0 AND d.dispatch_worker_id IS NULL AND d.dispatch_start_attempt_id IS NULL AND d.dispatch_attempt_id IS NULL AND d.dispatch_after_seq IS NULL)) ORDER BY i.thread_id LIMIT ?`).all(after,limit) as {thread_id:string}[]).map(r=>r.thread_id);},
     allows(sessionId,deliveryId) {return !!db.prepare('SELECT 1 FROM human_thread_managed WHERE session_id=? AND delivery_id=?').get(sessionId,deliveryId);},
     ownedTurn(threadId,turnId) {const r=db.prepare('SELECT * FROM human_thread_intents WHERE thread_id=? AND turn_id=?').get(threadId,turnId);return r?unpack(r):undefined;},
     byDelivery(sessionId,deliveryId) {const r=db.prepare("SELECT * FROM human_thread_intents WHERE session_id=? AND delivery_id=? AND state IN ('granted','completed')").get(sessionId,deliveryId);return r?unpack(r):undefined;},
@@ -131,17 +179,20 @@ export function createSqliteThreadDispatch(db:DatabaseSync, saveSession:(session
       const b=i.binding;
       const original=binding('SELECT b.* FROM human_thread_launch_receipts r JOIN human_thread_bindings b ON b.id=r.binding_id WHERE r.thread_id=?',i.threadId);
       const active=binding('SELECT b.* FROM human_thread_managed m JOIN human_thread_bindings b ON b.id=m.binding_id AND b.thread_id=m.thread_id WHERE m.thread_id=?',i.threadId);
-      if(!original||!active||active.sessionId!==m.session_id||active.accountId!==h.accountId||active.projectId!==h.projectId||b.workspaceId!==original.workspaceId||b.workerId!==original.workerId||b.root!==original.root||active.workspaceId!==original.workspaceId||active.workerId!==original.workerId||active.root!==original.root)return {kind:'changed'};
-      if(b.threadId!==i.threadId||b.accountId!==h.accountId||b.projectId!==h.projectId||b.agentId!==h.agentId||b.model!==h.model||Object.keys(b.options).length!==0)return {kind:'changed'};
+      if(!original||!active||active.sessionId!==m.session_id||active.accountId!==m.account_id||active.projectId!==h.projectId||b.workspaceId!==original.workspaceId||b.workerId!==original.workerId||b.root!==original.root||active.workspaceId!==original.workspaceId||active.workerId!==original.workerId||active.root!==original.root)return {kind:'changed'};
+      if(b.threadId!==i.threadId||b.accountId!==m.account_id||b.projectId!==h.projectId||b.agentId!==h.agentId||b.model!==h.model||Object.keys(b.options).length!==0)return {kind:'changed'};
       let s:Session;
       const existing=db.prepare('SELECT * FROM human_thread_bindings WHERE id=? AND thread_id=?').get(b.bindingId,i.threadId);
       if(existing) {
+        if(i.team&&!db.prepare('SELECT 1 FROM human_thread_team_bindings WHERE session_id=? AND thread_id=?').get(b.sessionId,i.threadId))return {kind:'changed'};
         if(h.disclosure.mode==='only-this'&&(active.agentId!==h.agentId||active.model!==h.model))return {kind:'changed'};
         if(existing.session_id!==b.sessionId||existing.account_id!==b.accountId||existing.project_id!==b.projectId||existing.worker_id!==b.workerId||existing.workspace_id!==b.workspaceId||existing.root!==b.root||existing.agent_id!==b.agentId||existing.model!==b.model||existing.options!==JSON.stringify(b.options)||i.candidate)return {kind:'changed'};
         const row=db.prepare('SELECT * FROM sessions WHERE id=?').get(b.sessionId);if(!row)return {kind:'changed'};s=toSession(row);
       } else {
-        const c=i.candidate;if(!c||c.id!==b.sessionId||c.origin.kind!=='derive'||c.kind==='side'||c.lastSeq!==0||c.turn!==0||c.taskId!==null||c.botId||c.groupId||c.parentSessionId||c.agentSessionRef||c.createdBy!==b.accountId||c.originProjectId!==b.projectId||c.workspaceId!==b.workspaceId||c.workerId!==b.workerId||c.agentId!==b.agentId||c.model!==b.model||Object.keys(c.options).length!==0||db.prepare('SELECT 1 FROM sessions WHERE id=?').get(c.id))return {kind:'changed'};
-        saveSession(c); db.prepare('INSERT INTO human_thread_bindings VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(b.bindingId,b.threadId,b.sessionId,b.accountId,b.projectId,b.workspaceId,b.workerId,b.root,b.agentId,b.model,JSON.stringify(b.options));s=c;
+        const c=i.candidate;if(!c||c.id!==b.sessionId||c.origin.kind!=='derive'||c.kind==='side'||c.lastSeq!==0||c.turn!==0||c.taskId!==null||c.botId||c.groupId||c.parentSessionId||c.agentSessionRef||c.createdBy!==h.accountId||c.originProjectId!==b.projectId||c.workspaceId!==b.workspaceId||c.workerId!==b.workerId||c.agentId!==b.agentId||c.model!==b.model||Object.keys(c.options).length!==0||db.prepare('SELECT 1 FROM sessions WHERE id=?').get(c.id))return {kind:'changed'};
+        saveSession(c); db.prepare('INSERT INTO human_thread_bindings VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(b.bindingId,b.threadId,b.sessionId,b.accountId,b.projectId,b.workspaceId,b.workerId,b.root,b.agentId,b.model,JSON.stringify(b.options));
+        if(i.team) db.prepare('INSERT INTO human_thread_team_bindings VALUES(?,?)').run(b.sessionId,i.threadId);
+        s=c;
       }
       if(i.event.text!==h.text||i.event.clientMessageId!==h.messageId||i.event.promptActor!=='account'||i.event.author?.id!==h.accountId)throw new Error('invalid managed prompt');
       if(db.prepare("SELECT 1 FROM message_delivery WHERE session_id=? AND kind='prompt' AND state IN ('queued','sending','undelivered')").get(s.id))throw new Error('target session has pending delivery');

@@ -27,8 +27,11 @@ export function createSqliteThreadSteer(db:DatabaseSync) {
       JOIN human_thread_turns t ON t.id=m.turn_id AND t.thread_id=m.thread_id AND t.binding_id=m.binding_id AND t.session_id=m.session_id AND t.delivery_id=m.delivery_id
       JOIN sessions s ON s.id=m.session_id AND s.worker_id=b.worker_id AND s.origin_project_id=m.project_id AND s.status='running'
       JOIN message_delivery d ON d.id=m.delivery_id AND d.session_id=m.session_id AND d.seq=t.seq AND d.kind='prompt' AND d.state='sending'
-      WHERE m.thread_id=? AND m.account_id=? AND d.dispatch_worker_id=b.worker_id AND d.dispatch_start_attempt_id IS NOT NULL AND d.dispatch_start_attempt_id<>'' AND d.dispatch_attempt_id IS NOT NULL AND d.dispatch_attempt_id<>'' AND d.dispatch_after_seq>=d.seq
-      AND NOT EXISTS(SELECT 1 FROM journal j WHERE j.session_id=m.session_id AND j.type='ended' AND j.seq>d.dispatch_after_seq AND json_valid(j.payload) AND json_extract(j.payload,'$.kind')='ended' AND json_extract(j.payload,'$.deliveryId')=d.id AND json_extract(j.payload,'$.outcome') IN ('done','failed','interrupted','stopped'))`).get(threadId,accountId);
+      WHERE m.thread_id=? AND (
+        (SELECT count(*) FROM human_thread_intents i WHERE i.thread_id=m.thread_id AND i.ordinal=m.ordinal AND i.turn_id=m.turn_id AND i.binding_id=m.binding_id AND i.session_id=m.session_id AND i.delivery_id=m.delivery_id AND i.seq=t.seq AND i.state='granted' AND i.account_id=?)=1
+        OR (m.ordinal=0 AND NOT EXISTS(SELECT 1 FROM human_thread_intents i WHERE i.thread_id=m.thread_id AND i.turn_id=m.turn_id) AND EXISTS(SELECT 1 FROM human_thread_launch_receipts r WHERE r.thread_id=m.thread_id AND r.turn_id=m.turn_id AND r.binding_id=m.binding_id AND r.session_id=m.session_id AND r.delivery_id=m.delivery_id AND r.account_id=?)))
+      AND d.dispatch_worker_id=b.worker_id AND d.dispatch_start_attempt_id IS NOT NULL AND d.dispatch_start_attempt_id<>'' AND d.dispatch_attempt_id IS NOT NULL AND d.dispatch_attempt_id<>'' AND d.dispatch_after_seq>=d.seq
+      AND NOT EXISTS(SELECT 1 FROM journal j WHERE j.session_id=m.session_id AND j.type='ended' AND j.seq>d.dispatch_after_seq AND json_valid(j.payload) AND json_extract(j.payload,'$.kind')='ended' AND json_extract(j.payload,'$.deliveryId')=d.id AND json_extract(j.payload,'$.outcome') IN ('done','failed','interrupted','stopped'))`).get(threadId,accountId,accountId);
     if(!r)return null;
     return {turnId:String(r.turn_id),sessionId:asSessionId(String(r.session_id)),workerId:String(r.worker_id),startAttemptId:String(r.dispatch_start_attempt_id),dispatchAttemptId:String(r.dispatch_attempt_id),deliveryId:String(r.delivery_id),agentId:String(r.agent_id),model:String(r.model)};
   }

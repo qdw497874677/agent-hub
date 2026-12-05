@@ -69,9 +69,29 @@ export function createThreadLaunchService(deps: Inputs, store: Pick<SqliteStore,
     }
     return ok({project:project.value,root:ws.path,protocol:provider.value});
   }
+  async function teamPlacement(binding:Binding,agentId:string,model:string,teamId:string) {
+    if(parseHubModel(model)) return err(forbidden('团队运行环境不支持此模型'));
+    const project=await deps.projects.byId(asProjectId(binding.projectId));
+    const ws=await deps.workspaces.byId(asWorkspaceId(binding.workspaceId));
+    if(!project||project.deletedAt!=null||project.teamId!==teamId||!ws||ws.teamId!==teamId||ws.workerId!==binding.workerId||ws.path!==binding.root||!binding.root.startsWith('/')||binding.root==='/'||ws.kind!=='long_lived'||ws.ownerTaskId||ws.groupId||ws.state!=='ready'||(ws.setup&&ws.setup.state!=='ready'&&ws.setup.state!=='none')||deps.plannedWorktreeGuard?.forOutput(ws.id)||!(await usableByProject(deps,ws,project.id))) return err(changed());
+    const links=await deps.workspaces.linksOf(ws.id);
+    if(links.length!==1||links[0]!.projectId!==project.id)return err(changed());
+    const workers=await deps.gateway.status(),worker=workers.find(w=>w.workerId===binding.workerId&&w.state==='online');
+    if(!worker||worker.origin!=='remote'||ws.workerId!==binding.workerId) return err(changed());
+    const advertised=worker.agentModels?.find(x=>x.agentId===agentId);
+    if(!worker.agentIds?.includes(agentId)||advertised?.readiness?.state!=='ready'||!advertised.models.includes(model))return err(changed());
+    const checked=checkModelOn(workers,binding.workerId,asAgentId(agentId),model);
+    if(!checked.ok||checked.value!==model)return err(changed());
+    return ok({project,root:ws.path,protocol:null});
+  }
   const expires = (actor:Principal) => Math.min(Infinity,...(actor.grants ?? []).map(g=>g.expiresAt ?? Infinity));
   return {
     placement,
+    teamPlacement,
+    validReport(binding:Binding,session:Session) {
+      const {model,...options}=session.options;
+      return session.taskId===null&&!session.botId&&!session.groupId&&session.originProjectId===binding.projectId&&session.workspaceId===binding.workspaceId&&session.workerId===binding.workerId&&session.agentId===binding.agentId&&session.model===binding.model&&(model===undefined||model===binding.model)&&Object.entries(binding.options).every(([key,value])=>options[key]===value)&&Object.entries(options).every(([key,value])=>Object.hasOwn(binding.options,key)||safeReportedDefault(binding.agentId,key,value));
+    },
     async receipt(principal:Principal|null,draftId:string) {
       if (!idPattern.test(draftId)) return err(invalid('draftId 不合法'));
       for (let i=0;i<4;i++) {

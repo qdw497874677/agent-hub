@@ -31,6 +31,25 @@ test('managed steer has durable exact-target receipts, no retry, owner ACL and b
   store.db.prepare("UPDATE sessions SET status='running' WHERE id=?").run(sessionId);
   let calls=0,answer:'accepted'|'unknown'='accepted',available=true;
   const steers=createSqliteThreadSteer(store.db),service=createThreadSteerService(deps,store,launch,steers,{inspectThreadSteer:async target=>available&&target.workerId==='w1'&&target.startAttemptId==='start'&&target.dispatchAttemptId==='attempt',steerThreadTurn:async()=>{calls++;return answer;}});
+  let canRead=true,canSend=true,safe=true,missing=false,canonical=true,canonicalCalls=0,expireCanonical=false;
+  const shared=createThreadSteerService(deps,store,launch,steers,{inspectThreadSteer:async()=>true,steerThreadTurn:async()=>{calls++;return 'accepted';}},{enrolled:()=>true,canonical:()=>canonical&&(!expireCanonical||++canonicalCalls===1),access:()=>missing?null:({canRead,canSend,canManage:false,stewardId:'alice',teamId:'team',projectId:p.value.id,audience:'project',archived:false}),verifyDelivery:async()=>ok(()=>safe)});
+  assert.equal((await shared.status(user,threadId)).ok,true);
+  missing=true;assert.equal((await shared.status(user,threadId)).ok,false);missing=false;
+  canonical=false;assert.equal((await shared.status(user,threadId)).ok,false);canonical=true;
+  expireCanonical=true;assert.equal((await shared.status(user,threadId)).ok,false);assert.ok(canonicalCalls>=2);expireCanonical=false;
+  canSend=false;assert.deepEqual(await shared.status(user,threadId),ok({available:false}));canSend=true;
+  safe=false;assert.deepEqual(await shared.status(user,threadId),ok({available:false}));safe=true;
+  canRead=false;assert.equal((await shared.status(user,threadId)).ok,false);canRead=true;
+  assert.equal(steers.target('other',threadId),null);assert.ok(steers.target('alice',threadId));
+  store.db.prepare(`INSERT INTO human_thread_intents(thread_id,ordinal,account_id,project_id,message_id,turn_id,delivery_id,text,agent_id,model,disclosure,semantic_hash,state,binding_id,session_id,seq)
+    VALUES(?,1,'other',?,'m',?,?,'text','a','m','{}','hash','granted',?,?,1)`).run(threadId,p.value.id,turnId,deliveryId,first.value.receipt.bindingId,sessionId);
+  store.db.prepare('UPDATE human_thread_managed SET ordinal=1 WHERE thread_id=?').run(threadId);
+  assert.equal(steers.target('alice',threadId),null);assert.ok(steers.target('other',threadId));
+  const other:Principal={...user,user:{...user.user,id:asUserId('other'),email:'other@example.test',role:'viewer',clusterAdmin:false}};await store.users.save(other.user);
+  const otherStatus=await shared.status(other,threadId);assert.ok(otherStatus.ok&&otherStatus.value.available);
+  const otherSend=await shared.send(other,threadId,{messageId:'other-steer',text:'note',expectedTurnId:turnId,selection:{agentId:'a',model:'m'}});assert.ok(otherSend.ok);assert.equal(otherSend.value.receipt.state,'accepted');calls=0;
+  store.db.prepare("UPDATE human_thread_intents SET state='completed' WHERE thread_id=?").run(threadId);assert.equal(steers.target('other',threadId),null);
+  store.db.prepare('DELETE FROM human_thread_intents WHERE thread_id=?').run(threadId);store.db.prepare('UPDATE human_thread_managed SET ordinal=0 WHERE thread_id=?').run(threadId);
   const app=new Hono();installThreadSteerRoutes(app,service,()=>user);
   const url=`/api/threads/${threadId}/steer`,payload={messageId:'s1',text:'adjust',selection:{agentId:'a',model:'m'},expectedTurnId:turnId};
   const post=(v:unknown)=>app.request(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(v)});
@@ -46,7 +65,7 @@ test('managed steer has durable exact-target receipts, no retry, owner ACL and b
   assert.equal((await post({...payload,expectedTurnId:'stale'})).status,409);
   assert.equal((await post({...payload,messageId:'first'})).status,409);
   response=await post(payload);assert.equal(response.status,202);assert.deepEqual(await response.json(),{receipt:{threadId,messageId:'s1',turnId,state:'accepted'}});
-  assert.equal(calls,1);assert.equal(Number(store.db.prepare('SELECT count(*) n FROM human_thread_steer_facts').get()!.n),1);
+  assert.equal(calls,1);assert.equal(Number(store.db.prepare('SELECT count(*) n FROM human_thread_steer_facts').get()!.n),2);
   assert.equal((await post(payload)).status,202);assert.equal(calls,1);
   assert.equal((await post({...payload,text:'other'})).status,409);
   answer='unknown';response=await post({...payload,messageId:'s2'});assert.equal(response.status,202);assert.equal((await response.json() as any).receipt.state,'unknown');

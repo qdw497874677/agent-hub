@@ -31,6 +31,7 @@ import { resolve } from 'node:path';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Context } from 'hono';
+import { installThreadCollaborationRoutes } from './thread-collaboration-routes.ts';
 import { streamSSE } from 'hono/streaming';
 import { bodyLimit } from 'hono/body-limit';
 import { sameSecret } from './request-guard.ts';
@@ -319,6 +320,7 @@ export interface AppOptions {
   readonly modelFavorites?: Parameters<typeof installModelFavoritesRoutes>[1];
   readonly threadDrafts?: Parameters<typeof installThreadDraftRoutes>[1];
   readonly humanThreads?: {
+    readonly collaboration?: Parameters<typeof installThreadCollaborationRoutes>[1];
     readonly organization: Parameters<typeof installThreadOrganizationRoutes>[1];
     readonly steer: Parameters<typeof installThreadSteerRoutes>[1];
     readonly launch: Parameters<typeof installThreadLaunchRoutes>[1];
@@ -402,7 +404,7 @@ export function createApp(options: AppOptions): Hono {
   installManagedRuntimeAssetCachePolicy(app);
 
   // Include authentication/guard failures in the no-store policy as well.
-  const threadPaths = ['/api/me/thread-drafts', '/api/me/thread-drafts/*', '/api/threads/*', '/api/legacy-threads/*', '/api/projects/:id/threads', '/api/me/thread-organization', '/api/me/thread-organization/*'];
+  const threadPaths = ['/api/me/thread-drafts', '/api/me/thread-drafts/*', '/api/threads/*', '/api/legacy-threads/*', '/api/projects/:id/threads', '/api/me/thread-organization', '/api/me/thread-organization/*', '/api/me/thread-collaboration/*'];
   for (const path of threadPaths) {
     app.use(path, async (c, next) => {
       c.header('Cache-Control', 'no-store');
@@ -536,6 +538,7 @@ export function createApp(options: AppOptions): Hono {
     if (options.modelFavorites) installModelFavoritesRoutes(app, options.modelFavorites, principalOf);
     if (options.threadDrafts) installThreadDraftRoutes(app, options.threadDrafts, principalOf);
     if (options.humanThreads) {
+      if (options.humanThreads.collaboration) installThreadCollaborationRoutes(app, options.humanThreads.collaboration, principalOf);
       installThreadOrganizationRoutes(app, options.humanThreads.organization, principalOf);
       installThreadSteerRoutes(app, options.humanThreads.steer, principalOf);
       installThreadLaunchRoutes(app, options.humanThreads.launch, principalOf);

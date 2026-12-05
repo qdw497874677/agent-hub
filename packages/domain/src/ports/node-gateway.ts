@@ -15,6 +15,7 @@ import type { WorkspaceGroupGit } from './workspace-group-git.ts';
 import type { BranchSpec } from './agent-runtime.ts';
 
 export type ThreadSteerTarget = {sessionId:SessionId;workerId:string;startAttemptId:string;dispatchAttemptId:string;deliveryId:string;agentId:string;model:string};
+export type TeamThreadEnvironment = { readonly teamId: string; readonly projectId: string; readonly workspaceId: string; readonly workerId: string; readonly agentId: string; readonly model: string; readonly imageId: string; readonly volumeName: string };
 
 /**
  * Server → Worker 指令。从第一天就是双向的：只够回传执行事件的通道，
@@ -23,6 +24,7 @@ export type ThreadSteerTarget = {sessionId:SessionId;workerId:string;startAttemp
 export type WorkerCommand =
   | {
       readonly kind: 'start_session';
+      readonly teamThreadEnvironment?: TeamThreadEnvironment;
       /** Hub-only ownership evidence for starting a Thread's FIFO head. Not projected to wire. */
       readonly threadDeliveryId?: string;
       readonly sessionId: SessionId;
@@ -88,6 +90,8 @@ export type WorkerCommand =
       readonly deliveryId?: string;
       readonly startAttemptId?: string;
       readonly dispatchAttemptId?: string;
+      /** Hub-only Team isolation fence; only its opaque tuple digest is sent. */
+      readonly expectedTeamThreadEnvironment?: { readonly environment: TeamThreadEnvironment; readonly workspaceRoot: string };
       readonly turnModel?: { readonly head: import('../turn-model.ts').TurnModelHead; readonly generation: string; readonly agentSessionRef: string };
     }
   | { readonly kind: 'interrupt'; readonly sessionId: SessionId }
@@ -100,6 +104,7 @@ export type WorkerCommand =
       readonly approvalId: string;
       readonly decision: 'allow' | 'deny';
       readonly expectedTurnApproval?: { readonly startAttemptId: string; readonly dispatchAttemptId: string; readonly deliveryId: string };
+      readonly expectedTeamThreadEnvironment?: { readonly environment: TeamThreadEnvironment; readonly workspaceRoot: string };
       readonly author?: { readonly id: string; readonly name: string };
     }
   | { readonly kind: 'dispose'; readonly sessionId: SessionId };
@@ -161,6 +166,8 @@ export interface NodeGateway {
   supportsOpenCodeRelayCatalog?(workerId: string): boolean;
   supportsTurnReceipt?(sessionId: SessionId, workerId: string, startAttemptId: string): boolean;
   supportsTurnModel?(sessionId: SessionId, workerId: string, startAttemptId: string): boolean;
+  supportsTeamThreadEnvironment?(environment: TeamThreadEnvironment, workspaceRoot: string): boolean;
+  supportsTeamThreadGeneration?(sessionId: SessionId, workerId: string, startAttemptId: string, environment: TeamThreadEnvironment, workspaceRoot: string): boolean;
   supportsTurnApproval?(sessionId: SessionId, workerId: string, startAttemptId: string): boolean;
   /** Opaque identity of the current eligible connection, or null if unavailable. */
   sessionStartConnection?(workerId: string): string | null;

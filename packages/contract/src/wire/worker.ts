@@ -35,6 +35,17 @@ export const WORKER_CAPABILITY_MODEL_REVERIFY_V2 = 'model_reverify_v2';
 export const WORKER_CAPABILITY_MODEL_LIVE_INSPECT_V1 = 'model_live_inspect_v1';
 export const WORKER_CAPABILITY_OPTION_RECEIPT = 'option_receipt';
 export const WORKER_CAPABILITY_TURN_RECEIPT_V1 = 'turn_receipt_v1';
+export const WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1 = 'team_thread_environment_v1';
+export const WORKER_CAPABILITY_TEAM_THREAD_GENERATION_V1 = 'team_thread_generation_v1';
+
+/** Exact operator-approved OCI environment, not a generic directory label. */
+export const teamThreadEnvironmentSchema = z.object({
+  teamId: z.string().min(1).max(128), projectId: z.string().min(1).max(128),
+  workspaceId: z.string().min(1).max(128), workerId: z.string().min(1).max(128),
+  agentId: z.string().min(1).max(128), model: z.string().min(1).max(2048),
+  imageId: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+  volumeName: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/)
+}).strict();
 export const WORKER_CAPABILITY_TURN_MODEL_V1 = 'turn_model_v1';
 export const WORKER_CAPABILITY_TURN_APPROVAL_V1 = 'turn_approval_v1';
 export const WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1 = 'turn_approval_inspect_v1';
@@ -421,6 +432,7 @@ export const workerServiceLogSchema = z.object({
 });
 
 export const workerToServerSchema = z.union([
+  z.object({ type: z.literal('team_thread_environments_v1'), digests: z.array(z.string().regex(/^[0-9a-f]{64}$/)).max(128) }).strict(),
   z.object({ type: z.literal('development_browser_v1'), event: developmentBrowserEventSchema }).strict(),
   workerTurnReceiptV1Schema,
   z.object({ type: z.literal('workdir_terminal_data_v1'), epoch: workdirTerminalEpoch, terminalId: workdirTerminalId, data: z.string().max(131_072) }).strict(),
@@ -488,6 +500,7 @@ const relayDescriptorSchema = z.object({
 
 export const startSessionCommandSchema = z.object({
   kind: z.literal('start_session'),
+  teamThreadEnvironment: teamThreadEnvironmentSchema.optional(),
   sessionId: id,
   /** 容器会话（#221 步骤 7）不属于任何任务；运行时不读这个字段。 */
   taskId: id.nullable(),
@@ -577,7 +590,7 @@ export const serverToWorkerSchema = z.discriminatedUnion('kind', [
     capabilities: z.array(z.string().max(32)).max(16).optional()
   }),
   startSessionCommandSchema,
-  z.object({ kind: z.literal('prompt'), sessionId: id, text: z.string(), parts: z.array(promptPartSchema).default([]), deliveryId: z.string().max(128).optional(), startAttemptId: startAttemptIdSchema.optional(), dispatchAttemptId: dispatchAttemptIdSchema.optional(), expectedTurnModel: z.object({ agentId: z.string().min(1).max(2048), model: sessionStartModelCurrentSchema, agentSessionRef: branchAgentSessionRefSchema }).strict().optional(), messageOrigin: promptMessageOriginSchema.optional() }),
+  z.object({ kind: z.literal('prompt'), sessionId: id, text: z.string(), parts: z.array(promptPartSchema).default([]), deliveryId: z.string().max(128).optional(), startAttemptId: startAttemptIdSchema.optional(), dispatchAttemptId: dispatchAttemptIdSchema.optional(), expectedTeamThreadEnvironment: z.string().regex(/^[0-9a-f]{64}$/).optional(), expectedTurnModel: z.object({ agentId: z.string().min(1).max(2048), model: sessionStartModelCurrentSchema, agentSessionRef: branchAgentSessionRefSchema }).strict().optional(), messageOrigin: promptMessageOriginSchema.optional() }),
   z.object({ kind: z.literal('interrupt'), sessionId: id }),
   /** 手动压缩上下文（ADR 0020）。老 worker 不认，只记一条日志。 */
   z.object({ kind: z.literal('compact'), sessionId: id, instructions: z.string().max(2000).optional() }),
@@ -604,6 +617,7 @@ export const serverToWorkerSchema = z.discriminatedUnion('kind', [
     approvalId: z.string().min(1).max(256),
     decision: z.enum(['allow', 'deny']),
     expectedTurnApproval: z.object({ startAttemptId: startAttemptIdSchema, dispatchAttemptId: dispatchAttemptIdSchema, deliveryId: z.string().min(1).max(128) }).strict().optional(),
+    expectedTeamThreadEnvironment: z.string().regex(/^[0-9a-f]{64}$/).optional(),
     author: z.object({ id: z.string().max(200), name: z.string().max(200) }).optional()
   }),
   /** 「重新检测」：让 worker 立刻重新探测各 harness 是否可用。老 worker 不认，只记一条日志。 */

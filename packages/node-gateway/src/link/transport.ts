@@ -1,8 +1,12 @@
 import { WebSocket } from 'ws';
+import { teamThreadEnvironmentDigest, TEAM_THREAD_PROBE_INTERVAL_MS, TEAM_THREAD_PROOF_TTL_MS } from '../team-thread-environment.ts';
 import type { ServerToWorker, WorkerToServer } from '@agent-hub/contract';
 import {
   PROTOCOL_MISMATCH_CLOSE,
   WORKER_CAPABILITY_BRANCH_ATTEMPT,
+  WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1,
+  WORKER_CAPABILITY_TEAM_THREAD_GENERATION_V1,
+  teamThreadEnvironmentSchema,
   WORKER_CAPABILITY_DURABLE_DELIVERY,
   WORKER_CAPABILITY_METRICS,
   WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1,
@@ -67,6 +71,44 @@ export function installTransport(ctx: LinkCtx): Transport {
   let handlers: TransportHandlers | null = null;
   const origins = new WeakMap<object, WebSocket>();
   let browserSocket: WebSocket | null = null;
+  let teamProbeTimer: ReturnType<typeof setInterval> | null = null;
+  let teamProbeEpoch = 0;
+  const stopTeamProbe = (): void => {
+    teamProbeEpoch++;
+    if (teamProbeTimer) clearInterval(teamProbeTimer);
+    teamProbeTimer = null;
+    ctx.teamThreadProofs.clear(); ctx.teamThreadProofExpiresAt = 0;
+  };
+  function startTeamProbe(current: WebSocket): void {
+    stopTeamProbe();
+    const epoch = teamProbeEpoch;
+    let busy = false;
+    const tick = async (): Promise<void> => {
+      if (busy || !ctx.teamThreadEnvironmentAccepted || ctx.socket !== current || current.readyState !== WebSocket.OPEN) return;
+      busy = true;
+      // While a probe is running, the previous local proof is no longer usable.
+      ctx.teamThreadProofs.clear(); ctx.teamThreadProofExpiresAt = 0;
+      let digests: string[] = [];
+      try {
+        const entries = await options.teamThreadRuntime!.readyEnvironments();
+        if (entries.length > 128) throw new Error('too many environments');
+        for (const entry of entries) {
+          const parsed = teamThreadEnvironmentSchema.safeParse(entry.environment);
+          if (!parsed.success || parsed.data.workerId !== options.workerId || typeof entry.workspaceRoot !== 'string' || !entry.workspaceRoot || entry.workspaceRoot.length > 4096) throw new Error('invalid environment');
+          digests.push(teamThreadEnvironmentDigest(parsed.data, entry.workspaceRoot));
+        }
+        digests = [...new Set(digests)].sort();
+      } catch { digests = []; }
+      if (epoch === teamProbeEpoch && ctx.socket === current && current.readyState === WebSocket.OPEN && ctx.teamThreadEnvironmentAccepted) {
+        ctx.teamThreadProofs = new Set(digests); ctx.teamThreadProofExpiresAt = Date.now() + TEAM_THREAD_PROOF_TTL_MS;
+        try { current.send(JSON.stringify({ type: 'team_thread_environments_v1', digests } satisfies WorkerToServer)); } catch { stopTeamProbe(); }
+      }
+      busy = false;
+    };
+    void tick();
+    teamProbeTimer = setInterval(() => void tick(), TEAM_THREAD_PROBE_INTERVAL_MS);
+    teamProbeTimer.unref?.();
+  }
   const disconnectBrowser = (socket: WebSocket | null): void => {
     if (!socket || browserSocket !== socket) return;
     browserSocket = null;
@@ -302,6 +344,7 @@ export function installTransport(ctx: LinkCtx): Transport {
           // durable_delivery 无条件声明：本版 Worker 一定认带 deliveryId 的 prompt。
           // 项目 Git 导入只在显式注入导入器时声明：老 hub 不认识会丢掉这个字符串，不会误发。
           capabilities: [
+            ...(options.teamThreadRuntime && options.origin === 'remote' && options.credential ? [WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1, WORKER_CAPABILITY_TEAM_THREAD_GENERATION_V1] : []),
             ...(options.resources ? [WORKER_CAPABILITY_METRICS] : []),
             ...(options.gitBundleImport ? [WORKER_CAPABILITY_PROJECT_GIT_BUNDLE_IMPORT] : []),
             ...(options.managedRuntimeAssets ? [WORKER_CAPABILITY_MANAGED_RUNTIME_ASSETS_V1] : []),
@@ -340,6 +383,7 @@ export function installTransport(ctx: LinkCtx): Transport {
       if (ctx.watchdog) clearTimeout(ctx.watchdog);
       if (ctx.stableTimer) clearTimeout(ctx.stableTimer);
       if (ctx.socket === current) {
+        stopTeamProbe();
         disconnectBrowser(current);
         // Attach is synchronous on the message dispatch path. Detach before a
         // replacement socket can accept another attach; stale closes do nothing.
@@ -351,6 +395,7 @@ export function installTransport(ctx: LinkCtx): Transport {
         ctx.turnApprovalAccepted = false;
         ctx.turnApprovalInspectAccepted = false;
         ctx.threadSteerAccepted = false;
+        ctx.teamThreadEnvironmentAccepted = false;
         stopMetrics();
         if (ctx.welcomeTimer) clearTimeout(ctx.welcomeTimer);
       }
@@ -464,6 +509,8 @@ export function installTransport(ctx: LinkCtx): Transport {
         ctx.turnApprovalAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_APPROVAL_V1);
         ctx.turnApprovalInspectAccepted = ctx.turnApprovalAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_TURN_APPROVAL_INSPECT_V1);
         ctx.threadSteerAccepted = ctx.turnReceiptAccepted && !!command.accepts?.includes(WORKER_CAPABILITY_THREAD_STEER_V1);
+        ctx.teamThreadEnvironmentAccepted = !!options.teamThreadRuntime && options.origin === 'remote' && !!options.credential && !!command.accepts?.includes(WORKER_CAPABILITY_TEAM_THREAD_ENVIRONMENT_V1);
+        if (ctx.teamThreadEnvironmentAccepted) startTeamProbe(current); else stopTeamProbe();
         if (ctx.turnReceiptAccepted) {
           try {
             const queued = new Set(outbox.filter((frame) => frame.type === 'turn_receipt_v1').map((frame) => JSON.stringify(frame)));
@@ -515,6 +562,7 @@ export function installTransport(ctx: LinkCtx): Transport {
     selfCheck,
     reportInventory,
     close(): void {
+      stopTeamProbe();
       disconnectBrowser(ctx.socket);
       if (ctx.reconnectTimer) clearTimeout(ctx.reconnectTimer);
       if (probeTimer) clearInterval(probeTimer);

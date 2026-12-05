@@ -105,6 +105,7 @@ class AcpSession implements RuntimeSession {
   private readonly onOptions: (options: readonly RuntimeOption[]) => void;
   /** true（默认）：一轮结束只推 ended 事件，进程与事件队列都留着，下一句 prompt 直接复用。 */
   private readonly keepAlive: boolean;
+  private readonly cancelPermissions: boolean;
 
   pid(): number | null {
     return this.child.pid ?? null;
@@ -119,13 +120,16 @@ class AcpSession implements RuntimeSession {
     child: ChildProcessWithoutNullStreams,
     config: AcpAgentConfig,
     onOptions: (options: readonly RuntimeOption[]) => void,
-    keepAlive = true
+    keepAlive = true,
+    onTransportClosed?: () => void,
+    cancelPermissions = false
   ) {
     this.sessionId = sessionId;
     this.child = child;
     this.config = config;
     this.onOptions = onOptions;
     this.keepAlive = keepAlive;
+    this.cancelPermissions = cancelPermissions;
     this.codec = config.codec?.session() ?? null;
     this.promptResponses = config.codec?.id === 'opencode' ? new PromptResponseObserver() : null;
     // 一定要读 stderr：不读会写满管道把 agent 卡住；最后几行留着给空回合当线索（已脱敏）。
@@ -139,8 +143,10 @@ class AcpSession implements RuntimeSession {
         (raw) => raw as AcpChildUpdate,
         ({ params }) => this.onChildUpdate(params)
       )
-      // 平台替用户放行工具调用（与 yolo 模式一致）；agent 自己的 deny 规则仍生效。
+      // Isolated Team processes have no author approval channel; fail closed.
+      // Standalone sessions retain their existing auto-allow behavior.
       .onRequest('session/request_permission', ({ params }) => {
+        if (this.cancelPermissions) return { outcome: { outcome: 'cancelled' as const } };
         const allow = params.options.find((option) => option.kind.startsWith('allow')) ?? params.options[0];
         return allow
           ? { outcome: { outcome: 'selected' as const, optionId: allow.optionId } }
@@ -153,7 +159,8 @@ class AcpSession implements RuntimeSession {
     this.connection = app.connect(this.promptResponses ? this.promptResponses.wrap(stream) : stream);
     // 只有子进程真的退出才是会话终态。connection.closed 也会在 stdout 关掉而进程还活着时触发，
     // 单凭事件流断掉推 ended 等于替 agent 编造一个它没给的终态（更不能挂 deliveryId）。
-    child.once('exit', () => this.finish());
+    child.once('exit', () => { onTransportClosed?.(); this.finish(); });
+    if (onTransportClosed) void this.connection.closed.finally(onTransportClosed).catch(() => {});
     void this.connection.closed.catch((error: unknown) => {
       this.queue.push({ kind: 'diagnostic', level: 'error', text: `ACP 事件流中断：${(error as Error).message}` });
     });
@@ -394,7 +401,7 @@ class AcpSession implements RuntimeSession {
 
   private setOptions(raw: unknown): void {
     this.reportedModel = null;
-    if (this.config.id === 'opencode' && Array.isArray(raw)) {
+    if ((this.config.id === 'opencode' || this.cancelPermissions) && Array.isArray(raw)) {
       const models = raw.filter((option): option is Json => !!option && typeof option === 'object'
         && ((option as Json)['category'] === 'model' || ((option as Json)['id'] ?? (option as Json)['configId']) === 'model'));
       const model = models[0];
@@ -778,6 +785,15 @@ class AcpSession implements RuntimeSession {
 }
 
 export interface AcpRuntimeOptions {
+  /** Operator-controlled isolation: never merge host environment or use the ACP cwd to spawn. */
+  readonly isolatedProcess?: {
+    readonly cwd: string;
+    readonly env: Readonly<Record<string, string>>;
+    readonly acpCwd: string;
+    readonly onTransportClosed: () => void;
+    /** Require raw modern ACP model confirmation, not a legacy or projected option. */
+    readonly requireReportedModel?: string;
+  };
   /** 覆盖默认能力矩阵（例如 Grok 的模型清单在启动前就问得出来）。 */
   readonly descriptor?: AgentDescriptor;
   /**
@@ -810,18 +826,18 @@ export function createAcpRuntime(config: AcpAgentConfig, options: AcpRuntimeOpti
           let launch: AcpLaunch = config.launch ? await config.launch(spec.assets) : {};
           if (spec.provider && config.providerLaunch) launch = await config.providerLaunch(spec.sessionId, spec.provider, launch);
           const child = spawn(config.command, [...(launch.args ?? config.args)], {
-            cwd: spec.workspaceRoot,
+            cwd: options.isolatedProcess?.cwd ?? spec.workspaceRoot,
             stdio: ['pipe', 'pipe', 'pipe'],
-            ...(config.env || launch.env ? { env: { ...process.env, ...config.env, ...launch.env } } : {})
+            ...(options.isolatedProcess ? { env: options.isolatedProcess.env } : config.env || launch.env ? { env: { ...process.env, ...config.env, ...launch.env } } : {})
           });
           child.on('error', () => {});
-          session = new AcpSession(spec.sessionId, child, config, (reported) => options.onOptions?.(spec.sessionId, reported), options.keepAlive ?? true);
+          session = new AcpSession(spec.sessionId, child, config, (reported) => options.onOptions?.(spec.sessionId, reported), options.keepAlive ?? true, options.isolatedProcess?.onTransportClosed, !!options.isolatedProcess);
           session.tools = spec.tools;
           session.mcp = spec.mcp;
           session.toolShim = options.toolShim;
           session.launchMeta = launch.sessionMeta;
           if (options.onTurnRef) session.onTurnRef = (turnRef, deliveryId) => options.onTurnRef?.(spec.sessionId, turnRef, deliveryId);
-          const outcome = await session.openBranchAttempt(spec.workspaceRoot, spec.branch);
+          const outcome = await session.openBranchAttempt(options.isolatedProcess?.acpCwd ?? spec.workspaceRoot, spec.branch);
           if (outcome === 'unknown' || outcome === 'both_failed') {
             await session.dispose();
             return { state: outcome };
@@ -855,9 +871,9 @@ export function createAcpRuntime(config: AcpAgentConfig, options: AcpRuntimeOpti
         launch = config.launch ? await config.launch(spec.assets) : {};
         if (spec.provider && config.providerLaunch) launch = await config.providerLaunch(spec.sessionId, spec.provider, launch);
         child = spawn(config.command, [...(launch.args ?? config.args)], {
-          cwd: spec.workspaceRoot,
+          cwd: options.isolatedProcess?.cwd ?? spec.workspaceRoot,
           stdio: ['pipe', 'pipe', 'pipe'],
-          ...(config.env || launch.env ? { env: { ...process.env, ...config.env, ...launch.env } } : {})
+          ...(options.isolatedProcess ? { env: options.isolatedProcess.env } : config.env || launch.env ? { env: { ...process.env, ...config.env, ...launch.env } } : {})
         });
       } catch (error) {
         return { ok: false, error: unavailable(`无法启动 ${config.label}：${(error as Error).message}`) };
@@ -867,7 +883,7 @@ export function createAcpRuntime(config: AcpAgentConfig, options: AcpRuntimeOpti
 
       const session = new AcpSession(spec.sessionId, child, config, (reported) => {
         options.onOptions?.(spec.sessionId, reported);
-      }, options.keepAlive ?? true);
+      }, options.keepAlive ?? true, options.isolatedProcess?.onTransportClosed, !!options.isolatedProcess);
       session.tools = spec.tools;
       session.mcp = spec.mcp;
       session.toolShim = options.toolShim;
@@ -879,7 +895,7 @@ export function createAcpRuntime(config: AcpAgentConfig, options: AcpRuntimeOpti
         return { ok: false, error: unavailable(`${config.label} 不能从某条消息原生分叉`) };
       }
       try {
-        await session.open(spec.workspaceRoot, ref, spec.resume ? null : (spec.branch ?? null), spec.requireModelResume);
+        await session.open(options.isolatedProcess?.acpCwd ?? spec.workspaceRoot, ref, spec.resume ? null : (spec.branch ?? null), spec.requireModelResume);
       } catch (error) {
         await session.dispose();
         return { ok: false, error: unavailable(`${config.label} 握手失败：${(error as Error).message}`) };
@@ -904,6 +920,10 @@ export function createAcpRuntime(config: AcpAgentConfig, options: AcpRuntimeOpti
         return changed;
       }
 
+      if (options.isolatedProcess?.requireReportedModel !== undefined && session.reportedModelCurrent() !== options.isolatedProcess.requireReportedModel) {
+        await session.dispose();
+        return { ok: false, error: unavailable('ACP did not report the exact isolated model') };
+      }
       if (spec.requireModelResume && (!session.options().some((option) => option.id === 'model' && option.current === requestedModel)
         || session.nativeSessionRef() !== ref)) {
         await session.dispose();

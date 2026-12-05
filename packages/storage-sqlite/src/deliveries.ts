@@ -20,7 +20,7 @@ export function insertPromptInQueue(db: DatabaseSync, incoming: Delivery, insert
   }
   const stored: Delivery = { ...incoming, state: 'queued', nextAt: head ? null : incoming.nextAt };
   const columns = ['id', 'session_id', 'seq', 'kind', 'payload', 'state', 'attempt', 'next_at', 'last_error', 'created_at', 'updated_at'];
-  const sql = insertOnly ? `INSERT INTO message_delivery(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})` : upsertSql('message_delivery', columns);
+  const sql = insertOnly ? `INSERT INTO message_delivery(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})` : `${upsertSql('message_delivery', columns)} WHERE NOT EXISTS (SELECT 1 FROM managed_delivery_cancellations WHERE delivery_id=message_delivery.id)`;
   db.prepare(sql).run(stored.id, stored.sessionId, stored.seq, stored.kind, JSON.stringify(stored.payload), stored.state, stored.attempt, stored.nextAt, stored.lastError, stored.createdAt, stored.updatedAt);
   return { delivery: stored, send: !head };
 }
@@ -33,6 +33,7 @@ export function createSqliteDeliveries(db: DatabaseSync): DeliveryQueue {
     next_at INTEGER, last_error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
   db.exec('CREATE INDEX IF NOT EXISTS message_delivery_due ON message_delivery(state, next_at)');
   db.exec('CREATE INDEX IF NOT EXISTS message_delivery_session ON message_delivery(session_id, created_at)');
+  db.exec('CREATE TABLE IF NOT EXISTS managed_delivery_cancellations (delivery_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL)');
   const columns = new Set((db.prepare('PRAGMA table_info(message_delivery)').all() as { name: string }[]).map((c) => c.name));
   for (const column of ['dispatch_worker_id', 'dispatch_start_attempt_id', 'dispatch_attempt_id', 'dispatch_after_seq']) {
     if (!columns.has(column)) db.exec(`ALTER TABLE message_delivery ADD COLUMN ${column} ${column === 'dispatch_after_seq' ? 'INTEGER' : 'TEXT'}`);
@@ -42,9 +43,9 @@ export function createSqliteDeliveries(db: DatabaseSync): DeliveryQueue {
     id: r.id, sessionId: r.session_id, seq: r.seq, kind: r.kind as Delivery['kind'], payload: JSON.parse(r.payload) as unknown,
     state: r.state as Delivery['state'], attempt: r.attempt, nextAt: r.next_at, lastError: r.last_error, createdAt: r.created_at, updatedAt: r.updated_at
   });
-  const upsert = db.prepare(upsertSql('message_delivery', [
+  const upsert = db.prepare(`${upsertSql('message_delivery', [
     'id', 'session_id', 'seq', 'kind', 'payload', 'state', 'attempt', 'next_at', 'last_error', 'created_at', 'updated_at'
-  ]));
+  ])} WHERE NOT EXISTS (SELECT 1 FROM managed_delivery_cancellations WHERE delivery_id=message_delivery.id)`);
   const byId = db.prepare('SELECT * FROM message_delivery WHERE id = ?');
   const pending = db.prepare(`SELECT * FROM message_delivery WHERE session_id = ? AND kind = 'prompt'
     AND state IN ('queued','sending','undelivered') ORDER BY created_at, seq, id`);

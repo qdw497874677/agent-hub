@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { ServerToWorker, SessionEventDto } from '@agent-hub/contract';
 import { RpcFailure, assetsFetch, assetsSync, branchAgentSessionRefSchema, modelResumeInspect, modelResumePrepare, providerTest, sessionStartModelCurrentSchema, sessionStartReadyOptionsSchema, turnApprovalInspect, threadSteerInspect, threadSteerWrite } from '@agent-hub/contract';
+import { teamThreadEnvironmentDigest } from '../team-thread-environment.ts';
 import { allowsFor, asSessionId, asTaskId, isUnknownOutcomeEnded, withExecutableArg } from '@agent-hub/domain';
 import type { RuntimeSession, SessionEvent, StartSpec } from '@agent-hub/domain';
 import { authHeaders } from '../provider-proxy.ts';
@@ -52,7 +53,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
    */
   const startupWiring = new Map<string, string>();
   type StartCommand = Extract<ServerToWorker, { kind: 'start_session' }>;
-  type Generation = { token: string; sessionId: string; agentId: string; startAttemptId?: string; origin?: object; session?: RuntimeSession; ready: boolean; reused?: boolean; operationEpoch?: number };
+  type Generation = { token: string; sessionId: string; agentId: string; startAttemptId?: string; origin?: object; session?: RuntimeSession; ready: boolean; reused?: boolean; operationEpoch?: number; teamThreadEnvironmentDigest?: string };
   // A start fences immediately, not when its serialized work eventually begins.
   const generations = new Map<string, Generation>();
   const activePrompts = new Map<string, number>();
@@ -744,6 +745,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     })();
   }
 
+  const teamThreadSessions = new WeakSet<RuntimeSession>();
   async function startSession(command: StartCommand, generation: Generation, strictPrevious?: RuntimeSession | null): Promise<void> {
     const fail = (reason: 'runtime' | 'configuration'): void => {
       if (keyed(command)) result(generation, 'failed', reason);
@@ -754,7 +756,21 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     const send = (frame: Parameters<Transport['send']>[0]): void => {
       if (generations.get(command.sessionId) === generation) transport.send(frame);
     };
-    const runtime = options.runtimes.find((candidate) => candidate.descriptor.id === command.agentId);
+    const environment = command.teamThreadEnvironment;
+    const socket = ctx.socket;
+    const validEnvironment = (): boolean => !!environment && !!options.teamThreadRuntime && !!socket && socket.readyState === 1
+      && ctx.socket === socket && ctx.accepted && ctx.teamThreadEnvironmentAccepted && transport.isOrigin(command, socket)
+      && Date.now() < ctx.teamThreadProofExpiresAt && ctx.teamThreadProofs.has(teamThreadEnvironmentDigest(environment, command.workspaceRoot))
+      && !denial(ctx, 'sessions') && keyed(command) && environment.workerId === options.workerId && environment.agentId === command.agentId
+      && command.options['model'] === environment.model && Object.keys(command.options).every((key) => key === 'model')
+      && command.resume === null && !command.branch && !command.branchAttemptId && !command.requireModelResume && !command.requireModelResumeCutover
+      && !command.tools && !command.mcp?.length && !command.provider && !command.assetIds?.length
+      && (!command.assetDigests || Object.keys(command.assetDigests).length === 0);
+    if (environment && !validEnvironment()) return fail('configuration');
+    const runtime = environment
+      ? await options.teamThreadRuntime!.resolve({ environment, workspaceRoot: command.workspaceRoot }).catch(() => null)
+      : options.runtimes.find((candidate) => candidate.descriptor.id === command.agentId);
+    if (environment && (!validEnvironment() || generations.get(command.sessionId) !== generation || runtime?.descriptor.id !== command.agentId)) return fail('configuration');
     if (!runtime) {
       if (keyed(command)) return fail('configuration');
       send({
@@ -823,7 +839,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       send({ type: 'event', sessionId: command.sessionId, event: { kind: 'ended', outcome: 'failed', reason: `${command.agentId} 不支持 ${command.provider.protocol} 协议的模型提供商` } });
       return;
     }
-    const assets = await options.assets
+    const assets = environment ? undefined : await options.assets
       ?.current(new Set(command.assetIds ?? []), command.assetDigests)
       .catch((failure: Error) => {
         // 读不到本机资产清单 = 这次一个都不给（fail-closed），别把整条会话拖死。
@@ -880,7 +896,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       const sameRuntime = sessionAgents.get(command.sessionId) === command.agentId
         && workspaces.get(command.sessionId) === command.workspaceRoot
         && sessionProviders.get(command.sessionId) === providerKey;
-      const reusable = !strictResume && !spec.branch && sameRuntime && !wiringChanged;
+      const reusable = !environment && !teamThreadSessions.has(previous) && !strictResume && !spec.branch && sameRuntime && !wiringChanged;
       if (reusable) {
         generation.session = previous;
         generation.reused = true;
@@ -963,7 +979,9 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       attested = { outcome: result.outcome, agentSessionRef: result.agentSessionRef };
       started = { ok: true, value: result.session };
     } else {
+      if (environment && (!validEnvironment() || generations.get(command.sessionId) !== generation)) return fail('configuration');
       started = await runtime.start(spec);
+      if (environment && started.ok) teamThreadSessions.add(started.value);
     }
     if (spec.branch && command.branchAttemptId === undefined) {
       // ADR 0028 Q5：原生分叉没成就退回「新开一条空会话」，告诉 hub 改用摘要交接——不能让用户卡在一条起不来的会话上
@@ -997,6 +1015,11 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       return;
     }
 
+    if (environment && (!validEnvironment() || generations.get(command.sessionId) !== generation)) {
+      await started.value.dispose().catch(() => undefined);
+      return fail('configuration');
+    }
+
     const session = started.value;
     generation.session = session;
     sessions.set(command.sessionId, session);
@@ -1009,7 +1032,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     watchSession(command.sessionId, session);
     if (keyed(command) && generations.get(command.sessionId) === generation) {
       let ready = false;
-      try { const prepared = await session.prepareForPrompt?.(); ready = !prepared || prepared.ok; } catch { /* classified below */ }
+      try { const prepared = await session.prepareForPrompt?.(); ready = (!prepared || prepared.ok) && (!environment || validEnvironment()); } catch { /* classified below */ }
       if (!ready) {
         if (sessions.get(command.sessionId) === session) {
           sessions.delete(command.sessionId);
@@ -1041,6 +1064,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
       }
     }
     generation.session = session;
+    if (environment) generation.teamThreadEnvironmentDigest = teamThreadEnvironmentDigest(environment, command.workspaceRoot);
     generation.ready = true;
     send({
       type: 'status',
@@ -1095,6 +1119,11 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     if (command.kind === 'start_session') {
       const sessionId = command.sessionId;
       const generation = newGeneration(command);
+      const existingSession = sessions.get(sessionId);
+      if (existingSession && teamThreadSessions.has(existingSession) && !command.teamThreadEnvironment) {
+        if (keyed(command)) result(generation, 'failed', 'configuration');
+        return;
+      }
       const reservation = reservationOf(sessionId);
       if (reservation || command.requireModelResumeCutover) {
         if (!reservation || !reservation.cutover || reservation.cutting || !command.requireModelResume || !command.requireModelResumeCutover
@@ -1188,6 +1217,28 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
     if (pendingStart) await pendingStart;
     const session = sessions.get(sessionId);
     const generation = generations.get(sessionId);
+    const teamMatches = (): boolean => {
+      if (command.kind !== 'prompt' && command.kind !== 'approval') return true;
+      const expected = command.expectedTeamThreadEnvironment;
+      if (!expected) return !session || !teamThreadSessions.has(session);
+      const attempt = command.kind === 'prompt' ? command.startAttemptId : command.expectedTurnApproval?.startAttemptId;
+      return !!session && teamThreadSessions.has(session) && !!generation?.ready && generation.session === session && generation.startAttemptId === attempt
+        && generation.teamThreadEnvironmentDigest === expected && !!ctx.socket && ctx.socket.readyState === 1 && ctx.accepted && ctx.teamThreadEnvironmentAccepted
+        && !!generation.origin && transport.isOrigin(generation.origin as ServerToWorker, ctx.socket) && transport.isOrigin(command, ctx.socket)
+        && !denial(ctx, 'sessions') && Date.now() < ctx.teamThreadProofExpiresAt && ctx.teamThreadProofs.has(expected);
+    };
+    if (!teamMatches()) {
+      if (command.kind === 'prompt') refusePrompt(command);
+      return;
+    }
+    if (session && teamThreadSessions.has(session)) {
+      if (command.kind === 'set_option') return;
+      if (command.kind === 'prompt' && (command.parts.length > 0 || !ctx.accepted || !ctx.teamThreadEnvironmentAccepted || !ctx.socket
+        || ctx.socket.readyState !== 1 || !transport.isOrigin(command, ctx.socket) || denial(ctx, 'sessions'))) {
+        refusePrompt(command);
+        return;
+      }
+    }
     if (command.kind === 'prompt') {
       const matches = (): boolean => {
         if (reservationOf(sessionId)) return false;
@@ -1229,7 +1280,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
         return;
       }
       if (command.deliveryId && (seenDeliveries.has(command.deliveryId) || activeDeliveries.has(command.deliveryId))) return;
-      if (!matches() || !modelMatches()) { refuse(); return; }
+      if (!matches() || !modelMatches() || !teamMatches()) { refuse(); return; }
       if (command.dispatchAttemptId !== undefined) {
         if (ctx.closed) return;
         if (!command.deliveryId || !command.startAttemptId || !ctx.turnOutbox || !ctx.turnReceiptAccepted || !transport.isOrigin(command, ctx.socket!)) { refuse(); return; }

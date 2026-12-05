@@ -74,7 +74,7 @@ export type { AgentRuntime, BranchSpec, RuntimeBranchStartResult, RuntimeSession
 export type { SessionEventStream, SessionStreamFrame } from './ports/event-stream.ts';
 export type { ResourceProbe } from './ports/resource-probe.ts';
 export type { WorkerMetrics } from './ports/worker-metrics.ts';
-export type { NodeGateway, ThreadSteerTarget, WorkerCommand, DispatchOutcome, SessionStartReadiness, ServiceGateway, ServiceStartInput, ServiceRuntime, ProcessInfo } from './ports/node-gateway.ts';
+export type { NodeGateway, ThreadSteerTarget, TeamThreadEnvironment, WorkerCommand, DispatchOutcome, SessionStartReadiness, ServiceGateway, ServiceStartInput, ServiceRuntime, ProcessInfo } from './ports/node-gateway.ts';
 export type { NodeProvisioner } from './ports/node-provisioner.ts';
 export type { CapacityPolicy, AdmissionRequest } from './ports/capacity-policy.ts';
 export type { DirectoryEntry, WorkspaceFS } from './ports/workspace-fs.ts';
@@ -116,6 +116,7 @@ export * from './request-replay.ts';
 export * from './use-cases/task-creation.ts';
 export * from './use-cases/work-log.ts';
 export * from './use-cases/sessions.ts';
+export * from './use-cases/team-thread-binding.ts';
 export * from './use-cases/start-session.ts';
 export * from './use-cases/stall.ts';
 export * from './use-cases/canvas.ts';

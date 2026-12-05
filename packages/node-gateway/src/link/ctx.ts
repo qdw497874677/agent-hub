@@ -47,6 +47,14 @@ export interface WorkerLinkOptions {
    */
   readonly onCredentialRotate?: (credential: string) => Promise<boolean>;
   readonly runtimes: readonly AgentRuntime[];
+  /** Trusted operator-supplied isolated OCI implementation; absent means unavailable.
+   * Must independently validate the exact tuple and workspace mapping on every start,
+   * and return only a new isolated runtime with no inherited credentials or host RPCs. */
+  readonly teamThreadRuntime?: {
+    /** Re-probe operator-approved entries and backend isolation prerequisites. Throw on probe failure. */
+    readyEnvironments(): Promise<readonly { readonly environment: import('@agent-hub/domain').TeamThreadEnvironment; readonly workspaceRoot: string }[]>;
+    resolve(input: { readonly environment: import('@agent-hub/domain').TeamThreadEnvironment; readonly workspaceRoot: string }): Promise<AgentRuntime | null>;
+  };
   /**
    * hub 下发了新的运行时别名（CAP-1）。worker 自己重建 harness 注册表并就地替换 runtimes：
    * 新建会话用新别名，正在跑的会话不受影响。不给 = 不支持热更新（老 worker 行为）。
@@ -214,6 +222,9 @@ export interface LinkCtx {
   turnApprovalAccepted: boolean;
   turnApprovalInspectAccepted: boolean;
   threadSteerAccepted: boolean;
+  teamThreadEnvironmentAccepted: boolean;
+  teamThreadProofs: Set<string>;
+  teamThreadProofExpiresAt: number;
   /** 模型提供商的本机中继（ADR 0013）：只听 loopback，按会话发令牌。 */
   readonly providerRelay: ProviderRelay;
   /** 经 hub 中转时 hub 给的是路径：按自己连的 hub 地址补全（ws→http，去掉 /worker）。 */
@@ -291,6 +302,9 @@ export function createLinkCtx(options: WorkerLinkOptions): LinkCtx {
     turnApprovalAccepted: false,
     turnApprovalInspectAccepted: false,
     threadSteerAccepted: false,
+    teamThreadEnvironmentAccepted: false,
+    teamThreadProofs: new Set(),
+    teamThreadProofExpiresAt: 0,
     providerRelay: createProviderRelay(),
     hubHttp,
     socket: null,

@@ -7,12 +7,13 @@ export interface ApprovalAction { bindingId: string; approvalId: string; turnId:
 export interface ManagedEvent { cursor: number; bindingId?: string; sessionId?: string; sourceSeq?: number; at: number; agentId?: string; model?: string; event: Record<string, unknown>; action?: ApprovalAction }
 export const choiceKey = (choice: Pick<ManagedChoice, 'agentId' | 'model'>) => JSON.stringify([choice.agentId, choice.model]);
 
-const labels: Record<string, string> = { prompt: '你', steer: '你 · 补充当前轮', text: '回复', thinking: '思考', tool_call: '工具调用', tool_result: '工具结果', artifact: '产物', ended: '本轮结束', diagnostic: '提示', context_usage: '上下文', compaction: '上下文整理', approval: '审批记录', subagent: '子会话', unavailable: '记录不可显示' };
+const labels: Record<string, string> = { prompt: '消息', steer: '补充当前轮', text: '回复', thinking: '思考', tool_call: '工具调用', tool_result: '工具结果', artifact: '产物', ended: '本轮结束', diagnostic: '提示', context_usage: '上下文', compaction: '上下文整理', approval: '审批记录', subagent: '子会话', unavailable: '记录不可显示' };
 
 /** Event origin is never inferred from the currently selected draft recipient. */
-export function ManagedTimeline({ events, sourceLabel, hasMore, loading, error, onMore, onRetry, approval }: {
+export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loading, error, onMore, onRetry, approval }: {
   events: readonly ManagedEvent[];
   sourceLabel: (event: ManagedEvent) => string | null;
+  accountId: string;
   hasMore: boolean;
   loading: boolean;
   error: string | null;
@@ -38,9 +39,11 @@ export function ManagedTimeline({ events, sourceLabel, hasMore, loading, error, 
       const kind = typeof event.kind === 'string' ? event.kind : 'unavailable';
       const details = [event.title, event.text, event.delta, event.detail, event.name, event.input, event.output, event.path, event.reason, event.decision, event.outcome, event.phase].filter((value): value is string => typeof value === 'string' && value.length > 0);
       const origin = sourceLabel(item);
+      const author = event.author && typeof event.author === 'object' ? event.author as { id?: unknown; name?: unknown } : null;
+      const authorLabel = author && typeof author.id === 'string' && author.id === accountId ? '你' : author && typeof author.name === 'string' && author.name.trim() ? author.name : '发送者';
       if (kind === 'tool_call' || kind === 'tool_result') return <details key={item.cursor} className="text-meta text-secondary"><summary className="cursor-pointer">{labels[kind]}{typeof event.name === 'string' ? ` · ${event.name}` : ''}</summary>{details.slice(1).map((value, i) => <pre key={i} className="whitespace-pre-wrap break-words">{value}</pre>)}</details>;
       return <article key={item.cursor} className="rounded-md border border-hair bg-panel px-4 py-3">
-        <h2 className="text-meta text-tertiary">{labels[kind] ?? '记录'}{origin && kind !== 'prompt' ? ` · ${origin}` : ''}</h2>
+        <h2 className="text-meta text-tertiary">{kind === 'prompt' ? authorLabel : labels[kind] ?? '记录'}{origin && kind !== 'prompt' ? ` · ${origin}` : ''}</h2>
         {details.map((value, i) => kind === 'text' ? <LogMarkdown key={i} body={value} className="mt-1 break-words text-chat text-primary" /> : <p key={i} className="mt-1 whitespace-pre-wrap break-words text-sub text-primary">{value}</p>)}
         {kind === 'approval' ? approval?.(item) : null}
       </article>;

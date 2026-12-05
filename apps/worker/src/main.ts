@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { consumeWorkerCredentials, rewriteCredentialEnv } from './credential-env.ts';
+import { createTeamThreadOciBackend } from './team-thread-oci.ts';
 import { workdirTerminalEnabled, workdirTerminalManaged } from './workdir-terminal-config.ts';
 import { arch, homedir, hostname, platform } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -451,6 +452,7 @@ const serviceHost = createServiceHost({
 });
 
 const link = connectWorkerLink({
+  ...(origin==='remote' && credential ? {teamThreadRuntime:createTeamThreadOciBackend(env['WORKER_TEAM_THREAD_ENVIRONMENTS'],workerId)} : {}),
   ...(remoteDevelopmentBrowser ? { developmentBrowser: remoteDevelopmentBrowser } : {}),
   turnReceiptDir: join(stateDir, 'turn-receipts-v1'),
   ...(inventory ? { inventory } : {}),
