@@ -261,6 +261,8 @@ export interface ToolWiringInput {
   /** Bot v2（ADR 0040）：只在 AGENT_HUB_BOTS_V2=1 时传入；scope 'bot' 只签给 bot_chats 会话。 */
   readonly botTools?: ToolProvider;
   readonly projectSessionScopeCap?: NonNullable<Parameters<typeof createToolGateway>[0]['scopeCap']>;
+  /** Bot v2 P6：巡视会话只能用只读工具。 */
+  readonly toolGuard?: NonNullable<Parameters<typeof createToolGateway>[0]['toolGuard']>;
 }
 
 /** 工具网关：把各工具 provider 按会话/项目权限接起来；main 只拿回网关给 worker 中转。 */
@@ -282,6 +284,7 @@ export function wireTools(input: ToolWiringInput): ToolGateway {
     toolGrants: store.toolGrants,
     tokens: createTokenIssuer(),
     scopeCap: input.projectSessionScopeCap,
+    ...(input.toolGuard ? { toolGuard: input.toolGuard } : {}),
     providers: [createTaskToolProvider(deps), createMessageToolProvider(messageBus, groupChat), createMemoryToolProvider(memoryService), createContextToolProvider(contextService),
       ...(input.projectSessionTools ? [input.projectSessionTools] : []),
       ...(input.projectRepositoryTools ? [input.projectRepositoryTools] : []),

@@ -34,6 +34,8 @@ export interface BotRoutineSetting {
   readonly on: boolean;
   /** look around：'every-4h' | 'twice-daily' | 'mornings'；tidy up：'night' | 'week'。 */
   readonly every: string;
+  /** 巡视：主人想让它重点看的（可选，≤300 字）。 */
+  readonly focus?: string;
 }
 
 export interface BotSettings {

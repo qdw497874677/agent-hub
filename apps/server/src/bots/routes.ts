@@ -27,6 +27,7 @@ const automationTrigger = z.union([
   z.object({ kind: z.literal('every'), everyMin: z.number().int() }).strict(),
   z.object({ kind: z.literal('once'), at: z.number().int() }).strict()
 ]);
+const routinePatch = z.object({ on: z.boolean().optional(), every: z.string().max(20).optional(), focus: z.string().max(300).optional() }).strict();
 const runsIn = z.string().regex(/^(new|main|chat:[A-Za-z0-9_-]{1,80})$/);
 const automationCreate = z.object({ name: z.string().min(1).max(60), prompt: z.string().min(1).max(4000), trigger: automationTrigger, runsIn: runsIn.optional(), resultsTo: z.enum(['chat', 'none']).optional(), enabled: z.boolean().optional() }).strict();
 const automationPatch = z.object({ name: z.string().min(1).max(60).optional(), prompt: z.string().min(1).max(4000).optional(), trigger: automationTrigger.optional(), runsIn: runsIn.optional(), resultsTo: z.enum(['chat', 'none']).optional(), enabled: z.boolean().optional() }).strict();
@@ -168,6 +169,20 @@ export function installBotsV2Routes(app: Hono<any>, service: BotsV2Service, prin
   });
   app.delete(`${base}/:id/automations/:aid`, async (c) => send(c, await service.automations.removeFor(principalOf(c), c.req.param('id'), c.req.param('aid'))));
   app.post(`${base}/:id/automations/:aid/run`, async (c) => send(c, await service.automations.runFor(principalOf(c), c.req.param('id'), c.req.param('aid')), 202));
+  app.get('/api/v2/automation-templates', (c) => c.json(service.automations.templates()));
+  app.post(`${base}/:id/automations/from-template`, async (c) => {
+    const parsed = z.object({ templateId: z.string().min(1).max(40) }).strict().safeParse(await json(c));
+    if (!parsed.success) return bad(c, '要给 templateId');
+    return send(c, await service.automations.createFromTemplate(principalOf(c), c.req.param('id'), parsed.data.templateId), 201);
+  });
+  app.get(`${base}/:id/routines`, async (c) => send(c, await service.routines.view(principalOf(c), c.req.param('id'))));
+  app.patch(`${base}/:id/routines/:kind`, async (c) => {
+    const parsed = routinePatch.safeParse(await json(c));
+    if (!parsed.success) return bad(c, '例行参数不对');
+    return send(c, await service.routines.set(principalOf(c), c.req.param('id'), c.req.param('kind'), parsed.data));
+  });
+  app.post(`${base}/:id/routines/:kind/run`, async (c) => send(c, await service.routines.runNow(principalOf(c), c.req.param('id'), c.req.param('kind')), 202));
+  app.post(`${base}/:id/routines/runs/:rid/undo`, async (c) => send(c, await service.routines.undo(principalOf(c), c.req.param('id'), c.req.param('rid'))));
   app.get(`${base}/:id/channels`, async (c) => send(c, await service.channels.list(principalOf(c), c.req.param('id'))));
   app.get('/api/v2/channel-sources', (c) => c.json(service.channels.sources()));
   app.post(`${base}/:id/channels`, async (c) => {

@@ -1079,6 +1079,7 @@ toolGateway = wireTools({
       return cap && botsV2?.isBound(session.id) ? [...cap, BOT_TOOL_SCOPE] : cap;
     }
     : projectSessionGrant.toolScopeCap,
+  ...(botsV2Enabled ? { toolGuard: async (sessionId: string, tool: string) => (botsV2 ? botsV2.toolGuard(sessionId, tool) : null) } : {}),
   // 懒转发：botsV2 在工具装配之后才建；每次调用时再取，后续阶段加的工具方法也自动跟上。
   ...(botsV2Enabled ? { botTools: createBotToolProvider(new Proxy({} as BotToolsPort, {
     get: (_target, key) => {
@@ -1694,8 +1695,10 @@ const botDeps = {
   detach: (actor: Parameters<typeof groupChat.detachAgent>[0], projectId: Parameters<typeof groupChat.detachAgent>[1], name: string) => groupChat.detachAgent(actor, projectId, name)
 };
 if (botsV2Enabled) {
-  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub, channelReply, log, fake: fakeChannelHooks });
+  botsV2 = createBotsV2Service(deps, store, { ...botDeps, policy: deps.access }, { pending: createSqliteBotWork(store.db), automationsHub: () => connectorHub, channelReply, log, fake: fakeChannelHooks, providers: providerRepo });
   // P4：一次性提醒到点就跑，跑完的删掉。
+  // P6 后台例行：每分钟看一次谁到点（默认都关）。
+  schedules.every(60_000, () => void botsV2?.routines.tick().catch((error: unknown) => log(`Bot 后台例行失败：${String(error)}`)));
   schedules.every(5_000, () => void botsV2?.automations.onceTick().catch((error: unknown) => log(`Bot 一次性提醒失败：${String(error)}`)));
   // P2：worker 回合结束 → 报告回到派活的 chat。
   const v2 = botsV2;

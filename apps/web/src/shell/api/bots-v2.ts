@@ -104,8 +104,18 @@ export const botsV2Api = {
   channelSources: () => call<{ id: string; label?: string; kinds: string[] }[]>('/api/v2/channel-sources'),
   createChannel: (id: string, input: { connector: string; kind: string; name: string; params?: Record<string, string> }) => post<BotV2Channel>(`${b(id)}/channels`, input),
   removeChannel: (id: string, cid: string) => call<{ removed: string }>(`${b(id)}/channels/${encodeURIComponent(cid)}`, { method: 'DELETE' }),
-  runAutomation: (id: string, aid: string) => post<{ queued: true }>(`${b(id)}/automations/${encodeURIComponent(aid)}/run`, {})
+  runAutomation: (id: string, aid: string) => post<{ queued: true }>(`${b(id)}/automations/${encodeURIComponent(aid)}/run`, {}),
+  automationTemplates: () => call<BotV2Template[]>('/api/v2/automation-templates'),
+  createFromTemplate: (id: string, templateId: string) => post<BotV2Automation>(`${b(id)}/automations/from-template`, { templateId }),
+  routines: (id: string) => call<BotV2Routines>(`${b(id)}/routines`),
+  setRoutine: (id: string, kind: string, patch: { on?: boolean; every?: string; focus?: string }) => call<BotV2Routines>(`${b(id)}/routines/${encodeURIComponent(kind)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  runRoutine: (id: string, kind: string) => post<{ runId: string }>(`${b(id)}/routines/${encodeURIComponent(kind)}/run`, {}),
+  undoRoutine: (id: string, runId: string) => post<unknown>(`${b(id)}/routines/runs/${encodeURIComponent(runId)}/undo`, {})
 };
+export interface BotV2Template { readonly id: string; readonly name: string; readonly description: string }
+export interface BotV2RoutineRun { readonly id: string; readonly at: number; readonly state: string; readonly summary: string; readonly undoVersion: number | null; readonly undone: boolean }
+export interface BotV2Routine { readonly kind: 'look-around' | 'tidy'; readonly label: string; readonly on: boolean; readonly every: string; readonly focus: string; readonly everyOptions: readonly { id: string; label: string }[]; readonly runs: readonly BotV2RoutineRun[] }
+export interface BotV2Routines { readonly model: string; readonly modelReady: boolean; readonly modelProblem: string | null; readonly routines: readonly BotV2Routine[] }
 export interface BotV2Channel { readonly id: string; readonly connector: string; readonly kind: string; readonly name: string; readonly params: Record<string, unknown>; readonly enabled: boolean; readonly pausedReason: string | null; readonly createdAt: number }
 export type BotV2Trigger = { kind: 'every'; everyMin: number } | { kind: 'once'; at: number };
 export interface BotV2AutomationInput { name: string; prompt: string; trigger: BotV2Trigger; runsIn?: string; resultsTo?: 'chat' | 'none'; enabled?: boolean }
