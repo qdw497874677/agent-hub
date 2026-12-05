@@ -14,7 +14,7 @@ export interface ScriptResult {
 export interface ThreadAutomation {
   id: string; name: string; cron: string; timeZone: string; enabled: boolean;
   nextRunAt: number | null;
-  lastRun?: { at: number; state: 'accepted' | 'running' | 'completed' | 'failed' | 'not-sent' | 'unknown' };
+  lastRun?: { at?: number; state: 'accepted' | 'running' | 'completed' | 'failed' | 'not-sent' | 'unknown' };
   capabilities: { pause: boolean; resume: boolean; run: boolean };
 }
 export interface ThreadAutomations {

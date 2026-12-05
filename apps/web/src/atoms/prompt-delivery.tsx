@@ -164,7 +164,8 @@ async function withAckTimeout(request: Promise<PromptAckDto>): Promise<PromptAck
 
 export interface PendingPromptsProps {
   readonly pending: readonly PendingPrompt[];
-  readonly onRetry: (prompt: PendingPrompt) => void;
+  /** 不提供 Session 重发能力时仍可核对结果或移除本地提示。 */
+  readonly onRetry?: ((prompt: PendingPrompt) => void) | undefined;
   readonly onCheck: (prompt: PendingPrompt) => Promise<boolean>;
   readonly onDiscard: (id: string) => void;
   /** 气泡本体由调用方画：专注对话用完整 ChatBlock，卡片用一行省略的气泡。 */
@@ -258,7 +259,7 @@ function PendingStateLine({
   label
 }: {
   readonly prompt: PendingPrompt;
-  readonly onRetry: (prompt: PendingPrompt) => void;
+  readonly onRetry: ((prompt: PendingPrompt) => void) | undefined;
   readonly onCheck: (prompt: PendingPrompt) => Promise<boolean>;
   readonly onDiscard: (id: string) => void;
   readonly testIdPrefix: string;
@@ -287,7 +288,7 @@ function PendingStateLine({
         data-testid={`${testIdPrefix}pending-unknown`}
         data-state="unknown"
       >
-        <span className="w-full text-right text-rust">{prompt.checkedFound ? '已在会话记录中找到这条消息，正在等待对话同步。' : prompt.recovered ? '刷新前的消息送达未确认；内容未保存，请先查询记录。' : '未收到回执，送达未确认。重试前先查询记录，再沿用同一消息 ID；仅移除本地提示不会取消消息。'}</span>
+        <span className="w-full text-right text-rust">{prompt.checkedFound ? '已在会话记录中找到这条消息，正在等待对话同步。' : prompt.recovered ? '刷新前的消息送达未确认；内容未保存，请先查询记录。' : onRetry ? '未收到回执，送达未确认。重试前先查询记录，再沿用同一消息 ID；仅移除本地提示不会取消消息。' : '未收到回执，送达未确认。可以核对发送结果；移除本地提示不会取消消息。'}</span>
         {checkMessage && !prompt.checkedFound ? <span role="status" className="w-full text-right">{checkMessage}</span> : null}
         <button
           type="button"
@@ -298,7 +299,7 @@ function PendingStateLine({
         >
           {checking ? '正在核对…' : '核对发送结果'}
         </button>
-        {!prompt.recovered && !prompt.checkedFound ? <button
+        {onRetry && !prompt.recovered && !prompt.checkedFound ? <button
           type="button"
           data-testid={`${testIdPrefix}pending-retry`}
           onClick={() => onRetry(prompt)}

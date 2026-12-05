@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 
-/** 输入框上方的一张排队卡片：还没发出去的那条消息（state=queued、attempt=0）。 */
+/** 有明确阻塞、还没开始投递的消息。 */
 export interface QueuedItem {
   readonly id: string;
   readonly seq: number;
@@ -18,36 +18,31 @@ export function queuedStackNote(headText: string, running: boolean): string {
 /** 二次确认窗口：「中断并发送」点一下变「确定中断？」，这段时间里再点才算数。 */
 export const PROMOTE_CONFIRM_MS = 3_000;
 
-/**
- * 排队中的消息（设计 01，参照 t3code 的 QueuedRunsControl）：放在输入框正上方，时间线里不再画。
- *
- * 每张卡片：改（原文进输入框，保存时原位替换）、✕（撤回）；队首在有回合在跑时多一个「中断并发送」。
- * ACP 不能往进行中的回合里追加，所以它的语义是「中断当前回合，然后马上发这条」，文案照直说。
- * 手机上默认收起，只留「排队中 N 条 ›」。
- */
+interface SessionQueueActions {
+  editingId: string | null;
+  onEdit: (item: QueuedItem) => void;
+  onRemove: (item: QueuedItem) => Promise<void>;
+  onPromote: (item: QueuedItem) => Promise<void>;
+  onRetry?: ((item: QueuedItem) => Promise<void>) | undefined;
+}
+
+/** 桌面放在记录末尾，窄屏放在输入框上方。只有 Session 宿主提供写操作。 */
 export function QueuedStack({
   items,
-  editingId,
   running,
   note,
   narrow,
-  onEdit,
-  onRemove,
-  onPromote,
-  onRetry
+  actions
 }: {
   items: readonly QueuedItem[];
-  editingId: string | null;
   running: boolean;
   /** 折叠条上的一句：这一摞什么时候发（这一轮结束后 / 等待机器上线 …）。 */
   note: string;
   narrow: boolean;
-  onEdit: (item: QueuedItem) => void;
-  onRemove: (item: QueuedItem) => Promise<void>;
-  onPromote: (item: QueuedItem) => Promise<void>;
-  /** 运行时启动失败时给队首一个「立即重试」（原来在气泡下面那行里）；不传就不显示。 */
-  onRetry?: ((item: QueuedItem) => Promise<void>) | undefined;
+  actions: SessionQueueActions | null;
 }) {
+  const editingId = actions?.editingId ?? null;
+  const retry = actions?.onRetry;
   const [open, setOpen] = useState(!narrow);
   const [confirming, setConfirming] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -70,6 +65,7 @@ export function QueuedStack({
     }
   };
   const promote = (item: QueuedItem) => {
+    if (!actions) return;
     if (confirming !== item.id) {
       setConfirming(item.id);
       if (timer.current) clearTimeout(timer.current);
@@ -78,7 +74,7 @@ export function QueuedStack({
     }
     if (timer.current) clearTimeout(timer.current);
     setConfirming(null);
-    void act(item.id, () => onPromote(item));
+    void act(item.id, () => actions.onPromote(item));
   };
   const button = 'inline-flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center rounded-control border px-2.5 text-meta disabled:opacity-50 md:min-h-7 md:min-w-7';
 
@@ -109,7 +105,7 @@ export function QueuedStack({
               >
                 <span className="shrink-0 text-meta tabular-nums text-tertiary">{index + 1}</span>
                 <span className="min-w-0 flex-1 text-sub text-primary">
-                  <span className="line-clamp-2 break-words">{item.text || '（只有附件）'}</span>
+                  <span className={`break-words ${actions ? 'line-clamp-2' : ''}`}>{item.text || '（只有附件）'}</span>
                   {item.attachments > 0 || editing ? (
                     <span className="text-meta text-tertiary">
                       {item.attachments > 0 ? `${item.attachments} 个附件` : ''}
@@ -118,13 +114,13 @@ export function QueuedStack({
                     </span>
                   ) : null}
                 </span>
-                {!editing ? (
-                  <button type="button" data-testid="queued-edit" className={`${button} border-hair text-secondary hover:bg-hover`} disabled={busy !== null} onClick={() => onEdit(item)}>改</button>
+                {actions && !editing ? (
+                  <button type="button" data-testid="queued-edit" className={`${button} border-hair text-secondary hover:bg-hover`} disabled={busy !== null} onClick={() => actions.onEdit(item)}>改</button>
                 ) : null}
-                {index === 0 && onRetry && !editing ? (
-                  <button type="button" data-testid="queued-retry" className={`${button} border-hair text-secondary hover:bg-hover`} disabled={busy !== null} onClick={() => void act(item.id, () => onRetry(item))}>立即重试</button>
+                {index === 0 && retry && !editing ? (
+                  <button type="button" data-testid="queued-retry" className={`${button} border-hair text-secondary hover:bg-hover`} disabled={busy !== null} onClick={() => void act(item.id, () => retry(item))}>立即重试</button>
                 ) : null}
-                {index === 0 && running && !editing ? (
+                {actions && index === 0 && running && !editing ? (
                   <button
                     type="button"
                     data-testid="queued-promote"
@@ -137,16 +133,16 @@ export function QueuedStack({
                     {busy === item.id ? '中断中…' : confirming === item.id ? '确定中断？' : '中断并发送'}
                   </button>
                 ) : null}
-                <button
+                {actions ? <button
                   type="button"
                   data-testid="queued-remove"
                   aria-label={`撤回第 ${index + 1} 条排队消息`}
                   className={`${button} border-hair text-tertiary hover:bg-hover hover:text-primary`}
                   disabled={busy !== null}
-                  onClick={() => void act(item.id, () => onRemove(item))}
+                  onClick={() => void act(item.id, () => actions.onRemove(item))}
                 >
                   ✕
-                </button>
+                </button> : null}
               </li>
             );
           })}

@@ -89,7 +89,7 @@ test('task conversation: explicit group member receives the configured script, n
     expect(save.status(),await save.text()).toBe(200);
     const saved=await save.json() as {revision:number};
     const target={revision:saved.revision,scriptId:'check-0',workerId,workspaceId:beta.workspaceId};
-    const permissions={'project.read':'team','task.read':'team','session.read':'team','worker.use':'team'};
+    const permissions={'project.read':'team','task.read':'team','session.read':'team','worker.use':'team','worker.read':'team','workspace.files.read':'team'};
     const makeReader=async(tag:string,extra:Record<string,string>)=>{
       const role=await post('/api/team/roles',{name:`${tag}-${Date.now()}`,permissions:{...permissions,...extra}}) as {key:string};
       const email=`${tag}-${Date.now()}@example.invalid`;
@@ -102,7 +102,7 @@ test('task conversation: explicit group member receives the configured script, n
       const id=team.members.find(m=>m.email===email)!.id;
       const changed=await page.request.put(`/api/team/members/${id}/role`,{data:{role:role.key},headers}); expect(changed.ok(),await changed.text()).toBe(true);
       const tokenCsrf=(await context.cookies()).find(c=>c.name==='hub_csrf')!.value;
-      return {context,id,headers:{origin:baseURL!,'x-hub-csrf':tokenCsrf,'x-hub-expected-account':id}};
+      return {context,id,role:role.key,headers:{origin:baseURL!,'x-hub-csrf':tokenCsrf,'x-hub-expected-account':id}};
     };
     const editor=await makeReader('script-editor',{'project.update':'team'});
     const runner=await makeReader('script-runner',{'project.scripts.run':'team'});
@@ -120,6 +120,29 @@ test('task conversation: explicit group member receives the configured script, n
       expect(await ran.json()).toMatchObject({revision:saved.revision,workspaceId:beta.workspaceId,workerId,exitCode:7,timedOut:false,output:'result'});
       expect(readFileSync(join(betaWorkspace.path,'script-marker'),'utf8')).toBe('selected');
       rmSync(join(betaWorkspace.path,'script-marker'));
+      // Keep the panel open through a real account role change. Losing configure
+      // must erase the unsaved command, even though run remains authorized.
+      const both=await post('/api/team/roles',{name:`script-both-${Date.now()}`,permissions:{...permissions,'project.update':'team','project.scripts.run':'team'}}) as {key:string};
+      const changeRole=async(role:string)=>{
+        const response=await page.request.put(`/api/team/members/${editor.id}/role`,{data:{role},headers});
+        expect(response.ok(),await response.text()).toBe(true);
+      };
+      await changeRole(both.key);
+      const editorPage=await editor.context.newPage();
+      await editorPage.goto(`/#/p/${project.id}/focus/${session.id}`);
+      await editorPage.getByRole('button',{name:'对话详情',exact:true}).click();
+      const panel=editorPage.getByRole('region',{name:'项目脚本'});
+      await panel.getByRole('button',{name:'配置脚本'}).click();
+      const command=panel.getByLabel('脚本命令，一行一条');
+      await expect(command).toHaveValue('printf selected > script-marker; printf result; exit 7');
+      await command.fill('unsaved local edit');
+      await changeRole(runner.role);
+      await editorPage.evaluate(()=>window.dispatchEvent(new Event('focus')));
+      await expect(command).toHaveCount(0);
+      await expect(panel.getByRole('button',{name:'配置脚本'})).toHaveCount(0);
+      await expect(panel.getByRole('button',{name:'运行 检查 1',exact:true})).toBeVisible();
+      expect((await editor.context.request.put(url,{data:{revision:saved.revision,checks:['false']},headers:editor.headers})).status()).toBe(403);
+      expect(existsSync(join(betaWorkspace.path,'script-marker'))).toBe(false);
     } finally {await editor.context.close();await runner.context.close();}
     for(const bad of [{...target,revision:initial.revision},{...target,workerId:'wrong-worker'},{...target,workspaceId:'unknown'}]) {
       const rejected=await page.request.post(`${url}/run`,{data:bad,headers}); expect(rejected.ok()).toBe(false);

@@ -28,18 +28,32 @@ export function createSqliteThreadAutomation(db:DatabaseSync) {
   const occurrence=(r:Record<string,unknown>):ThreadAutomationOccurrence=>({key:String(r.key),scheduleId:String(r.schedule_id),threadId:String(r.thread_id),actorId:String(r.actor_id),plannedAt:Number(r.planned_at),revision:Number(r.revision),state:r.state as ThreadAutomationOccurrence['state'],receipt:r.receipt===null?null:String(r.receipt)});
   return {
     version() { const row=db.prepare('SELECT total_changes() AS local, data_version AS external FROM pragma_data_version').get()!;return `${row.local}:${row.external}`; },
-    create(input:ThreadAutomationCreate) { db.prepare('INSERT INTO thread_automations(id,thread_id,creator_id,name,prompt,agent_id,model,cron,time_zone,next_run_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(input.id,input.threadId,input.creatorId,input.name,input.prompt,input.agentId,input.model,input.cron,input.timeZone,input.nextRunAt); },
+    create(input:ThreadAutomationCreate,fence:()=>boolean=()=>true) { return inTransaction(db,()=>{if(!fence())return false;db.prepare('INSERT INTO thread_automations(id,thread_id,creator_id,name,prompt,agent_id,model,cron,time_zone,next_run_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(input.id,input.threadId,input.creatorId,input.name,input.prompt,input.agentId,input.model,input.cron,input.timeZone,input.nextRunAt);return true;}); },
+    original(threadId:string) {const r=db.prepare(`SELECT b.thread_id,b.project_id,b.session_id,b.account_id FROM human_thread_launch_receipts x JOIN human_thread_bindings b ON b.id=x.binding_id AND b.thread_id=x.thread_id AND b.session_id=x.session_id AND b.account_id=x.account_id WHERE x.thread_id=?`).get(threadId);return r?{threadId:String(r.thread_id),projectId:String(r.project_id),sessionId:String(r.session_id),accountId:String(r.account_id)}:undefined;},
     get(threadId:string,id:string) { const r=db.prepare('SELECT * FROM thread_automations WHERE thread_id=? AND id=?').get(threadId,id); return r?schedule(r):undefined; },
     list(threadId:string) { return db.prepare('SELECT * FROM thread_automations WHERE thread_id=? ORDER BY id').all(threadId).map(schedule); },
     hasSchedules(threadId:string) { return !!db.prepare('SELECT 1 FROM thread_automations WHERE thread_id=? LIMIT 1').get(threadId); },
     due(now:number) { return db.prepare('SELECT * FROM thread_automations WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at,id LIMIT 100').all(now).map(schedule); },
     last(scheduleId:string) {
-      const r=db.prepare('SELECT * FROM thread_automation_occurrences WHERE schedule_id=? ORDER BY planned_at DESC,key DESC LIMIT 1').get(scheduleId);
+      const r=db.prepare('SELECT o.* FROM thread_automation_occurrences o JOIN thread_automations s ON s.id=o.schedule_id AND s.thread_id=o.thread_id WHERE o.schedule_id=? ORDER BY o.planned_at DESC,o.key DESC LIMIT 1').get(scheduleId);
       if(!r)return undefined;
       const o=occurrence(r);
-      if(o.state!=='completed')return {...o,outcome:null};
-      const ended=db.prepare(`SELECT json_extract(j.payload,'$.outcome') outcome FROM thread_automation_deliveries p JOIN human_thread_turns t ON t.id=p.turn_id AND t.thread_id=p.thread_id AND t.delivery_id=p.delivery_id JOIN message_delivery d ON d.id=t.delivery_id JOIN journal j ON j.session_id=d.session_id AND j.type='ended' AND j.seq>d.dispatch_after_seq AND json_valid(j.payload) AND json_extract(j.payload,'$.deliveryId')=d.id WHERE p.occurrence_key=?`).get(o.key);
-      return {...o,outcome:ended?.outcome==='done'?'completed' as const:ended?.outcome==='failed'||ended?.outcome==='interrupted'||ended?.outcome==='stopped'?'failed' as const:'unknown' as const};
+      // Only project history when immutable occurrence provenance proves its
+      // actual session, or a queued intent proves no session has been selected.
+      const p=db.prepare('SELECT * FROM thread_automation_deliveries WHERE occurrence_key=? AND thread_id=?').get(o.key,o.threadId);
+      let sourceSessionId:string|null|undefined;
+      if(!p) {
+        if((o.state==='pending'||o.state==='cancelled')&&!db.prepare('SELECT 1 FROM thread_automation_deliveries WHERE occurrence_key=?').get(o.key))sourceSessionId=null;
+      } else if(typeof p.turn_id==='string'&&typeof p.delivery_id==='string') {
+        const admitted=db.prepare(`SELECT t.session_id FROM human_thread_turns t JOIN human_thread_bindings b ON b.id=t.binding_id AND b.thread_id=t.thread_id AND b.session_id=t.session_id JOIN message_delivery d ON d.id=t.delivery_id AND d.session_id=t.session_id AND d.seq=t.seq WHERE t.id=? AND t.thread_id=? AND t.delivery_id=? AND NOT EXISTS (SELECT 1 FROM human_thread_intents i WHERE i.turn_id=t.id AND (i.thread_id<>t.thread_id OR i.delivery_id<>t.delivery_id OR i.message_id<>? OR i.binding_id IS NOT t.binding_id OR i.session_id IS NOT t.session_id OR i.seq IS NOT t.seq))`).get(p.turn_id,o.threadId,p.delivery_id,o.key);
+        if(admitted)sourceSessionId=String(admitted.session_id);
+        else if(db.prepare(`SELECT 1 FROM human_thread_intents i WHERE i.thread_id=? AND i.turn_id=? AND i.delivery_id=? AND i.message_id=? AND i.account_id=? AND i.state IN ('queued','not-sent') AND i.binding_id IS NULL AND i.session_id IS NULL AND i.seq IS NULL AND NOT EXISTS(SELECT 1 FROM human_thread_turns t WHERE t.id=i.turn_id OR t.delivery_id=i.delivery_id) AND NOT EXISTS(SELECT 1 FROM message_delivery d WHERE d.id=i.delivery_id)`).get(o.threadId,p.turn_id,p.delivery_id,o.key,o.actorId))sourceSessionId=null;
+      }
+      if(sourceSessionId===undefined)return undefined;
+      if(o.state!=='completed')return {...o,sourceSessionId,outcome:null,at:undefined};
+      const ended=db.prepare(`SELECT json_extract(j.payload,'$.outcome') outcome,j.at FROM thread_automation_deliveries p JOIN human_thread_turns t ON t.id=p.turn_id AND t.thread_id=p.thread_id AND t.delivery_id=p.delivery_id JOIN message_delivery d ON d.id=t.delivery_id AND d.session_id=t.session_id AND d.seq=t.seq AND d.state='delivered' JOIN journal j ON j.session_id=d.session_id AND j.type='ended' AND j.seq>d.dispatch_after_seq AND json_valid(j.payload) AND json_extract(j.payload,'$.kind')='ended' AND json_extract(j.payload,'$.deliveryId')=d.id AND json_extract(j.payload,'$.outcome') IN ('done','failed','interrupted','stopped') AND NOT EXISTS(SELECT 1 FROM json_each(j.payload) WHERE key='outcomeUnknown') AND NOT (json_extract(j.payload,'$.outcome')='interrupted' AND coalesce(json_extract(j.payload,'$.reason'),'') LIKE '%outcome_unknown%') WHERE p.occurrence_key=? LIMIT 2`).all(o.key);
+      const e=ended.length===1?ended[0]:undefined;
+      return {...o,sourceSessionId,at:e&&Number.isSafeInteger(e.at)&&Number(e.at)>0?Number(e.at):undefined,outcome:e?.outcome==='done'?'completed' as const:e?.outcome==='failed'||e?.outcome==='interrupted'||e?.outcome==='stopped'?'failed' as const:'unknown' as const};
     },
     settle() {
       return inTransaction(db,()=>{
@@ -88,9 +102,10 @@ export function createSqliteThreadAutomation(db:DatabaseSync) {
       const row=db.prepare(`SELECT o.* FROM thread_automation_deliveries p JOIN thread_automation_occurrences o ON o.key=p.occurrence_key AND o.thread_id=p.thread_id WHERE p.thread_id=? AND p.delivery_id=?`).get(threadId,deliveryId);
       return row?occurrence(row):undefined;
     },
-    manual(threadId:string,id:string,actorId:string,requestId:string,at:number) {
+    manual(threadId:string,id:string,actorId:string,requestId:string,at:number,fence:()=>boolean=()=>true) {
       const key='manual_'+createHash('sha256').update(JSON.stringify([threadId,id,actorId,requestId])).digest('hex');
       return inTransaction(db,()=>{
+        if(!fence())return {kind:'changed' as const};
         const existing=db.prepare('SELECT * FROM thread_automation_occurrences WHERE key=?').get(key);
         if(existing) return {kind:'replay' as const,occurrence:occurrence(existing)};
         const row=db.prepare('SELECT * FROM thread_automations WHERE thread_id=? AND id=? AND enabled=1').get(threadId,id);
@@ -113,8 +128,9 @@ export function createSqliteThreadAutomation(db:DatabaseSync) {
       });
     },
     advance(id:string,expected:number,next:number) {return next>expected&&Number(db.prepare('UPDATE thread_automations SET next_run_at=? WHERE id=? AND enabled=1 AND next_run_at=?').run(next,id,expected).changes)===1;},
-    setEnabled(threadId:string,id:string,enabled:boolean) {
+    setEnabled(threadId:string,id:string,enabled:boolean,fence:()=>boolean=()=>true) {
       return inTransaction(db,()=>{
+        if(!fence())return false;
         const result=db.prepare('UPDATE thread_automations SET enabled=?,revision=revision+1 WHERE thread_id=? AND id=? AND enabled<>?').run(Number(enabled),threadId,id,Number(enabled));
         if(Number(result.changes)===0) return !!db.prepare('SELECT 1 FROM thread_automations WHERE thread_id=? AND id=?').get(threadId,id);
         db.prepare("UPDATE thread_automation_occurrences SET state='cancelled' WHERE schedule_id=? AND state='pending'").run(id);

@@ -14,6 +14,8 @@ export const DeliveryContext = createContext<{
   bySeq: ReadonlyMap<number, DeliveryDto>;
   quiet?: boolean;
   quietSeq?: number;
+  /** Thread 可查看执行的送达状态，但不能调用原始 Session 送达写口。 */
+  readOnly?: boolean;
   withdrawQueued?: boolean;
   startupFailed?: boolean;
   queueReason?: QueueReason | undefined;
@@ -92,7 +94,7 @@ export function DeliveryNote({ seq, text }: { seq: number; text?: string }) {
   const cancel = <button type="button" className="min-h-11 underline underline-offset-2 disabled:opacity-50 md:min-h-0" disabled={busy} title={text && ctx.onWithdrawn ? '撤回并放回输入框' : undefined} onClick={act(deliveryApi.cancel, text && ctx.onWithdrawn ? () => ctx.onWithdrawn?.(text) : undefined)}>撤回</button>;
   const behind = queuedBehind(d, ctx.bySeq.values());
   const uncertain = ctx.uncertainDeliveryIds ?? [];
-  const actions = (
+  const actions = ctx.readOnly ? null : (
     <>
       {' · '}
       {!behind ? <>{retry}{' · '}</> : null}
@@ -105,7 +107,7 @@ export function DeliveryNote({ seq, text }: { seq: number; text?: string }) {
     body = <span className="text-rust" title={d.lastError ?? undefined}>未送达{d.lastError ? `：${d.lastError}` : ''}{actions}</span>;
   else if (d.attempt === 0) {
     const text = queuedDeliveryText(d.seq, ctx.bySeq.values(), uncertain, ctx.queueReason);
-    body = <span className="text-tertiary">{text}{ctx.startupFailed && !behind ? <> · {retry}</> : null}{(!behind || ctx.withdrawQueued) ? <> · {cancel}</> : null}</span>;
+    body = <span className="text-tertiary">{text}{!ctx.readOnly && ctx.startupFailed && !behind ? <> · {retry}</> : null}{!ctx.readOnly && (!behind || ctx.withdrawQueued) ? <> · {cancel}</> : null}</span>;
   }
   else {
     const secs = Math.max(0, Math.ceil(((d.nextAt ?? now) - now) / 1000));

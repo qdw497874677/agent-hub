@@ -74,6 +74,16 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       expect((await third.page.request.get(`/api/projects/${project.id}/canvas`)).status()).not.toBe(200);
       const initial=await snapshot(page);
       expect(initial).toMatchObject({enrolled:false,canManage:true,canTransfer:false,projectId:project.id});
+      // A real protected schedule exists before enrollment. A passing empty-list
+      // check after sharing must not be the result of an empty fixture.
+      const protectedName=`private schedule ${randomUUID()}`;
+      const later=new Date(Date.now()+180*86_400_000);
+      const auto=`${base}/automations`;
+      const ownerHeaders={...oh,'x-hub-expected-account':owner.id};
+      const scheduled=await post(page,ownerHeaders,auto,{name:protectedName,prompt:'scheduled test only',
+        cron:`0 0 ${later.getUTCDate()} ${later.getUTCMonth()+1} *`,timeZone:'UTC',selection:{agentId:'fakeacp',model:'fake/m2'}});
+      const protectedId=(await json<{automation:{id:string}}>(scheduled)).automation.id;
+      expect((await json<{automations:{id:string}[]}>(await page.request.get(auto,{headers:ownerHeaders}))).automations.map(a=>a.id)).toContain(protectedId);
       await page.goto(`/#/threads/${receipt.threadId}`);
       await page.getByRole('button',{name:'邀请协作'}).click();
       const dialog=page.getByRole('dialog');
@@ -155,12 +165,20 @@ for (const width of [390,1280]) test.describe(`真实团队对话协作 ${width}
       const details=await json<{subject:{kind:string;id:string};environment?:unknown;automationThreadId?:string}>(
         await third.page.request.get(`${detailsUrl}?include=tasks,limits,context,load`,{headers:detailHeaders}));
       expect(details.subject).toEqual({kind:'thread',id:receipt.threadId});
+      const guestSchedules=await third.page.request.get(auto,{headers:detailHeaders});
+      expect([200,403,404]).toContain(guestSchedules.status());
+      if(guestSchedules.ok()) {
+        const visible=await json<{automations:unknown[];capabilities:{create:boolean}}>(guestSchedules);
+        expect(visible.automations).toEqual([]);
+        expect(visible.capabilities.create).toBe(false);
+      }
       if ((await third.page.request.get(`/api/sessions/${receipt.sessionId}/details`,{headers:detailHeaders})).status()!==200) {
         expect(Object.keys(details).sort()).toEqual(['automationThreadId','subject']);
       }
       await third.page.getByRole('button',{name:'对话详情',exact:true}).click();
       await expect(third.page.getByRole('heading',{name:'对话详情',exact:true})).toBeVisible();
       await expect(third.page.getByRole('button',{name:'关闭对话详情'})).toBeVisible();
+      await expect(third.page.getByText(protectedName,{exact:true})).toHaveCount(0);
       expect((await events(third.page)).events.filter(r=>r.event.kind==='prompt')).toEqual(sharedRows);
       expect((await third.page.request.get(`/api/projects/${foreign.id}/canvas`)).status()).toBe(200);
       expect((await second.page.request.get(`/api/projects/${foreign.id}/canvas`)).status()).not.toBe(200);

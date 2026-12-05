@@ -132,7 +132,7 @@ import { createThreadProjectScriptsService } from './thread-project-scripts.ts';
 import { parseTeamThreadEnvironments, findTeamThreadEnvironment, teamThreadStart } from './team-thread-runtime-policy.ts';
 import { createThreadTurnsService } from './thread-turns.ts';
 import { createThreadAutomationService } from './thread-automation.ts';
-import { createThreadAutomationAuthority } from './thread-automation-authority.ts';
+import { createThreadAutomationSourceAuthority } from './thread-automation-authority.ts';
 import { createSqliteThreadAutomation } from '@agent-hub/storage-sqlite';
 import { createThreadDispatchService, type ThreadDispatchAdapters } from './thread-dispatch.ts';
 import { createThreadEventsService } from './thread-events.ts';
@@ -895,7 +895,15 @@ const threadTurnRows = createSqliteThreadTurns(store.db);
 const threadOrganizationRows = createSqliteThreadOrganization(store.db);
 const threadTurns = createThreadTurnsService(deps, store, threadLaunch, threadTurnRows);
 const threadAutomationRecords = createSqliteThreadAutomation(store.db);
-const threadAutomation = createThreadAutomationService({turns:threadTurns,managed:threadDispatch,records:threadAutomationRecords,now:deps.now,loadPrincipal:id=>loadActor(store.users,store.access,id,'thread-automation'),collaborativeAuthority:createThreadAutomationAuthority({deps,store,records:store.threadDispatch,collaboration:{access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment}})});
+const automationAuthorityInput = {
+  deps, store, records: store.threadDispatch,
+  collaboration: { access: collaborationRows.access, enrolled: collaborationRows.enrolled, canonical: collaborationRows.validEnrollment }
+};
+const threadAutomation = createThreadAutomationService({
+  turns: threadTurns, managed: threadDispatch, records: threadAutomationRecords, now: deps.now,
+  loadPrincipal: id => loadActor(store.users, store.access, id, 'thread-automation'),
+  sourceAuthority: createThreadAutomationSourceAuthority({...automationAuthorityInput, automation: threadAutomationRecords})
+});
 resolveThreadAutomation(threadAutomation);
 const threadAuthorship=createThreadAuthorship(store.db);
 const collaborationAuthority={access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment,verifyDelivery:threadDispatch.check,promptAuthor:threadAuthorship.get};

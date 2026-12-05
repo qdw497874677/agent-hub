@@ -747,17 +747,17 @@ export function FocusView({
   // 每轮「改了 N 个文件」（ADR 0027 阶段 1 的检查点）：挂在这一轮最后、下一句问话之前
   const turns = shown(useQuery({ ...FILES_QUERY, queryKey: fileKeys.turns(), queryFn: () => filesApi.turns(session.id, repo.selected) })) ?? [];
   const doneTurns = turns.filter((t) => t.after !== null && (t.files ?? 0) > 0);
-  // 排队 / 发送中 / 未送达的用户消息：只在原地淡一点、多一行小字，不搬家。
-  // 以前它们会被抽到输入框上方的独立区块，一条消息在「列表末尾 → 底部区块 → 列表中间」
-  // 跳三次，观感很碎，所以现在只打标不改变顺序。
+  // 一般的待送达消息留在原位。只有确有阻塞且当前视图会画队列时，才从记录移走。
   const held = heldPromptSeqs(deliveriesBySeq);
   const uncertainTurn = uncertainDeliveryIds.length > 0;
   const canInterrupt = turnRunning && !uncertainTurn && startupState !== 'offline' && !explicitlyOffline;
   const uncertainSeqs = new Set([...deliveriesBySeq.values()].filter((item) => uncertainDeliveryIds.includes(item.id)).map((item) => item.seq));
-  // 只有确有阻塞的消息才进入队列；同一队列在桌面记录末尾或窄屏输入框上方出现一次。
+  // 和下方 composer 分支保持一致：托管 Thread 有自己的记录，直接交办不承载队列。
+  const queueHost = thread ? (thread.managed ? null : 'thread') : directBotId ? null : 'session';
   const stack = queuedStack(deliveriesBySeq.values(), blocks, queueReason);
   const placedBlocks = placeAfterTurns(blocks, deliveriesBySeq.values(), live?.endedSeqs);
-  const timelineBlocks = markQueued(neutralizeUncertainStops(withoutPrompts(placedBlocks, stack.hidden), uncertainSeqs, held), held);
+  const visibleBlocks = queueHost ? withoutPrompts(placedBlocks, stack.hidden) : placedBlocks;
+  const timelineBlocks = markQueued(neutralizeUncertainStops(visibleBlocks, uncertainSeqs, held), held);
   const approvalBlocks = useMemo(() => timelineBlocks.filter((block): block is Extract<typeof block, { kind: 'approval' }> => block.kind === 'approval'), [timelineBlocks]);
   // 显式要求显示的内容、需要回答的问题与失败工具都留在摘要外。
   const timelineItems = useMemo(
@@ -827,7 +827,7 @@ export function FocusView({
   const withdrawLatest = useRef<(() => boolean) | null>(null);
   withdrawLatest.current = () => {
     const latest = stack.items[stack.items.length - 1];
-    if (!latest || editingQueued !== null) return false;
+    if (queueHost !== 'session' || !latest || editingQueued !== null) return false;
     startEditQueued(latest);
     return true;
   };
@@ -859,7 +859,7 @@ export function FocusView({
     progress,
     uncertainDeliveryIds,
     queueReason,
-    withdrawQueued: true
+    withdrawQueued: queueHost === 'session'
   });
   // 断线后的旧输出不能证明此刻仍在运行；送达层的独立反馈则仍然显示。
   const visibleHint = syncState && hint?.stage === 'runtime' ? null : hint;
@@ -877,12 +877,15 @@ export function FocusView({
   const quietLastPrompt = delivery.pending.length === 0 && (hintPlacement !== null || (
     Boolean(syncState) && !(lastDelivery && uncertainDeliveryIds.includes(lastDelivery.id))
   ));
-  const queue = <QueuedStack
-    items={stack.items} editingId={editingQueued?.id ?? null} running={turnRunning}
+  const queue = queueHost ? <QueuedStack
+    items={stack.items} running={turnRunning}
     note={queuedStackNote(stack.items[0] ? queuedDeliveryText(stack.items[0].seq, deliveriesBySeq.values(), uncertainDeliveryIds, queueReason) : '', turnRunning)}
-    narrow={narrow} onEdit={startEditQueued} onRemove={removeQueued} onPromote={promoteQueued}
-    onRetry={startupState === 'failed' ? retryQueued : undefined}
-  />;
+    narrow={narrow}
+    actions={queueHost === 'session' ? {
+      editingId: editingQueued?.id ?? null, onEdit: startEditQueued, onRemove: removeQueued,
+      onPromote: promoteQueued, onRetry: startupState === 'failed' ? retryQueued : undefined
+    } : null}
+  /> : null;
   // 输入框上方保留上下文用量和桌面分支；窄屏通过工作区入口查看分支。
   const showStatusRow = Boolean(live?.contextUsage || (!narrow && (gitState?.isGit || repo.isCombo)));
   const openTurn = (turn: number) => showChanges({ base: `turn:${turn}` });
@@ -1425,7 +1428,7 @@ export function FocusView({
             >
               <span>{startupText}</span>
               {startupState === 'offline' ? <span>· 消息可先排队，机器恢复后等待投递</span> : null}
-              {startupState === 'failed' ? <span>· 有排队消息时，可在队首重试或撤回</span> : null}
+              {startupState === 'failed' && queueHost === 'session' ? <span>· 有排队消息时，可在队首重试或撤回</span> : null}
               {startupState === 'upgrade_required' ? <a className="min-h-11 content-center underline underline-offset-2" href={session.workerId ? `#/machines/${encodeURIComponent(session.workerId)}` : '#/machines'}>查看机器并更新</a> : null}
             </div> : null}
             {uncertainTurn ? <UncertainTurnNotice /> : null}
@@ -1434,7 +1437,7 @@ export function FocusView({
               <p className="text-meta text-tertiary">这条会话还没有说话。在下面写一句，交给 {agentLabel}。</p>
             ) : null : (
               <FileLinksContext.Provider value={fileLinks}>
-                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? hintSeq : undefined, withdrawQueued: true, startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds, endedDeliveryIds: live?.endedDeliveryIds, onWithdrawn: restoreToChat }}>
+                <DeliveryContext.Provider value={{ sessionId: session.id, bySeq: deliveriesBySeq, quietSeq: quietLastPrompt ? hintSeq : undefined, readOnly: queueHost !== 'session', withdrawQueued: queueHost === 'session', startupFailed: startupState === 'failed', queueReason, uncertainDeliveryIds, endedDeliveryIds: live?.endedDeliveryIds, onWithdrawn: restoreToChat }}>
                   {timelineItems.map((item) => {
                     const renderBlock = ({ block, index, recovered }: { block: (typeof timelineBlocks)[number]; index: number; recovered: boolean }, inWork = false, onRewind: (() => void) | null = null) => (
                       <ChatBlock
@@ -1476,7 +1479,7 @@ export function FocusView({
                   <PendingPrompts
                     onCheck={async (pending) => { const found = await delivery.check(pending); if (found) onChanged(); return found; }}
                     pending={delivery.pending}
-                    onRetry={(pending) => void retryPending(pending)}
+                    onRetry={thread ? undefined : (pending) => void retryPending(pending)}
                     onDiscard={delivery.discard}
                     quiet={visibleHint !== null || Boolean(syncState)}
                     hasDelivery={(pending) => pending.seq !== undefined && deliveriesBySeq.has(pending.seq)}
@@ -1505,7 +1508,7 @@ export function FocusView({
                 </DeliveryContext.Provider>
               </FileLinksContext.Provider>
             )}
-            {!narrow && !thread && !directBotId ? queue : null}
+            {!narrow ? queue : null}
           </div>
           <div data-follow-spacer aria-hidden="true" />
         </div>
@@ -1583,6 +1586,7 @@ export function FocusView({
             </p>
           ) : null}
           <ApprovalBar host={viewRef} blocks={approvalBlocks} sessionId={session.id} accountId={account?.id ?? null} />
+          {narrow && queueHost === 'thread' ? queue : null}
           {thread ? <ThreadComposer key={thread.threadId} thread={thread} /> : directBotId ? <div className="rounded-md border border-hair bg-panel px-3 py-2 text-meta text-secondary">这是成员的直接交办会话。<a data-testid="return-to-bot-direct" href={formatRoute({ page: 'bots', projectId: canvas.project.id, memberId: directBotId })} className="ml-2 inline-flex min-h-[44px] items-center text-link underline">回到成员交办</a></div> : <HandoffGate key={session.id} session={session} projectId={canvas.project.id} draft={draft} onDraftChange={onDraftChange}><Composer
             large
             disableModelSelection={!!originRecord}

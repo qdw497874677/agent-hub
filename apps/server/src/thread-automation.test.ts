@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { Hono } from 'hono';
 import { timerTick } from '@agent-hub/connector-timer';
 import type { InboundContext } from '@agent-hub/domain';
-import { asAgentId, asLoginId, asTeamId, asUserId, createAccessPolicy, createProject, newWorkspace, ok, seedAccount, type AgentDescriptor, type DomainError, type Principal, type Result } from '@agent-hub/domain';
+import { asAgentId, asLoginId, asSessionId, asTeamId, asUserId, createAccessPolicy, createProject, newWorkspace, ok, seedAccount, type AgentDescriptor, type DomainError, type Principal, type Result } from '@agent-hub/domain';
 import { inMemoryAccounts, inMemoryDeps } from '@agent-hub/domain/testing';
 import { openSqliteStore, createSqliteThreadDrafts, createSqliteThreadTurns, createSqliteThreadCollaboration, createTeamMemberships, createSqliteThreadAutomation } from '@agent-hub/storage-sqlite';
 import { createSessionQueue } from './session-queue.ts';
@@ -15,7 +15,7 @@ import { createThreadTurnsService } from './thread-turns.ts';
 import { createThreadAutomationService } from './thread-automation.ts';
 import { createThreadDispatchService } from './thread-dispatch.ts';
 import { installThreadAutomationRoutes } from './thread-automation-routes.ts';
-import { createThreadAutomationAuthority } from './thread-automation-authority.ts';
+import { createThreadAutomationSourceAuthority } from './thread-automation-authority.ts';
 import { installAuth } from './auth.ts';
 import { createRequestGuard } from './request-guard.ts';
 import { installThreadLaunchRoutes } from './thread-launch-routes.ts';
@@ -39,14 +39,15 @@ test('canonical thread owner binds a schedule; a project reader sees only a safe
   const thread=value(await launch.launch(alice,{...body,draftId:'draft',commandId:'first',revision:1})).receipt.threadId;
   let revoked=false;
   const records=createSqliteThreadAutomation(store.db);
-  const service=createThreadAutomationService({turns,records,now:Date.now,loadPrincipal:async id=>id==='alice'&&!revoked?alice:null});
+  const sourceAuthority=createThreadAutomationSourceAuthority({deps,store,records:store.threadDispatch,automation:records,collaboration:{enrolled:()=>false,canonical:()=>false,access:()=>null}});
+  const service=createThreadAutomationService({turns,records,sourceAuthority,now:Date.now,loadPrincipal:async id=>id==='alice'&&!revoked?alice:null});
   const app=new Hono();installThreadAutomationRoutes(app,service,()=>alice);
   const mismatch=await app.request(`/api/threads/${thread}/automations`,{headers:{'x-hub-expected-account':'other'}});assert.equal(mismatch.status,403);
   const forged=await app.request(`/api/threads/${thread}/automations`,{method:'POST',headers:{'content-type':'application/json','x-hub-expected-account':'alice'},body:JSON.stringify({name:'x',prompt:'secret',cron:'0 9 * * *',timeZone:'UTC',selection:{agentId:'fake',model:'m1'},creatorId:'other'})});assert.equal(forged.status,400);
   const created=value(await service.create(alice,thread,{name:'daily',prompt:'private instruction',cron:'0 9 * * *',timeZone:'UTC',selection:{agentId:'fake',model:'m1'}}));
   const cross=await app.request(`/api/threads/nonexistent/automations/${created.automation.id}/run`,{method:'POST',headers:{'content-type':'application/json','x-hub-expected-account':'alice'},body:JSON.stringify({requestId:'request'})});assert.notEqual(cross.status,200);
   const read=value(await service.list(viewer,thread));
-  assert.equal(read.automations.length,1);assert.equal(read.automations[0]!.id,created.automation.id);
+  assert.equal(read.automations.length,1,'project session.read authorizes metadata');
   assert.equal(read.capabilities.create,false);assert.equal(read.automations[0]!.capabilities.run,false);
   assert.equal(JSON.stringify(read).includes('private instruction'),false);
   assert.equal((await service.list(viewer,'nonexistent')).ok,false);
@@ -67,6 +68,8 @@ test('canonical thread owner binds a schedule; a project reader sees only a safe
   await store.users.save({...viewer.user,displayName:'Updated'});
   assert.equal(checked(),false,'a database authority change after authorization must invalidate the final fence');
   assert.equal(value(await service.list(alice,thread)).automations[0]!.lastRun?.state,'accepted');
+  assert.equal(value(await service.list(alice,thread)).automations[0]!.lastRun?.at,undefined,'planned slot is not execution time');
+  assert.equal(value(await service.list(viewer,thread)).automations[0]!.lastRun?.state,'accepted','independent team session.read authorizes history');
   const deliveryId=String(provenance.delivery_id),own=store.db.prepare('SELECT session_id,seq FROM human_thread_turns WHERE delivery_id=?').get(deliveryId)!;
   store.db.prepare("UPDATE message_delivery SET state='delivered',dispatch_worker_id='w1',dispatch_start_attempt_id='start',dispatch_attempt_id='attempt',dispatch_after_seq=? WHERE id=?").run(Number(own.seq),deliveryId);
   store.db.prepare("INSERT INTO journal(session_id,seq,type,payload,at,turn) VALUES(?,?,'ended',?,2,1)").run(String(own.session_id),Number(own.seq)+1,JSON.stringify({kind:'ended',outcome:'failed',deliveryId}));
@@ -78,6 +81,7 @@ test('canonical thread owner binds a schedule; a project reader sees only a safe
   store.db.prepare('UPDATE sessions SET last_seq=? WHERE id=?').run(Number(own.seq)+3,String(own.session_id));
   await service.tick(Date.now());
   assert.equal(value(await service.list(alice,thread)).automations[0]!.lastRun?.state,'failed');
+  assert.equal(value(await service.list(alice,thread)).automations[0]!.lastRun?.at,2);
   // A completed execution is no longer dispatchable, irrespective of later enablement.
   assert.equal(checked(),false);
   value(await service.setEnabled(alice,thread,created.automation.id,false));assert.equal(checked(),false);
@@ -93,7 +97,7 @@ test('canonical thread owner binds a schedule; a project reader sees only a safe
   const clockTurns=store.db.prepare("SELECT count(*) n FROM thread_automation_deliveries p JOIN thread_automation_occurrences o ON o.key=p.occurrence_key WHERE o.schedule_id=?").get(scheduled.id);
   assert.equal(clockTurns?.n,1);
   // Change real persisted access after the service's authorization probe but before the writer.
-  const racing=createThreadAutomationService({turns:{...turns,sendAutomation:async (...args)=>{
+  const racing=createThreadAutomationService({sourceAuthority,turns:{...turns,sendAutomation:async (...args)=>{
     await store.users.save({...alice.user,disabledAt:Date.now()});
     return turns.sendAutomation(...args);
   }},records,now:Date.now,loadPrincipal:async()=>alice});
@@ -118,9 +122,11 @@ test('managed automation is durable, queued, promoted as system and revocation f
   const body={projectId:p.id,workspaceId:ws.id,workerId:'w1',agentId:'fake',model:'m1',options:{},text:'first',attachmentIds:[]};createSqliteThreadDrafts(store.db).put('alice','draft',0,body);
   const first=value(await launch.launch(alice,{...body,draftId:'draft',commandId:'first',revision:1})).receipt;
   let principalAvailable=true;
-  const service=createThreadAutomationService({turns,managed,records:createSqliteThreadAutomation(store.db),now:Date.now,loadPrincipal:async()=>principalAvailable?alice:null});
+  const autoRecords=createSqliteThreadAutomation(store.db),sourceAuthority=createThreadAutomationSourceAuthority({deps,store,records:store.threadDispatch,automation:autoRecords,collaboration:{enrolled:()=>false,canonical:()=>false,access:()=>null}});
+  const service=createThreadAutomationService({turns,managed,records:autoRecords,sourceAuthority,now:Date.now,loadPrincipal:async()=>principalAvailable?alice:null});
   const schedule=value(await service.create(alice,first.threadId,{name:'daily',prompt:'managed task',cron:'0 9 * * *',timeZone:'UTC',selection:{agentId:'fake',model:'m1'}})).automation;
   value(await service.run(alice,first.threadId,schedule.id,'request'));
+  assert.equal(value(await service.list(alice,first.threadId)).automations[0]!.lastRun?.state,'accepted','queued accepted work has no source session yet');
   await managed.reconcile();assert.equal(store.db.prepare('SELECT count(*) n FROM message_delivery').get()!.n,1);
   store.db.prepare("UPDATE message_delivery SET state='delivered',dispatch_worker_id='w1',dispatch_start_attempt_id='start',dispatch_attempt_id='attempt',dispatch_after_seq=1 WHERE id=?").run(first.deliveryId);
   store.db.prepare("INSERT INTO journal(session_id,seq,type,payload,at,turn) VALUES(?,2,'ended',?,2,1)").run(first.sessionId,JSON.stringify({kind:'ended',outcome:'done',deliveryId:first.deliveryId}));
@@ -129,6 +135,19 @@ test('managed automation is durable, queued, promoted as system and revocation f
   const head=store.threadDispatch.granted(first.threadId)!;assert.ok(head);
   const event=JSON.parse(String(store.db.prepare('SELECT payload FROM journal WHERE session_id=? AND seq=?').get(head.sessionId,head.seq)!.payload));
   assert.equal(event.promptActor,'system');assert.equal(event.author,undefined);
+  assert.ok(head.sessionId);
+  const sourceSession=(await store.sessions.byId(asSessionId(head.sessionId)))!;
+  await store.sessions.save({...sourceSession,id:asSessionId('intermediate-session')});
+  store.db.prepare(`INSERT INTO human_thread_bindings(id,thread_id,session_id,account_id,project_id,workspace_id,worker_id,root,agent_id,model,options) SELECT 'intermediate-binding',thread_id,'intermediate-session',account_id,project_id,workspace_id,worker_id,root,agent_id,model,options FROM human_thread_bindings WHERE id=?`).run(head.bindingId);
+  store.db.prepare("UPDATE human_thread_turns SET binding_id='intermediate-binding',session_id='intermediate-session' WHERE id=?").run(head.turnId);
+  store.db.prepare("UPDATE message_delivery SET session_id='intermediate-session' WHERE id=?").run(head.deliveryId);
+  assert.equal(value(await service.list(alice,first.threadId)).automations[0]!.lastRun,undefined,'unproven intermediate source must not expose state');
+  store.db.prepare("UPDATE human_thread_intents SET binding_id='intermediate-binding',session_id='intermediate-session' WHERE turn_id=?").run(head.turnId);
+  assert.equal(value(await service.list(alice,first.threadId)).automations[0]!.lastRun,undefined,'proven third source is withheld when not among independently authorized sessions');
+  store.db.prepare('UPDATE human_thread_intents SET binding_id=?,session_id=? WHERE turn_id=?').run(head.bindingId,head.sessionId,head.turnId);
+  store.db.prepare('UPDATE human_thread_turns SET binding_id=?,session_id=? WHERE id=?').run(head.bindingId,head.sessionId,head.turnId);
+  store.db.prepare('UPDATE message_delivery SET session_id=? WHERE id=?').run(head.sessionId,head.deliveryId);
+  assert.equal(value(await service.list(alice,first.threadId)).automations[0]!.lastRun?.state,'accepted','restored source is readable');
   assert.equal(value(await service.checkDelivery(first.threadId,head.deliveryId))(),true);
   principalAvailable=false;
   assert.equal((await service.checkDelivery(first.threadId,head.deliveryId)).ok,false);
@@ -158,8 +177,8 @@ test('collaborative automation requires an explicit manager and independent righ
   let service:ReturnType<typeof createThreadAutomationService>;
   const managed=createThreadDispatchService(deps,store,launch,store.threadDispatch,{checkProvider:async()=>ok(null),readyDescriptors:async()=>[descriptor],history:store.agentHandoffs.historyFor,targetWindow:async()=>10000,historyPolicy:()=>null,collaboration:team,automationAllowed:async (thread,id)=>{const check=await service.checkIntent(thread,id);return check.ok&&check.value();}});
   const body={projectId:p.id,workspaceId:ws.id,workerId:'w1',agentId:'fake',model:'m1',options:{},text:'first',attachmentIds:[]};createSqliteThreadDrafts(store.db).put('alice','draft',0,body);const thread=value(await launch.launch(alice,{...body,draftId:'draft',commandId:'first',revision:1})).receipt.threadId;
-  const authority=createThreadAutomationAuthority({deps,store,records:store.threadDispatch,collaboration:team});
-  service=createThreadAutomationService({turns,managed,records:createSqliteThreadAutomation(store.db),now:Date.now,loadPrincipal:async id=>id==='alice'?alice:bob,collaborativeAuthority:authority});
+  const autoRecords=createSqliteThreadAutomation(store.db),sourceAuthority=createThreadAutomationSourceAuthority({deps,store,records:store.threadDispatch,automation:autoRecords,collaboration:team});
+  service=createThreadAutomationService({turns,managed,records:autoRecords,sourceAuthority,now:Date.now,loadPrincipal:async id=>id==='alice'?alice:bob});
   const input={name:'daily',prompt:'task',cron:'0 9 * * *',timeZone:'UTC',selection:{agentId:'fake',model:'m1'}};
   assert.equal((await service.create(bob,thread,input)).ok,false);
   const schedule=value(await service.create(alice,thread,input)).automation;
@@ -169,7 +188,9 @@ test('collaborative automation requires an explicit manager and independent righ
   assert.equal(value(await service.list(bob,thread)).automations[0]!.capabilities.run,false);
   assert.equal((await service.setEnabled(bob,thread,schedule.id,false)).ok,false);
   manager=false;assert.equal((await service.run(alice,thread,schedule.id,'denied')).ok,false);manager=true;
-  environment=false;assert.equal((await service.run(alice,thread,schedule.id,'denied2')).ok,false);environment=true;
+  environment=false;assert.equal((await service.run(alice,thread,schedule.id,'denied2')).ok,false);
+  assert.equal((await service.setEnabled(alice,thread,schedule.id,false)).ok,true,'management does not depend on runtime readiness');
+  assert.equal((await service.setEnabled(alice,thread,schedule.id,true)).ok,true);environment=true;
   assert.equal((await service.run(bob,thread,schedule.id,'denied3')).ok,false);
   const allowed=await service.run(alice,thread,schedule.id,'allowed');assert.ok(allowed.ok,JSON.stringify(allowed));
   manager=false;await managed.reconcile();manager=true;await managed.reconcile();
@@ -184,7 +205,8 @@ test('SQLite enrollment and real account HTTP enforce authorization and fence af
   await seedAccount(accounts,{email:'owner@example.test',password:'a password long',role:'owner',displayName:'Owner'});
   await seedAccount(accounts,{email:'guest@example.test',password:'a password long',role:'viewer',displayName:'Guest'});
   const owner=(await store.users.byEmail('owner@example.test'))!,guest=(await store.users.byEmail('guest@example.test'))!;
-  await store.users.save({...guest,teamId:owner.teamId});
+  await store.access.roles.save({id:'invited',teamId:owner.teamId!,name:'Invited only',permissions:{'project.read':'team'},createdBy:owner.id,createdAt:1,updatedAt:1});
+  await store.users.save({...guest,teamId:owner.teamId,role:'custom:invited'});
   const principal:Principal={user:owner,loginId:asLoginId('fixture')};
   const project=value(createProject({name:'p',now:1,teamId:owner.teamId,createdBy:owner.id}));await store.projects.save(project);
   const ws=value(newWorkspace({projectId:project.id,teamId:owner.teamId,workerId:'w1',path:join(dir,'work'),kind:'long_lived',source:'linked',now:1}));await store.workspaces.save(ws);
@@ -203,8 +225,8 @@ test('SQLite enrollment and real account HTTP enforce authorization and fence af
   assert.equal(rows.invite({actorId:owner.id,threadId:first.threadId,projectId:project.id,teamId:owner.teamId!,version:rows.access(owner.id,first.threadId)!.version,accountId:guest.id,scope:'write',expiresAt:Date.now()+60_000,now:Date.now(),fence:()=>true}).kind,'ok');
   assert.equal(rows.access(guest.id,first.threadId)?.canSend,true);
   assert.equal(rows.access(guest.id,first.threadId)?.canManage,false);
-  const authority=createThreadAutomationAuthority({deps,store,records:store.threadDispatch,collaboration:team});
-  service=createThreadAutomationService({turns,managed,records:createSqliteThreadAutomation(store.db),now:Date.now,loadPrincipal:async id=>{const user=await store.users.byId(asUserId(id));return user?{user,loginId:asLoginId('timer')}:null;},collaborativeAuthority:authority});
+  const autoRecords=createSqliteThreadAutomation(store.db),sourceAuthority=createThreadAutomationSourceAuthority({deps,store,records:store.threadDispatch,automation:autoRecords,collaboration:team});
+  service=createThreadAutomationService({turns,managed,records:autoRecords,sourceAuthority,now:Date.now,loadPrincipal:async id=>{const user=await store.users.byId(asUserId(id));return user?{user,loginId:asLoginId('timer')}:null;}});
   const app=new Hono(),guard=createRequestGuard(['hub']);app.use('/api/*',async(c,next)=>{if(c.req.method!=='GET'&&!guard.originAllowed(c.req.header('origin'),new URL(c.req.url).host))return c.json({error:'origin'},403);await next();});
   const {principalOf}=installAuth(app,{accounts});installThreadAutomationRoutes(app,service,principalOf);
   function client(accountId:string){const jar=new Map<string,string>();return async(path:string,method='GET',data?:unknown,csrf=true)=>{
@@ -218,9 +240,21 @@ test('SQLite enrollment and real account HTTP enforce authorization and fence af
   assert.equal((await ownerClient(path,'POST',input,false)).status,403);
   assert.notEqual((await guestClient(path,'POST',input)).status,200,'a real write invitation is not automation management');
   const created=await ownerClient(path,'POST',input);assert.equal(created.status,200,JSON.stringify(created));
+  const hidden=await guestClient(path);assert.equal(hidden.status,200,JSON.stringify(hidden));assert.deepEqual(hidden.body.automations,[],'write invitation alone grants no schedule metadata or count');
   assert.notEqual((await guestClient(`${path}/${created.body.automation.id}/run`,'POST',{requestId:'no'})).status,200);
   assert.equal((await ownerClient(`${path}/${created.body.automation.id}/run`,'POST',{requestId:'yes'})).status,200);
   assert.equal((await ownerClient(`${path}/${created.body.automation.id}/run`,'POST',{requestId:'yes'})).status,200);
+  // A project-only grant reveals metadata but not source-session history; adding
+  // and revoking the separate session grant changes only the history projection.
+  await store.access.roles.save({id:'invited',teamId:owner.teamId!,name:'Invited only',permissions:{'project.read':'team','session.read':'own'},createdBy:owner.id,createdAt:1,updatedAt:2});
+  const grant={id:'guest-project-read',teamId:owner.teamId!,userId:guest.id,permission:'session.read' as const,resourceKind:'project' as const,resourceId:project.id,reason:'test',createdBy:owner.id,createdAt:1,expiresAt:null,revokedAt:null};
+  await store.access.grants.save(grant);
+  let projection=await guestClient(path);assert.equal(projection.status,200);assert.equal(projection.body.automations.length,1);assert.equal(projection.body.automations[0].lastRun,undefined);
+  const sessionGrant={...grant,id:'guest-session-read',resourceKind:'session' as const,resourceId:first.sessionId};
+  await store.access.grants.save(sessionGrant);
+  projection=await guestClient(path);assert.equal(projection.body.automations[0].lastRun.state,'accepted');assert.equal(projection.body.automations[0].lastRun.at,undefined);
+  await store.access.grants.save({...sessionGrant,revokedAt:Date.now()});
+  projection=await guestClient(path);assert.equal(projection.body.automations[0].lastRun,undefined,'revoked session access removes history immediately');
   assert.equal(store.db.prepare('SELECT count(*) n FROM human_thread_intents WHERE thread_id=?').get(first.threadId)!.n,1);
   const delivery=store.db.prepare('SELECT delivery_id FROM human_thread_intents WHERE thread_id=?').get(first.threadId)!.delivery_id;
   assert.ok(typeof delivery === 'string' && delivery.length > 0);
@@ -229,6 +263,11 @@ test('SQLite enrollment and real account HTTP enforce authorization and fence af
   const prompts=store.db.prepare("SELECT count(*) n FROM journal WHERE type='prompt'").get()!.n;
   assert.equal(rows.manage({actorId:owner.id,threadId:first.threadId,version:rows.access(owner.id,first.threadId)!.version,action:'archive',archived:true,now:Date.now(),fence:()=>true}).kind,'ok');
   assert.equal(rows.access(owner.id,first.threadId)!.canSend,false);
+  assert.notEqual((await ownerClient(`${path}/${created.body.automation.id}/run`,'POST',{requestId:'archived'})).status,200);
+  const scheduled=await ownerClient(path);const scheduledBefore=store.db.prepare('SELECT count(*) n FROM human_thread_intents WHERE thread_id=?').get(first.threadId)!.n;
+  if(scheduled.status===200)assert.equal(scheduled.body.capabilities.create,false);
+  await service.tick(autoRecords.get(first.threadId,created.body.automation.id)!.nextRunAt);
+  assert.equal(store.db.prepare('SELECT count(*) n FROM human_thread_intents WHERE thread_id=?').get(first.threadId)!.n,scheduledBefore,'scheduled execution also fails closed on archive');
   assert.equal(fence(),false,'real thread ACL change after positive probe invalidates final fence');
   await managed.reconcile();
   assert.equal(store.db.prepare('SELECT state FROM human_thread_intents WHERE thread_id=?').get(first.threadId)!.state,'not-sent');
@@ -264,7 +303,8 @@ test('authenticated ordinary launch, run, replay and restart timer retain one ca
   function setup(){
     const access=createAccessPolicy({users:store.users,settings:store.settings,enrollment:store.enrollment,gateway:w.deps.gateway}),deps={...w.deps,projects:store.projects,sessions:store.sessions,workspaces:store.workspaces,tasks:store.tasks,access,queue:createSessionQueue(),now:Date.now};
     const launch=createThreadLaunchService(deps,store,async()=>ok(null)),turns=createThreadTurnsService(deps,store,launch,createSqliteThreadTurns(store.db)),records=createSqliteThreadAutomation(store.db);
-    const service=createThreadAutomationService({turns,records,now:Date.now,loadPrincipal:async id=>{const user=await store.users.byId(asUserId(id));return user?{user,loginId:asLoginId('timer')}:null;}});
+    const sourceAuthority=createThreadAutomationSourceAuthority({deps,store,records:store.threadDispatch,automation:records,collaboration:{enrolled:()=>false,canonical:()=>false,access:()=>null}});
+    const service=createThreadAutomationService({turns,records,sourceAuthority,now:Date.now,loadPrincipal:async id=>{const user=await store.users.byId(asUserId(id));return user?{user,loginId:asLoginId('timer')}:null;}});
     const app=new Hono(),{principalOf}=installAuth(app,{accounts:accountsFor()});installThreadLaunchRoutes(app,launch,principalOf);installThreadAutomationRoutes(app,service,principalOf);
     return {app,service,records};
   }
