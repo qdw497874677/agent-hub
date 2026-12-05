@@ -8,3 +8,5 @@ export * from './groups.ts';
 export * from './automations.ts';
 export * from './channels.ts';
 export * from './routines.ts';
+export * from './prs.ts';
+export * from './schedule.ts';

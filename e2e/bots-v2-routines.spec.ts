@@ -127,7 +127,7 @@ test('后台例行：没有 hub glm-flash 不能开；巡视只读、写工具�
     expect((await page.request.post(`${base}/routines/runs/${(await json<Routines>(page.request.get(`${base}/routines`))).routines[1]!.runs[0]!.id}/undo`, { data: {}, headers: h })).status()).toBe(409);
 
     const templates = await json<{ id: string }[]>(page.request.get('/api/v2/automation-templates'));
-    expect(templates.map((t) => t.id)).toEqual(['daily-brief', 'pr-watch', 'weekly-review']);
+    expect(templates.map((t) => t.id)).toEqual(['daily-brief', 'pr-watch', 'weekly-review', 'issue-triage', 'release-notes']);
     await page.locator('[data-testid=bot-automation-template][data-template=daily-brief]').click();
     await expect(page.getByTestId('bot-automation')).toHaveCount(1);
     await expect(page.getByTestId('bot-automation-paused')).toHaveText('模板带的，确认后再启用');

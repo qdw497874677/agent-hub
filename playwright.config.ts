@@ -53,7 +53,10 @@ export default defineConfig({
       // 组件安装 e2e 的假 npm registry（e2e/components.spec.ts 在这个端口上起）
       HUB_NPM_REGISTRY: 'http://127.0.0.1:17981',
       // 开 PR 的 token 路径打这个假 GitHub API（e2e/git-commit-push-pr.spec.ts 在这个端口上起）
-      HUB_GITHUB_API: 'http://127.0.0.1:17982',
+      HUB_GITHUB_API: process.env['E2E_GITHUB_API'] ?? 'http://127.0.0.1:17982',
+      // Bot v2 P7：PR 同步、GitHub 事件轮询调快（e2e/bots-v2-parity.spec.ts 用同一个假 GitHub）
+      HUB_BOT_PR_SYNC_MS: '2000',
+      HUB_BOT_EVENT_EVERY_MS: '2000',
       HUB_SPAWN_WORKER: '1',
       // 整套 e2e 在一个服务里登录十几次，放宽登录限流，免得后面的用例吃 429
       HUB_LOGIN_RATE_MAX: '1000',

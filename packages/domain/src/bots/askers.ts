@@ -35,3 +35,6 @@ export const ASK_REFUSAL: Record<Exclude<AskDecision, { allow: true }>['reason']
   'not-listed': '你不在这个 Bot 的提问名单里，已请主人决定',
   'owner-gone': '这个 Bot 的主人已停用，Bot 已暂停'
 };
+
+/** 替别人发出去的内容末尾那行（对齐 Orca「asked by …」）。 */
+export const askedByFooter = (asker: string, handle: string, ownerName: string): string => `— 由 ${asker} 提问 · @${handle} 代 ${ownerName} 发`;

@@ -15,6 +15,7 @@ export interface BotV2Settings {
   readonly notifications: { needsYou: boolean; done: boolean; failed: boolean };
   readonly lookAround: { on: boolean; every: string };
   readonly tidyUp: { on: boolean; every: string };
+  readonly timeZone?: string;
 }
 export interface BotV2View extends Omit<BotV2ListItem, 'needsYou' | 'chats'> {
   readonly teamId: string; readonly ownerName: string; readonly canManage: boolean;
@@ -31,10 +32,15 @@ export interface BotV2Doc { readonly path: string; readonly version: number; rea
 export interface BotV2Chat { readonly id: string; readonly botId: string; readonly kind: string; readonly sessionId: string; readonly askerUserId: string | null; readonly origin: string | null; readonly title: string | null; readonly archivedAt: number | null; readonly createdAt: number; readonly updatedAt: number }
 export interface BotV2NeedsYou {
   readonly kind: 'asker-request' | 'item' | 'approval'; readonly botId: string; readonly handle: string; readonly id: string; readonly title: string; readonly text: string; readonly at: number;
-  readonly item?: number; readonly choices?: readonly string[]; readonly chatId?: string | null; readonly sessionId?: string; readonly projectId?: string | null;
+  readonly item?: number; readonly choices?: readonly string[]; readonly chatId?: string | null; readonly sessionId?: string; readonly projectId?: string | null; readonly askedBy?: string | null;
 }
 export type BotV2ItemStatus = 'planned' | 'working' | 'waiting' | 'needs_you' | 'done' | 'canceled';
+export interface BotV2Pr {
+  readonly repo: string; readonly number: number; readonly url: string; readonly title: string | null; readonly state: 'open' | 'draft' | 'merged' | 'closed';
+  readonly checks: 'passing' | 'failing' | 'pending' | null; readonly review: 'approved' | 'changes_requested' | 'review_required' | null; readonly checkedAt: number | null;
+}
 export interface BotV2Item {
+  readonly prs?: readonly BotV2Pr[]; readonly assignee: string;
   readonly uid: string; readonly number: number; readonly title: string; readonly description: string | null; readonly doneMeans: string | null;
   readonly status: BotV2ItemStatus; readonly waitingOn: string | null; readonly question: string | null; readonly choices: readonly string[];
   readonly chatId: string | null; readonly stale: boolean; readonly snoozedUntil: number | null; readonly createdAt: number; readonly updatedAt: number;
@@ -42,13 +48,15 @@ export interface BotV2Item {
 export interface BotV2ItemDetail extends BotV2Item {
   readonly events: readonly { id: string; kind: string; actor: string; data: Record<string, unknown>; at: number }[];
   readonly links: readonly { kind: string; ref: string }[];
+  readonly prs: readonly BotV2Pr[];
 }
 export interface BotV2Work {
   readonly id: string; readonly projectId: string; readonly taskId: string; readonly sessionId: string; readonly state: string; readonly prUrl: string | null;
   readonly report: string | null; readonly item: number | null; readonly sessionStatus: string | null; readonly updatedAt: number;
 }
 export interface BotV2Receipt { readonly chatId: string; readonly receipt: { sessionId: string; requestId: string; seq: number; turn: number; deliveryId: string } }
-export interface BotV2CreateInput { handle: string; displayName: string; color?: BotV2Color; purpose?: string; runtime: string; model?: string; homeProjectId: string; homeWorkdirId?: string | null }
+export interface BotV2BotTemplate { id: string; name: string; description: string; displayName: string; handle: string; color: BotV2Color; purpose: string; automations: string[] }
+export interface BotV2CreateInput { handle: string; displayName: string; color?: BotV2Color; purpose?: string; runtime: string; model?: string; homeProjectId: string; homeWorkdirId?: string | null; template?: string }
 export type BotV2Patch = Partial<{ displayName: string; color: BotV2Color; runtime: string; model: string | null; permissionMode: BotV2PermissionMode | null; paused: boolean; settings: Partial<BotV2Settings>; homeProjectId: string; homeWorkdirId: string | null; firstRun: false }>;
 
 export type BotV2ReplyMode = { kind: 'bot'; botId: string } | { kind: 'all' } | { kind: 'mentions' };
@@ -92,7 +100,7 @@ export const botsV2Api = {
   needsYou: () => call<BotV2NeedsYou[]>('/api/v2/needs-you'),
   items: (id: string, status: 'open' | 'all' = 'open') => call<BotV2Item[]>(`${b(id)}/items?status=${status}`),
   item: (id: string, n: number) => call<BotV2ItemDetail>(`${b(id)}/items/${n}`),
-  updateItem: (id: string, n: number, patch: { status?: BotV2ItemStatus; answer?: string; snoozeDays?: number }) =>
+  updateItem: (id: string, n: number, patch: { status?: BotV2ItemStatus; answer?: string; snoozeDays?: number; accept?: boolean }) =>
     call<BotV2ItemDetail>(`${b(id)}/items/${n}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   commentItem: (id: string, n: number, text: string) => post<BotV2ItemDetail>(`${b(id)}/items/${n}/comments`, { text }),
   work: (id: string) => call<BotV2Work[]>(`${b(id)}/work`),
@@ -104,23 +112,37 @@ export const botsV2Api = {
   channelSources: () => call<{ id: string; label?: string; kinds: string[] }[]>('/api/v2/channel-sources'),
   createChannel: (id: string, input: { connector: string; kind: string; name: string; params?: Record<string, string> }) => post<BotV2Channel>(`${b(id)}/channels`, input),
   removeChannel: (id: string, cid: string) => call<{ removed: string }>(`${b(id)}/channels/${encodeURIComponent(cid)}`, { method: 'DELETE' }),
+  triggerOptions: (id: string) => call<BotV2TriggerOptions>(`${b(id)}/trigger-options`),
+  automationHook: (id: string, aid: string, rotate = false) => post<{ path: string; key: string; header: string }>(`${b(id)}/automations/${encodeURIComponent(aid)}/hook`, { rotate }),
   runAutomation: (id: string, aid: string) => post<{ queued: true }>(`${b(id)}/automations/${encodeURIComponent(aid)}/run`, {}),
   automationTemplates: () => call<BotV2Template[]>('/api/v2/automation-templates'),
+  botTemplates: () => call<BotV2BotTemplate[]>('/api/v2/bot-templates'),
   createFromTemplate: (id: string, templateId: string) => post<BotV2Automation>(`${b(id)}/automations/from-template`, { templateId }),
   routines: (id: string) => call<BotV2Routines>(`${b(id)}/routines`),
-  setRoutine: (id: string, kind: string, patch: { on?: boolean; every?: string; focus?: string }) => call<BotV2Routines>(`${b(id)}/routines/${encodeURIComponent(kind)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+  setRoutine: (id: string, kind: string, patch: { on?: boolean; every?: string; focus?: string; weekdaysOnly?: boolean }) => call<BotV2Routines>(`${b(id)}/routines/${encodeURIComponent(kind)}`, { method: 'PATCH', body: JSON.stringify(patch) }),
   runRoutine: (id: string, kind: string) => post<{ runId: string }>(`${b(id)}/routines/${encodeURIComponent(kind)}/run`, {}),
   undoRoutine: (id: string, runId: string) => post<unknown>(`${b(id)}/routines/runs/${encodeURIComponent(runId)}/undo`, {})
 };
 export interface BotV2Template { readonly id: string; readonly name: string; readonly description: string }
 export interface BotV2RoutineRun { readonly id: string; readonly at: number; readonly state: string; readonly summary: string; readonly undoVersion: number | null; readonly undone: boolean }
-export interface BotV2Routine { readonly kind: 'look-around' | 'tidy'; readonly label: string; readonly on: boolean; readonly every: string; readonly focus: string; readonly everyOptions: readonly { id: string; label: string }[]; readonly runs: readonly BotV2RoutineRun[] }
+export interface BotV2Routine { readonly kind: 'look-around' | 'tidy'; readonly label: string; readonly on: boolean; readonly every: string; readonly focus: string; readonly weekdaysOnly: boolean; readonly timeZone: string; readonly everyOptions: readonly { id: string; label: string }[]; readonly runs: readonly BotV2RoutineRun[] }
 export interface BotV2Routines { readonly model: string; readonly modelReady: boolean; readonly modelProblem: string | null; readonly routines: readonly BotV2Routine[] }
 export interface BotV2Channel { readonly id: string; readonly connector: string; readonly kind: string; readonly name: string; readonly params: Record<string, unknown>; readonly enabled: boolean; readonly pausedReason: string | null; readonly createdAt: number }
-export type BotV2Trigger = { kind: 'every'; everyMin: number } | { kind: 'once'; at: number };
-export interface BotV2AutomationInput { name: string; prompt: string; trigger: BotV2Trigger; runsIn?: string; resultsTo?: 'chat' | 'none'; enabled?: boolean }
+export interface BotV2EventRule { source: 'github' | 'feishu' | 'fake' | 'webhook'; event: string; in?: string[]; textContains?: string; from?: string[] }
+export type BotV2Trigger =
+  | { kind: 'every'; everyMin: number }
+  | { kind: 'schedule'; cron?: string; preset?: string; at?: string; weekday?: number }
+  | { kind: 'event'; on: BotV2EventRule[] }
+  | { kind: 'once'; at: number | null; on?: BotV2EventRule[] };
+export interface BotV2AutomationInput { name: string; prompt: string; trigger: BotV2Trigger; runsIn?: string; resultsTo?: string; letBotReact?: boolean; item?: number; enabled?: boolean }
+export interface BotV2TriggerOptions {
+  readonly timeZone: string;
+  readonly events: { readonly sources: readonly string[] };
+  readonly runsIn: { readonly groups: readonly { id: string; name: string }[] };
+}
 export interface BotV2Automation {
-  readonly id: string; readonly botId: string; readonly name: string; readonly prompt: string; readonly trigger: BotV2Trigger; readonly runsIn: string; readonly resultsTo: 'chat' | 'none';
+  readonly id: string; readonly botId: string; readonly name: string; readonly prompt: string; readonly trigger: BotV2Trigger; readonly runsIn: string; readonly resultsTo: string;
+  readonly letBotReact: boolean; readonly item: number | null; readonly timeZone: string; readonly hook: boolean;
   readonly enabled: boolean; readonly pausedReason: string | null; readonly nextRunAt: number | null; readonly summary: string;
   readonly runs: readonly { id: string; state: string; reason: string | null; sessionId: string | null; at: number }[];
 }

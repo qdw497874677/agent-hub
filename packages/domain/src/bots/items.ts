@@ -38,6 +38,15 @@ export interface BotItemEvent {
   readonly data: Record<string, unknown>;
   readonly at: number;
 }
+/** 事件种类（对齐 Orca：made / edited / status / commented / linked / reassigned / snoozed / unsnoozed / wait_ended；另有 answer、pr）。 */
+export const ITEM_EVENT_KINDS = ['created', 'edited', 'status', 'comment', 'link', 'answer', 'reassigned', 'snoozed', 'unsnoozed', 'wait_ended', 'pr'] as const;
+/** 巡视提的建议：assignee 标这个，主人接受后变成 bot。 */
+export const SUGGESTION_ASSIGNEE = 'suggestion';
+export const SNOOZE_DAYS = [1, 3, 7] as const;
+/** 改了哪些描述字段（标题 / 描述 / 完成标准），用来写 edited 事件。 */
+export function editedFields(before: Pick<BotItem, 'title' | 'description' | 'doneMeans'>, after: Pick<BotItem, 'title' | 'description' | 'doneMeans'>): string[] {
+  return (['title', 'description', 'doneMeans'] as const).filter((k) => before[k] !== after[k]);
+}
 export interface BotItemLink { readonly itemUid: string; readonly kind: ItemLinkKind; readonly ref: string }
 
 export const WORK_STATES = ['starting', 'working', 'idle', 'completed', 'failed', 'stopped'] as const;
@@ -74,7 +83,7 @@ export function isStaleItem(item: Pick<BotItem, 'status' | 'updatedAt' | 'snooze
   return now - item.updatedAt > limit;
 }
 
-export type ItemPatch = { status?: ItemStatus; waitingOn?: string | null; question?: string | null; choices?: readonly string[]; title?: string };
+export type ItemPatch = { status?: ItemStatus; waitingOn?: string | null; question?: string | null; choices?: readonly string[]; title?: string; description?: string | null; doneMeans?: string | null; assignee?: string };
 /** 改状态的约束：needs_you 必须带问题；waiting 必须写在等什么；终态不能再改。 */
 export function applyItemPatch(item: BotItem, patch: ItemPatch, now: number): { ok: true; item: BotItem } | { ok: false; reason: string } {
   if (!isOpenItem(item) && patch.status !== undefined && patch.status !== item.status) return { ok: false, reason: `#${item.number} 已经${ITEM_STATUS_LABEL[item.status]}了` };
@@ -88,7 +97,9 @@ export function applyItemPatch(item: BotItem, patch: ItemPatch, now: number): { 
   if (status === 'waiting' && !waitingOn?.trim()) return { ok: false, reason: '在等：要写在等什么（waiting_on）' };
   const title = patch.title?.trim() ?? item.title;
   if (!title || title.length > ITEM_TITLE_MAX) return { ok: false, reason: `标题 1–${ITEM_TITLE_MAX} 字` };
-  return { ok: true, item: { ...item, title, status, question: question?.trim() ? question.trim().slice(0, ITEM_TEXT_MAX) : null, choices: status === 'needs_you' ? choices : [], waitingOn: waitingOn?.trim() || null, updatedAt: now } };
+  const description = patch.description !== undefined ? (patch.description?.trim().slice(0, ITEM_TEXT_MAX) || null) : item.description;
+  const doneMeans = patch.doneMeans !== undefined ? (patch.doneMeans?.trim().slice(0, 500) || null) : item.doneMeans;
+  return { ok: true, item: { ...item, title, description, doneMeans, assignee: patch.assignee ?? item.assignee, status, question: question?.trim() ? question.trim().slice(0, ITEM_TEXT_MAX) : null, choices: status === 'needs_you' ? choices : [], waitingOn: waitingOn?.trim() || null, updatedAt: now } };
 }
 
 const PR_URL = /https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/\d+/;

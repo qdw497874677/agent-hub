@@ -1,4 +1,5 @@
 import {
+  DEFAULT_BOT_TIMEZONE,
   conflict, err, forbidden, invalid, isLookAroundOrigin, isRoutineKind, lookAroundAllows, lookAroundPrompt, lookAroundRefusal, LOOK_AROUND_FOCUS_MAX, looksSecret,
   MEMORY_PATH, newId, notFound, ok, providerUsableIn, routineDue, routineOrigin, ROUTINE_EVERY, ROUTINE_KINDS, ROUTINE_LABEL, ROUTINE_MODEL, ROUTINE_MODEL_ID,
   ROUTINE_MODEL_MISSING, ROUTINE_PROVIDER_SLUG, ROUTINE_SETTING_KEY, TIDY_SYSTEM_PROMPT, tidyResult,
@@ -19,6 +20,8 @@ export interface RoutinesCore {
   ownerOnly(actor: Principal | null, botId: string): Promise<R<{ profile: BotProfile }>>;
   ownerActive(profile: BotProfile): Promise<boolean>;
   chatBySession(sessionId: string): Promise<BotChat | null>;
+  /** 某时刻之后这个 Bot 有没有新的对话（整理只在有新对话的夜里跑）。 */
+  activeSince?(botId: string, since: number): Promise<boolean>;
   chatByOrigin(botId: string, kind: string, origin: string): Promise<BotChat | null>;
   doc(botId: string, path: string): Promise<BotDoc | null>;
   docHistory(botId: string, path: string, limit: number): Promise<readonly BotDoc[]>;
@@ -53,7 +56,7 @@ export function createBotRoutinesService(deps: { now(): number }, store: BotRout
       routines: ROUTINE_KINDS.map((kind) => {
         const s = settingOf(profile, kind);
         return {
-          kind, label: ROUTINE_LABEL[kind], on: s.on, every: s.every, focus: s.focus ?? '',
+          kind, label: ROUTINE_LABEL[kind], on: s.on, every: s.every, focus: s.focus ?? '', weekdaysOnly: s.weekdaysOnly ?? true, timeZone: profile.settings.timeZone ?? DEFAULT_BOT_TIMEZONE,
           everyOptions: Object.entries(ROUTINE_EVERY[kind]).map(([id, o]) => ({ id, label: o.label })),
           runs: store.runs(profile.botId, kind, 5)
         };
@@ -123,7 +126,7 @@ export function createBotRoutinesService(deps: { now(): number }, store: BotRout
       const m = await core.managed(actor, botId);
       return m.ok ? ok(await view(m.value.profile)) : m;
     },
-    async set(actor: Principal | null, botId: string, kind: string, input: { on?: boolean; every?: string; focus?: string }) {
+    async set(actor: Principal | null, botId: string, kind: string, input: { on?: boolean; every?: string; focus?: string; weekdaysOnly?: boolean }) {
       if (!isRoutineKind(kind)) return err(notFound('没有这个例行'));
       const m = await core.managed(actor, botId);
       if (!m.ok) return m;
@@ -136,7 +139,8 @@ export function createBotRoutinesService(deps: { now(): number }, store: BotRout
       if (focus && looksSecret(focus)) return err(invalid('看起来有密钥，不能保存'));
       const on = input.on ?? cur.on;
       if (on && !cur.on && !(await model(profile))) return err(conflict(ROUTINE_MODEL_MISSING));
-      const next: BotRoutineSetting = { on, every, ...(kind === 'look-around' && focus ? { focus } : {}) };
+      const weekdaysOnly = input.weekdaysOnly ?? cur.weekdaysOnly;
+      const next: BotRoutineSetting = { on, every, ...(kind === 'look-around' && focus ? { focus } : {}), ...(kind === 'look-around' && weekdaysOnly === false ? { weekdaysOnly: false } : {}) };
       await core.saveProfile({ ...profile, settings: { ...profile.settings, [ROUTINE_SETTING_KEY[kind]]: next }, updatedAt: now() });
       return ok(await view((await core.profile(botId))!));
     },
@@ -169,7 +173,9 @@ export function createBotRoutinesService(deps: { now(): number }, store: BotRout
           const profile = await core.profile(botId);
           if (!profile || profile.paused) continue;
           for (const kind of ROUTINE_KINDS) {
-            if (!routineDue(kind, settingOf(profile, kind), store.lastAt(botId, kind), now())) continue;
+            const last = store.lastAt(botId, kind);
+            const activeSince = kind === 'tidy' && core.activeSince ? await core.activeSince(botId, last ?? 0) : undefined;
+            if (!routineDue(kind, settingOf(profile, kind), last, now(), { timeZone: profile.settings.timeZone ?? DEFAULT_BOT_TIMEZONE, ...(activeSince !== undefined ? { activeSince } : {}) })) continue;
             const out = await run(profile, kind);
             if (!out.ok) {
               // 记一次失败，免得每个节拍都重试（下一次按节奏再来）。

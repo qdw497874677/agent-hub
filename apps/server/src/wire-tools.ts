@@ -263,6 +263,8 @@ export interface ToolWiringInput {
   readonly projectSessionScopeCap?: NonNullable<Parameters<typeof createToolGateway>[0]['scopeCap']>;
   /** Bot v2 P6：巡视会话只能用只读工具。 */
   readonly toolGuard?: NonNullable<Parameters<typeof createToolGateway>[0]['toolGuard']>;
+  /** Bot 会话里替别人发出去的内容要带的「由 X 提问」。 */
+  readonly askedByFooter?: (sessionId: string) => Promise<string | null>;
 }
 
 /** 工具网关：把各工具 provider 按会话/项目权限接起来；main 只拿回网关给 worker 中转。 */
@@ -377,6 +379,7 @@ export function wireTools(input: ToolWiringInput): ToolGateway {
       createGithubToolProvider({
         client: githubClient,
         tokenFor: teamTokenOf,
+        ...(input.askedByFooter ? { footerOf: input.askedByFooter } : {}),
         workerCapabilities: async (sid) => {
           const s = await deps.sessions.byId(sid as SessionId);
           return s?.workerId ? ((await store.enrollment.credentialFor(s.workerId))?.capabilities ?? null) : null;

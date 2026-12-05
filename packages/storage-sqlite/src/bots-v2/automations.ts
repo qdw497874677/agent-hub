@@ -17,8 +17,20 @@ function ensureColumns(db: DatabaseSync): boolean {
   const add = (name: string, type: string) => { if (!cols.some((c) => c.name === name)) db.exec(`ALTER TABLE connector_binding ADD COLUMN ${name} ${type}`); };
   add('bot_id', 'TEXT'); add('runs_in', 'TEXT'); add('results_to', 'TEXT'); add('once_by', 'INTEGER');
   db.exec('CREATE INDEX IF NOT EXISTS connector_binding_bot ON connector_binding(bot_id)');
+  db.exec(EVENT_SCHEMA);
   return true;
 }
+
+/**
+ * P7：事件触发的游标（GitHub 轮询：第一次只记基线不触发）、自动化一轮的结果投到哪（回合结束认领一次）、
+ * Home 便条（resultsTo=home 且不让 Bot 接着处理：等主人下次在 Home 说话时带上）。
+ */
+const EVENT_SCHEMA = `
+CREATE TABLE IF NOT EXISTS bot_event_cursors (binding_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (binding_id, key));
+CREATE TABLE IF NOT EXISTS bot_auto_results (delivery_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, binding_id TEXT NOT NULL, route TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS bot_chat_notes (id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, bot_id TEXT NOT NULL, text TEXT NOT NULL, taken INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS bot_chat_notes_chat ON bot_chat_notes(chat_id, taken);`;
+export interface BotAutoResultRoute { readonly to: string; readonly letBotReact: boolean; readonly name: string; readonly thread?: { readonly kind: 'github'; readonly repo: string; readonly number: number } | { readonly kind: 'channel'; readonly connector: string; readonly conversation: string; readonly replyTo: string | null } | null }
 
 /** P5 渠道：名单外的人在一个会话里只提示一次；一轮渠道提问 → 回复投回哪里（回合结束只认领一次）。 */
 const CHANNEL_SCHEMA = `
@@ -60,7 +72,28 @@ export function createBotAutomationsStore(db: DatabaseSync) {
       return (q(`SELECT b.id FROM connector_binding b WHERE b.bot_id IS NOT NULL AND b.once_by IS NOT NULL AND b.enabled=0 AND b.paused_reason=?
         AND NOT EXISTS (SELECT 1 FROM trigger_run r WHERE r.binding_id=b.id AND r.state IN ('waiting','delivered'))`).all(reason) as Row[]).map((r) => String(r.id));
     },
-    removeRuns(bindingId: string): void { q('DELETE FROM trigger_run WHERE binding_id=?').run(bindingId); }
+    removeRuns(bindingId: string): void {
+      q('DELETE FROM trigger_run WHERE binding_id=?').run(bindingId);
+      q('DELETE FROM bot_event_cursors WHERE binding_id=?').run(bindingId);
+    },
+    cursor(bindingId: string, key: string): string | null { const r = q('SELECT value FROM bot_event_cursors WHERE binding_id=? AND key=?').get(bindingId, key) as Row | undefined; return r ? String(r.value) : null; },
+    setCursor(bindingId: string, key: string, value: string, at: number): void {
+      q('INSERT INTO bot_event_cursors(binding_id,key,value,at) VALUES(?,?,?,?) ON CONFLICT(binding_id,key) DO UPDATE SET value=excluded.value, at=excluded.at').run(bindingId, key, value, at);
+    },
+    /** 只留最近的游标（PR 多了不无限长）。 */
+    pruneCursors(bindingId: string, before: number): void { q("DELETE FROM bot_event_cursors WHERE binding_id=? AND key NOT LIKE 'since:%' AND at<?").run(bindingId, before); },
+    result(deliveryId: string, botId: string, bindingId: string, route: BotAutoResultRoute, at: number): void {
+      q('INSERT OR IGNORE INTO bot_auto_results(delivery_id,bot_id,binding_id,route,at) VALUES(?,?,?,?,?)').run(deliveryId, botId, bindingId, JSON.stringify(route), at);
+    },
+    claimResult(deliveryId: string): { botId: string; bindingId: string; route: BotAutoResultRoute } | null {
+      const r = q('SELECT * FROM bot_auto_results WHERE delivery_id=? AND done=0').get(deliveryId) as Row | undefined;
+      if (!r || Number(q('UPDATE bot_auto_results SET done=1 WHERE delivery_id=? AND done=0').run(deliveryId).changes) === 0) return null;
+      try { return { botId: String(r.bot_id), bindingId: String(r.binding_id), route: JSON.parse(String(r.route)) as BotAutoResultRoute }; } catch { return null; }
+    },
+    note(id: string, chatId: string, botId: string, text: string, at: number): void { q('INSERT OR IGNORE INTO bot_chat_notes(id,chat_id,bot_id,text,at) VALUES(?,?,?,?,?)').run(id, chatId, botId, text, at); },
+    notes(chatId: string): { id: string; text: string; at: number }[] { return (q('SELECT id, text, at FROM bot_chat_notes WHERE chat_id=? AND taken=0 ORDER BY at LIMIT 20').all(chatId) as Row[]).map((r) => ({ id: String(r.id), text: String(r.text), at: Number(r.at) })); },
+    takeNotes(ids: readonly string[]): void { for (const id of ids) q('UPDATE bot_chat_notes SET taken=1 WHERE id=?').run(id); },
+    removeBotNotes(botId: string): void { q('DELETE FROM bot_chat_notes WHERE bot_id=?').run(botId); q('DELETE FROM bot_auto_results WHERE bot_id=?').run(botId); }
   };
 }
 export type BotAutomationsStore = ReturnType<typeof createBotAutomationsStore>;
