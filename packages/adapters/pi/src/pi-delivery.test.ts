@@ -163,6 +163,27 @@ function keyed(text: string, deliveryId: string): PromptInput & { readonly deliv
   return { text, parts: [], deliveryId };
 }
 
+test('pi prompt confirms start only for explicit started disposition', async (t) => {
+  for (const [name, body, expected] of [['started', TURN, 1], ['handled', HANDLED_THEN_TURN, 0], ['queued', QUEUED, 0], ['unknown', UNKNOWN_DISPOSITION, 0], ['missing', NO_DISPOSITION, 0]] as const) {
+    await t.test(name, async (sub) => {
+      const child = spawn(process.execPath, ['-e', fakePi(body)], { stdio: ['pipe', 'pipe', 'pipe'] });
+      sub.after(() => child.kill('SIGKILL'));
+      const session = new PiSession(asSessionId(`start-${name}`), child, []);
+      let confirmations = 0;
+      assert.ok((await session.prompt(keyed('hello', `delivery-${name}`), { onStarted: () => { confirmations++; } })).ok);
+      assert.equal(confirmations, expected);
+    });
+  }
+  await t.test('denied response cannot confirm even with a started payload', async (sub) => {
+    const child = spawn(process.execPath, ['-e', fakePi(`out({ id: msg.id, type: 'response', success: false, error: 'denied', data: { disposition: 'started' } });`)], { stdio: ['pipe', 'pipe', 'pipe'] });
+    sub.after(() => child.kill('SIGKILL'));
+    const session = new PiSession(asSessionId('start-denied'), child, []);
+    let confirmations = 0;
+    assert.equal((await session.prompt(keyed('hello', 'delivery-denied'), { onStarted: () => { confirmations++; } })).ok, false);
+    assert.equal(confirmations, 0);
+  });
+});
+
 test('pi runtime: history lookup is unkeyed and cannot report a later prompt as the settled turn', async (t) => {
   const body = `
     if (msg.type === 'prompt') {

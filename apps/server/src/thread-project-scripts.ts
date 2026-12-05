@@ -1,20 +1,7 @@
-import type { DatabaseSync } from 'node:sqlite';
-import { asSessionId, asWorkspaceId, authorizeProject, authorizeSession, authorizeWorker, conflict, err, forbidden, groupMemberRoot, groupSessionRoot, invalid, isUsable, normalizeChecks, normalizePath, ok, projectOfSessionOrigin, WORKSPACE_GROUP_NAME, type Deps, type Principal } from '@agent-hub/domain';
-import type { SqliteStore, createSqliteThreadTurns } from '@agent-hub/storage-sqlite';
+import { asSessionId, asWorkspaceId, authorizeProject, authorizeSession, authorizeWorker, conflict, err, forbidden, groupMemberRoot, groupSessionRoot, invalid, isSystem, isUsable, normalizeChecks, normalizePath, ok, projectOfSessionOrigin, WORKSPACE_GROUP_NAME, type Deps, type Principal, type Subject } from '@agent-hub/domain';
+import { createProjectScriptRevisions, type SqliteStore, type createSqliteThreadTurns } from '@agent-hub/storage-sqlite';
 import type { ThreadCollaboration } from './thread-events.ts';
 import { loadActor } from './role-session.ts';
-
-/** Revisions cover every writer of projects.checks, including older project APIs. */
-export function initializeProjectScriptRevisions(db:DatabaseSync) {
-  db.exec(`CREATE TABLE IF NOT EXISTS project_script_revision (project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, revision INTEGER NOT NULL);
-    INSERT OR IGNORE INTO project_script_revision SELECT id, 1 FROM projects;
-    CREATE TRIGGER IF NOT EXISTS project_script_revision_insert AFTER INSERT ON projects BEGIN
-      INSERT OR IGNORE INTO project_script_revision VALUES (NEW.id, 1);
-    END;
-    CREATE TRIGGER IF NOT EXISTS project_script_revision_update AFTER UPDATE OF checks ON projects WHEN OLD.checks IS NOT NEW.checks BEGIN
-      INSERT INTO project_script_revision VALUES (NEW.id, 2) ON CONFLICT(project_id) DO UPDATE SET revision=revision+1;
-    END;`);
-}
 
 type Target={revision:number;scriptId:string;workerId:string;workspaceId:string;bindingId?:string};
 type Kind='thread'|'session';
@@ -22,9 +9,9 @@ const id=(s:string)=>/^[a-zA-Z0-9_.:-]{1,128}$/.test(s);
 const denied=()=>forbidden('无权访问项目脚本');
 const changed=()=>conflict('脚本、授权或工作空间已变化，请刷新后重试');
 
-export function createThreadProjectScriptsService(deps:Pick<Deps,'access'|'projects'|'sessions'|'workspaces'|'workspaceGroups'|'tasks'|'gateway'|'now'|'plannedWorktreeGuard'>, store:Pick<SqliteStore,'db'|'users'|'access'|'threadLaunch'>, records:ReturnType<typeof createSqliteThreadTurns>, canonical:{canonical(threadId:string,sessionId:string,projectId:string):boolean}, collaboration?:ThreadCollaboration) {
-  initializeProjectScriptRevisions(store.db);
-  const revision=(projectId:string)=>Number(store.db.prepare('SELECT revision FROM project_script_revision WHERE project_id=?').get(projectId)?.revision ?? 0);
+export function createThreadProjectScriptsService(deps:Pick<Deps,'access'|'projects'|'sessions'|'workspaces'|'workspaceGroups'|'tasks'|'gateway'|'now'|'plannedWorktreeGuard'>, store:Pick<SqliteStore,'db'|'users'|'access'|'threadLaunch'>, records:ReturnType<typeof createSqliteThreadTurns>, canonical:{canonical(threadId:string,sessionId:string,projectId:string):boolean}, collaboration?:ThreadCollaboration, hasAutomation?:(threadId:string)=>boolean) {
+  const revisions=createProjectScriptRevisions(store.db);
+  const revision=revisions.get;
   async function access(principal:Principal|null,kind:Kind,key:string) {
     if(!principal||principal.via||!deps.access||!id(key))return err(denied());
     const before=store.threadLaunch.version();
@@ -67,9 +54,9 @@ export function createThreadProjectScriptsService(deps:Pick<Deps,'access'|'proje
     if(!canConfigure)return err(denied());
     if(!fence()||revision(project.id)!==input.revision)return err(changed());
     // No await between the final fence, compare-and-swap and revision read.
-    const updated=store.db.prepare('UPDATE projects SET checks=? WHERE id=? AND EXISTS (SELECT 1 FROM project_script_revision WHERE project_id=? AND revision=?)').run(JSON.stringify(normalized.value),project.id,project.id,input.revision);
-    if(Number(updated.changes)!==1)return err(changed());
-    return ok({revision:revision(project.id),scripts:normalized.value.map((command,index)=>({id:`check-${index}`,label:`检查 ${index+1}`,command})),canConfigure:true,canRun:result.value.canRun});
+    const updated=revisions.compareAndSet(project.id,input.revision,normalized.value);
+    if(updated===null)return err(changed());
+    return ok({revision:updated,scripts:normalized.value.map((command,index)=>({id:`check-${index}`,label:`检查 ${index+1}`,command})),canConfigure:true,canRun:result.value.canRun});
   }
   async function admit(principal:Principal|null,kind:Kind,key:string,input:Target) {
     if(!Number.isSafeInteger(input.revision)||input.revision<1||!/^check-[0-4]$/.test(input.scriptId)||!id(input.workerId)||!id(input.workspaceId)||(kind==='thread'?!input.bindingId||!id(input.bindingId):input.bindingId!==undefined))return err(invalid('脚本目标不合法'));
@@ -133,7 +120,13 @@ export function createThreadProjectScriptsService(deps:Pick<Deps,'access'|'proje
     if(!fence()||revision(project.id)!==input.revision)return err(changed());
     return ok({snapshot:JSON.stringify(placement),proofInput,sourcePath,git,ws,command,fence});
   }
-  async function run(principal:Principal|null,kind:Kind,key:string,input:Target) {
+  function toolThreadSafe(kind:Kind,key:string):boolean {
+    if(kind!=='thread')return true;
+    if(!collaboration||!hasAutomation)return false;
+    try { return !collaboration.enrolled(key)&&!hasAutomation(key); } catch { return false; }
+  }
+  async function execute(principal:Principal|null,kind:Kind,key:string,input:Target,tool:boolean) {
+    if(tool&&!toolThreadSafe(kind,key))return err(denied());
     const initial=await admit(principal,kind,key,input);if(!initial.ok)return initial;
     const {git,proofInput,sourcePath}=initial.value;
     const proof=await git.inspectPlannedWorktree!(proofInput);
@@ -145,11 +138,38 @@ export function createThreadProjectScriptsService(deps:Pick<Deps,'access'|'proje
     // Fresh bounded local revalidation after slow Worker RPCs; nothing awaits
     // between the final version check and sending the fd-anchored operation.
     const fresh=await admit(principal,kind,key,input);if(!fresh.ok)return fresh;
-    if(initial.value.snapshot!==fresh.value.snapshot||!fresh.value.fence())return err(changed());
+    if(initial.value.snapshot!==fresh.value.snapshot||!fresh.value.fence()||(tool&&!toolThreadSafe(kind,key)))return err(changed());
     const ran=await fresh.value.git.runProjectScript!({path:fresh.value.ws.path,command:fresh.value.command,timeoutMs:10*60_000,expectedIdentity:proof.value.identity});
     if(!ran.ok)return ran;
     return ok({revision:input.revision,scriptId:input.scriptId,workerId:input.workerId,workspaceId:input.workspaceId,exitCode:ran.value.exitCode,timedOut:ran.value.timedOut,output:ran.value.output});
   }
-  return {get,put,run};
+  async function run(principal:Principal|null,kind:Kind,key:string,input:Target) {
+    return execute(principal,kind,key,input,false);
+  }
+  /** Agent tool has no member picker: refuse group sessions instead of guessing. */
+  async function runChecks(sessionId:import('@agent-hub/domain').SessionId,subject:Subject) {
+    if(isSystem(subject)||subject.via)return err(denied());
+    const session=await deps.sessions.byId(sessionId);
+    if(!session||session.groupId||!session.workspaceId||!session.workerId)return err(changed());
+    const binding=store.threadLaunch.bySession(sessionId);
+    const kind:Kind=binding?'thread':'session';
+    const key=binding?.threadId??sessionId;
+    if(!toolThreadSafe(kind,key))return err(denied());
+    const admission=await access(subject,kind,key);if(!admission.ok)return admission;
+    if(!admission.value.canRun)return err(denied());
+    const projectId=admission.value.project.id;
+    const rev=revision(projectId);
+    if(!rev||!admission.value.fence())return err(changed());
+    const scripts=admission.value.project.checks.map((_,index)=>`check-${index}`);
+    const checks: {script_id:string;exit_code:number;timed_out:boolean;output:string}[]=[];
+    for(const script of scripts) {
+      const result=await execute(subject,kind,key,{revision:rev,scriptId:script,workerId:session.workerId,workspaceId:session.workspaceId,...(binding?{bindingId:binding.bindingId}:{})},true);
+      if(!result.ok)return result;
+      checks.push({script_id:script,exit_code:result.value.exitCode,timed_out:result.value.timedOut,output:result.value.output});
+      if(result.value.exitCode!==0||result.value.timedOut)break;
+    }
+    return ok({ran:checks.length>0,project_id:projectId,checks,passed:checks.every(c=>c.exit_code===0&&!c.timed_out)});
+  }
+  return {get,put,run,runChecks};
 }
 export type ThreadProjectScriptsService=ReturnType<typeof createThreadProjectScriptsService>;

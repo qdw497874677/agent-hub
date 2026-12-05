@@ -1331,14 +1331,17 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
           event: { kind: 'diagnostic', level: 'warn', text: '暂未确认这一轮的结果', uncertainDeliveryId: command.deliveryId }
         });
       };
+      let observingStart = true;
       try {
-        const startedAt = Date.now();
-        const promptingResult = session!.prompt({ text: command.text, parts: command.parts, ...(command.deliveryId ? { deliveryId: command.deliveryId } : {}), ...(command.messageOrigin ? { messageOrigin: command.messageOrigin } : {}) });
-        if (ctx.turnStartedAccepted && ctx.turnOutbox && command.deliveryId && command.startAttemptId && command.dispatchAttemptId) {
-          try { transport.sendTurnStarted(ctx.turnOutbox.started({ sessionId, startAttemptId: command.startAttemptId, dispatchAttemptId: command.dispatchAttemptId, deliveryId: command.deliveryId }, startedAt)); }
+        let startObserved = false;
+        const result = await session!.prompt({ text: command.text, parts: command.parts, ...(command.deliveryId ? { deliveryId: command.deliveryId } : {}), ...(command.messageOrigin ? { messageOrigin: command.messageOrigin } : {}) }, { onStarted: () => {
+          if (!observingStart || startObserved || ctx.closed || !ctx.turnStartedAccepted || !ctx.turnOutbox || !command.deliveryId || !command.startAttemptId || !command.dispatchAttemptId || !matches() || !teamMatches() || denial(ctx, 'sessions') || !ctx.socket || !transport.isOrigin(command, ctx.socket)) return;
+          const key = receiptPrompts.get(session!)?.get(command.deliveryId);
+          if (!key || key.startAttemptId !== command.startAttemptId || key.dispatchAttemptId !== command.dispatchAttemptId) return;
+          startObserved = true;
+          try { transport.sendTurnStarted(ctx.turnOutbox.started(key, Date.now())); }
           catch (error) { options.onLog?.(`turn start receipt storage failed: ${message(error)}`); }
-        }
-        const result = await promptingResult;
+        } });
         if (!result.ok && sessions.get(sessionId) === session && generations.get(sessionId) === generation) {
           if (command.deliveryId) uncertain();
           else {
@@ -1350,6 +1353,7 @@ export function installSessions(ctx: LinkCtx, transport: Transport): Sessions {
         if (!command.deliveryId) throw error;
         uncertain();
       } finally {
+        observingStart = false;
         if (command.deliveryId) activeDeliveries.delete(command.deliveryId);
         const remaining = (activePrompts.get(sessionId) ?? 1) - 1;
         if (remaining > 0) activePrompts.set(sessionId, remaining);

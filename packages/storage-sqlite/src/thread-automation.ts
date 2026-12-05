@@ -31,6 +31,7 @@ export function createSqliteThreadAutomation(db:DatabaseSync) {
     create(input:ThreadAutomationCreate) { db.prepare('INSERT INTO thread_automations(id,thread_id,creator_id,name,prompt,agent_id,model,cron,time_zone,next_run_at) VALUES(?,?,?,?,?,?,?,?,?,?)').run(input.id,input.threadId,input.creatorId,input.name,input.prompt,input.agentId,input.model,input.cron,input.timeZone,input.nextRunAt); },
     get(threadId:string,id:string) { const r=db.prepare('SELECT * FROM thread_automations WHERE thread_id=? AND id=?').get(threadId,id); return r?schedule(r):undefined; },
     list(threadId:string) { return db.prepare('SELECT * FROM thread_automations WHERE thread_id=? ORDER BY id').all(threadId).map(schedule); },
+    hasSchedules(threadId:string) { return !!db.prepare('SELECT 1 FROM thread_automations WHERE thread_id=? LIMIT 1').get(threadId); },
     due(now:number) { return db.prepare('SELECT * FROM thread_automations WHERE enabled=1 AND next_run_at<=? ORDER BY next_run_at,id LIMIT 100').all(now).map(schedule); },
     last(scheduleId:string) {
       const r=db.prepare('SELECT * FROM thread_automation_occurrences WHERE schedule_id=? ORDER BY planned_at DESC,key DESC LIMIT 1').get(scheduleId);
@@ -41,7 +42,28 @@ export function createSqliteThreadAutomation(db:DatabaseSync) {
       return {...o,outcome:ended?.outcome==='done'?'completed' as const:ended?.outcome==='failed'||ended?.outcome==='interrupted'||ended?.outcome==='stopped'?'failed' as const:'unknown' as const};
     },
     settle() {
-      return Number(db.prepare(`UPDATE thread_automation_occurrences SET state='completed'
+      return inTransaction(db,()=>{
+      // A not-sent fact alone is insufficient: tie it to the immutable
+      // automation provenance and the exact intent, and distinguish a never
+      // admitted queued intent from a provably unattempted cancelled delivery.
+      const cancelled=Number(db.prepare(`UPDATE thread_automation_occurrences SET state='cancelled'
+        WHERE state='accepted' AND EXISTS (
+          SELECT 1 FROM thread_automation_deliveries p
+          JOIN human_thread_intents i ON i.thread_id=p.thread_id AND i.turn_id=p.turn_id AND i.delivery_id=p.delivery_id AND i.message_id=p.occurrence_key
+          JOIN human_thread_not_sent_facts f ON f.thread_id=i.thread_id AND f.ordinal=i.ordinal AND f.turn_id=i.turn_id AND f.message_id=i.message_id AND f.account_id=i.account_id
+          WHERE p.occurrence_key=thread_automation_occurrences.key AND p.thread_id=thread_automation_occurrences.thread_id AND i.account_id=thread_automation_occurrences.actor_id AND i.state='not-sent'
+          AND (
+            (i.binding_id IS NULL AND i.session_id IS NULL AND i.seq IS NULL
+             AND NOT EXISTS (SELECT 1 FROM human_thread_turns t WHERE t.id=i.turn_id OR t.delivery_id=i.delivery_id)
+             AND NOT EXISTS (SELECT 1 FROM message_delivery d WHERE d.id=i.delivery_id))
+            OR EXISTS (SELECT 1 FROM managed_delivery_cancellations c
+              JOIN human_thread_turns t ON t.id=i.turn_id AND t.thread_id=i.thread_id AND t.binding_id=i.binding_id AND t.delivery_id=i.delivery_id AND t.session_id=i.session_id AND t.seq=i.seq
+              JOIN message_delivery d ON d.id=i.delivery_id AND d.session_id=i.session_id AND d.seq=i.seq
+              WHERE c.thread_id=i.thread_id AND c.ordinal=i.ordinal AND c.delivery_id=i.delivery_id AND d.kind='prompt' AND d.state='cancelled' AND d.attempt=0
+              AND d.dispatch_worker_id IS NULL AND d.dispatch_start_attempt_id IS NULL AND d.dispatch_attempt_id IS NULL AND d.dispatch_after_seq IS NULL)
+          )
+        )`).run().changes);
+      const completed=Number(db.prepare(`UPDATE thread_automation_occurrences SET state='completed'
         WHERE state='accepted' AND EXISTS (
           SELECT 1 FROM thread_automation_deliveries p
           JOIN human_thread_turns t ON t.id=p.turn_id AND t.thread_id=p.thread_id AND t.delivery_id=p.delivery_id
@@ -55,6 +77,8 @@ export function createSqliteThreadAutomation(db:DatabaseSync) {
           AND NOT EXISTS(SELECT 1 FROM journal j WHERE j.session_id=d.session_id AND j.type='approval' AND json_valid(j.payload) AND json_extract(j.payload,'$.phase')='request' AND NOT EXISTS(SELECT 1 FROM journal k WHERE k.session_id=j.session_id AND k.type='approval' AND k.seq>j.seq AND json_valid(k.payload) AND json_extract(k.payload,'$.id')=json_extract(j.payload,'$.id') AND json_extract(k.payload,'$.phase')='resolved'))
           AND EXISTS (SELECT 1 FROM journal j WHERE j.session_id=d.session_id AND j.type='ended' AND j.seq>d.dispatch_after_seq AND json_valid(j.payload) AND json_extract(j.payload,'$.deliveryId')=d.id AND json_extract(j.payload,'$.kind')='ended' AND json_extract(j.payload,'$.outcome') IN ('done','failed','interrupted','stopped') AND NOT EXISTS(SELECT 1 FROM json_each(j.payload) WHERE key='outcomeUnknown') AND NOT (json_extract(j.payload,'$.outcome')='interrupted' AND coalesce(json_extract(j.payload,'$.reason'),'') LIKE '%outcome_unknown%'))
         )`).run().changes);
+      return cancelled+completed;
+      });
     },
     pending() { return db.prepare("SELECT o.* FROM thread_automation_occurrences o JOIN thread_automations s ON s.id=o.schedule_id WHERE o.state='pending' AND s.enabled=1 AND s.revision=o.revision ORDER BY o.planned_at,o.key").all().map(occurrence); },
     cancelPending(key:string) { db.prepare("UPDATE thread_automation_occurrences SET state='cancelled' WHERE key=? AND state='pending'").run(key); },

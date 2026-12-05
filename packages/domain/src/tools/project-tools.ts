@@ -1,11 +1,11 @@
 import { forbidden, invalid, notFound, type DomainError } from '../errors.ts';
 import type { Project } from '../project.ts';
-import type { ToolDescriptor, ToolProvider } from '../ports/tool-provider.ts';
+import type { ToolContext, ToolDescriptor, ToolProvider } from '../ports/tool-provider.ts';
 import type { SessionRepository } from '../ports/session-repository.ts';
 import { err, ok, type Result } from '../result.ts';
 import type { Session } from '../session.ts';
 import type { Deps } from '../use-cases/deps.ts';
-import { locationOf, projectOfSession, type ProjectLookupDeps } from '../use-cases/workspaces.ts';
+import { projectOfSession, type ProjectLookupDeps } from '../use-cases/workspaces.ts';
 import type { Subject } from '../access.ts';
 import { authorizeProject } from '../use-cases/authorization.ts';
 
@@ -44,7 +44,7 @@ export const PROJECT_TOOLS: readonly ToolDescriptor[] = [
     scope: 'project',
     perMinute: 3,
     description:
-      'Run this project\'s declared check commands in this session\'s working directory on its machine, in order, stopping at the first failure. Returns [{command, exit_code, timed_out, output}] where output is the tail (max 8KB) and credentials are scrubbed. If the project declares no checks, returns ran=false — do not guess commands, ask the user to add them.',
+      'Run this project\'s declared checks in the exact registered session workspace on its authorized Worker, in order, stopping at the first failure. Group or ambiguous workspaces are refused. Returns checks with script_id, exit_code, timed_out and scrubbed bounded output. If no checks are declared, returns ran=false; do not guess commands.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false }
   }
 ];
@@ -59,6 +59,9 @@ export interface ProjectToolDeps extends ProjectLookupDeps {
   /** 以谁的名义改项目（工具授权里冻结的 actor → principal）。 */
   readonly subjectOf: (sessionId: import('../ids.ts').SessionId) => Promise<Subject | null>;
   readonly gateway: Deps['gateway'];
+  /** Narrow server-side admission and fd-anchored runner; absent means unavailable. */
+  readonly runChecks?: (sessionId: Session['id'], subject: Subject) => Promise<Result<unknown, DomainError>>;
+  readonly runChecksSubjectOf?: (sessionId: Session['id'], ctx: ToolContext) => Promise<Result<Subject, DomainError>>;
   readonly update: (input: {
     readonly projectId: string;
     readonly description?: string | null;
@@ -111,26 +114,12 @@ export function createProjectToolProvider(deps: ProjectToolDeps): ToolProvider {
       }
 
       if (name === 'run.checks') {
-        const subject = await deps.subjectOf(ctx.grant.sessionId);
-        const allowed = await authorizeProject(deps.access, subject, project, 'project.scripts.run');
+        if (!deps.runChecksSubjectOf || !deps.runChecks) return err(forbidden('当前会话没有安全的项目脚本执行入口'));
+        const subject = await deps.runChecksSubjectOf(ctx.grant.sessionId, ctx);
+        if (!subject.ok) return subject;
+        const allowed = await authorizeProject(deps.access, subject.value, project, 'project.scripts.run');
         if (!allowed.ok) return err(forbidden('跑不了这个项目的检查命令：需要项目脚本运行权限'));
-        const checks = project.checks;
-        if (checks.length === 0) {
-          return ok({ ran: false, project_id: project.id, checks: [], reason: '这个项目还没有声明检查命令：请项目所有者先在项目设置里加上（最多 5 条）' });
-        }
-        const location = await locationOf(deps, project, session);
-        if (location.root === '' || location.workerId === null) {
-          return err(invalid('这条会话没有可用的工作目录：先关联或创建一个工作目录'));
-        }
-        const git = deps.gateway.git(location.workerId);
-        const results: Array<{ command: string; exit_code: number; timed_out: boolean; output: string }> = [];
-        for (const command of checks) {
-          const ran = await git.runSetup({ path: location.root, command, timeoutMs: CHECK_TIMEOUT_MS });
-          if (!ran.ok) return ran;
-          results.push({ command, exit_code: ran.value.exitCode, timed_out: ran.value.timedOut, output: ran.value.output });
-          if (ran.value.exitCode !== 0) break;
-        }
-        return ok({ ran: true, project_id: project.id, checks: results, passed: results.every((r) => r.exit_code === 0) });
+        return deps.runChecks(session.id, subject.value);
       }
 
       return err(notFound(`没有这个工具：${name}`));

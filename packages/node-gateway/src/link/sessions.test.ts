@@ -100,6 +100,7 @@ function setup(runtime: AgentRuntime, extra: Partial<WorkerLinkOptions> = {}) {
     channel: channel as unknown as Transport['channel'],
     send: (frame: WorkerToServer) => frames.push(frame),
     sendTurnReceipt: (frame: WorkerToServer) => frames.push(frame),
+    sendTurnStarted: (frame: WorkerToServer) => frames.push(frame),
     originOf: () => ({}),
     isOrigin: (_command: ServerToWorker, socket: object) => ctx.socket === socket,
     sendOnOrigin: (_command: ServerToWorker, frame: WorkerToServer) => {
@@ -303,6 +304,37 @@ test('tagged dispatch reserves before adapter and only matching definitive runti
     assert.equal(frames.some((frame) => frame.type === 'event' && frame.event.kind === 'ended'), false);
     assert.equal(frames.some((frame) => frame.type === 'status' && frame.status === 'idle'), false);
   } finally { await sessions.closeAll(); ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('start telemetry requires live matching generation and accepts one observation only', async () => {
+  for (const scenario of ['duplicate', 'stale', 'closed', 'unsupported', 'late-denied'] as const) {
+    const root = mkdtempSync(join(tmpdir(), 'start-observation-'));
+    let confirm: (() => void) | undefined;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const runtime: AgentRuntime = { descriptor: descriptor(), async start() {
+      return { ok: true, value: { ...fakeSession('s', 'x', []), async prompt(_input, observation) { confirm = observation?.onStarted; await gate; return scenario === 'late-denied' ? { ok: false, error: { code: 'unavailable', message: 'denied' } } : { ok: true, value: undefined }; } } };
+    } };
+    const { ctx, sessions, frames } = setup(runtime);
+    ctx.turnOutbox = new TurnOutbox(root, 'ws://hub/worker', 'w');
+    ctx.turnReceiptAccepted = true;
+    ctx.turnStartedAccepted = true;
+    ctx.socket = Object.assign(new EventEmitter(), { readyState: 1 }) as typeof ctx.socket;
+    try {
+      await sessions.run(startCommand('s', '/tmp', { startAttemptId: 'start' }));
+      const prompting = sessions.run({ kind: 'prompt', sessionId: 's', text: '', parts: [], startAttemptId: 'start', deliveryId: 'delivery', dispatchAttemptId: 'dispatch' });
+      for (let i = 0; i < 100 && !confirm; i++) await new Promise(resolve => setTimeout(resolve, 5));
+      assert.ok(confirm, scenario);
+      if (scenario === 'stale') await sessions.run(startCommand('s', '/tmp', { startAttemptId: 'replacement' }));
+      if (scenario === 'closed') ctx.closed = true;
+      if (scenario === 'unsupported') ctx.turnStartedAccepted = false;
+      if (scenario === 'late-denied') { release(); await prompting; }
+      confirm(); confirm();
+      assert.equal(ctx.turnOutbox.pendingStarts().length, scenario === 'duplicate' ? 1 : 0, scenario);
+      assert.equal(frames.filter(frame => frame.type === 'turn_started_v1').length, scenario === 'duplicate' ? 1 : 0, scenario);
+      release(); await prompting;
+    } finally { release(); await sessions.closeAll(); ctx.turnOutbox.close(); rmSync(root, { recursive: true, force: true }); }
+  }
 });
 
 test('full receipt store refuses new tagged dispatch without adapter execution, restart duplicate stays uncertain', async () => {

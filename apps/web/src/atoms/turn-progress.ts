@@ -1,4 +1,11 @@
 import type { Block } from './live-core.ts';
+import type { DeliveryDto } from '@agent-hub/contract';
+
+/** Ambiguous overlapping evidence cannot identify an active turn. */
+export function activeStartedDelivery(deliveries: Iterable<DeliveryDto>, endedIds: readonly string[], uncertainIds: readonly string[]): DeliveryDto | undefined {
+  const candidates = [...deliveries].filter(d => (d.state === 'sending' || d.state === 'delivered') && Number.isSafeInteger(d.runtimeStartedAt) && d.runtimeStartedAt! >= 0 && !endedIds.includes(d.id) && !uncertainIds.includes(d.id));
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
 
 /**
  * 「发了消息之后，agent 到底在不在动」——从发送到第一段输出之间有 1.5–12 秒空窗

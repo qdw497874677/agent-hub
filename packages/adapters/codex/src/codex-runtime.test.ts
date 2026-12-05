@@ -102,6 +102,19 @@ function nativeRef(session: RuntimeSession): string | null {
   return (session as RuntimeSession & { nativeSessionRef(): string | null }).nativeSessionRef();
 }
 
+test('codex start observation requires this prompt native turn acknowledgement', async () => {
+  const root = workdir();
+  try {
+    for (const [text, expected] of [['hang', 1], ['start-proof:missing', 0], ['start-proof:denied', 0], ['die-now', 0]] as const) {
+      await withSession(makeRuntime(), spec(root), async (session) => {
+        let starts = 0;
+        await session.prompt(keyedPrompt(text, `delivery-${text}`), { onStarted: () => { starts++; } });
+        assert.equal(starts, expected, text);
+      });
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('native ref follows the confirmed resumed thread and excludes placeholders', async () => {
   const root = workdir();
   try {

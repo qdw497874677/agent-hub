@@ -314,7 +314,7 @@ class CodexSession implements RuntimeSession {
     }
   }
 
-  async prompt(input: PromptInput): Promise<Result<void, DomainError>> {
+  async prompt(input: PromptInput, observation?: { readonly onStarted?: () => void }): Promise<Result<void, DomainError>> {
     if (this.disposed || this.ended) return failed(unavailable('这条 Codex 会话已经结束了'));
     if (input.parts.length > 0) return failed(invalid('Codex 适配器暂时不支持附件，先把文字发过来'));
     if (input.text.trim() === '') return failed(invalid('消息不能为空'));
@@ -322,7 +322,7 @@ class CodexSession implements RuntimeSession {
     // 只有网关明确带来的送达 id 才在 ended 上回传；老协议不带，行为保持原样。
     const deliveryId = textOf(input.deliveryId);
     this.turnEnded = false;
-    this.inFlight = {
+    const flight: InFlightPrompt = this.inFlight = {
       ...(deliveryId === '' ? {} : { deliveryId }),
       model: this.settings.model,
       turnId: null,
@@ -337,6 +337,9 @@ class CodexSession implements RuntimeSession {
         this.inFlight = null;
         this.releaseHeldEnds('');
         return { ok: true, value: undefined };
+      }
+      if (this.inFlight === flight && !this.disposed && !this.ended && deliveryId !== '') {
+        try { observation?.onStarted?.(); } catch { /* telemetry must not affect delivery */ }
       }
       if (this.inFlight !== null) this.inFlight.turnId = turnId;
       this.activeTurn = turnId;

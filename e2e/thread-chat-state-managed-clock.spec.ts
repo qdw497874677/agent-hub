@@ -1,5 +1,5 @@
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { expect, test } from '@playwright/test';
 import { ensureFakeWorker, stopFakeWorker } from './fake-worker.ts';
@@ -15,15 +15,17 @@ for (const width of [1280, 390]) {
     const dir = mkdtempSync(join(tmpdir(), 'managed-clock-'));
     try {
       await loginByApi(page);
-      const workerId = await ensureFakeWorker(page, baseURL!, 'opencode', { agentArgs: ['--gate-dir', dir] });
-      await expectThreadOffer(page.request, workerId, 'opencode', 'fake/m2');
+      const shim = join(dir, 'codex-fixture');
+      writeFileSync(shim, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'codex-cli fixture'; exit 0; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(resolve('packages/adapters/codex/test-fixtures/fake-app-server.mjs'))} "$@"\n`, { mode: 0o700 });
+      const workerId = await ensureFakeWorker(page, baseURL!, 'other-acp', { env: { CODEX_COMMAND: shim, OPENAI_API_KEY: 'fixture-only', FAKE_CODEX_GATE_DIR: dir } });
+      await expectThreadOffer(page.request, workerId, 'codex', 'gpt-5.1-codex');
       const csrf = (await page.context().cookies()).find(c => c.name === 'hub_csrf')!.value;
       const headers = { origin: baseURL!, 'x-hub-csrf': csrf };
       const post = async (url: string, data: object) => { const r = await page.request.post(url, { data, headers }); expect(r.ok(), await r.text()).toBe(true); return r.json(); };
       const project = await post('/api/projects', { name: `Managed clock ${width}`, rootPath: dir, workerId }) as { id: string };
       const workspace = await post(`/api/projects/${project.id}/workspaces`, { workerId, kind: 'long_lived', mode: 'link', path: dir }) as { id: string };
       const draftId = `clock-${width}`;
-      const draft = { projectId: project.id, workspaceId: workspace.id, workerId, agentId: 'opencode', model: 'fake/m2', options: {}, text: `please-hold:managed${width}`, attachmentIds: [] };
+      const draft = { projectId: project.id, workspaceId: workspace.id, workerId, agentId: 'codex', model: 'gpt-5.1-codex', options: {}, text: `clock-hold:managed${width}`, attachmentIds: [] };
       const saved = await page.request.put(`/api/me/thread-drafts/${draftId}`, { headers, data: { baseRevision: 0, body: draft } });
       expect(saved.ok(), await saved.text()).toBe(true);
       const revision = (await saved.json()).draft.revision;

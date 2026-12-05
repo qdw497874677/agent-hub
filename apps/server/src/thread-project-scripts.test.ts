@@ -3,12 +3,18 @@ import { test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { asAgentId, createAccessPolicy, createProject, newWorkspace, ok, seedAccount, type AgentDescriptor, type DomainError, type Result } from '@agent-hub/domain';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, existsSync } from 'node:fs';
+import { asAgentId, createAccessPolicy, createProject, createProjectToolProvider, newWorkspace, ok, seedAccount, type AgentDescriptor, type DomainError, type Result } from '@agent-hub/domain';
 import { inMemoryAccounts, inMemoryDeps } from '@agent-hub/domain/testing';
+import { createGitWorkspace } from '@agent-hub/node-gateway';
 import { openSqliteStore, createSqliteThreadDrafts, createSqliteThreadOrganization, createSqliteThreadTurns } from '@agent-hub/storage-sqlite';
 import { createSessionQueue } from './session-queue.ts';
 import { createThreadLaunchService } from './thread-launch.ts';
 import { createThreadProjectScriptsService } from './thread-project-scripts.ts';
+import { createGitWriteSubjectOf } from './git-write-identity.ts';
+import { createProjectScriptSubjectOf } from './project-script-identity.ts';
+import { loadActor } from './role-session.ts';
 
 function value<T>(r:Result<T,DomainError>):T {assert.ok(r.ok,JSON.stringify(r));return r.value;}
 
@@ -24,10 +30,10 @@ test('fresh proof ignores unrelated writes but revocation and registered path ch
   const w=inMemoryDeps();w.agents.push({id:asAgentId('fake'),label:'Fake',models:['m1'],defaultModel:'m1',options:[],capabilities:{prompt:{state:'available'}} as AgentDescriptor['capabilities']});
   w.workers.push({workerId:'w1',label:'one',origin:'remote',state:'online',agentIds:['fake'],agentModels:[{agentId:'fake',models:['m1'],defaultModel:'m1',readiness:{state:'ready'}}]});
   const access=createAccessPolicy({users:store.users,settings:store.settings,enrollment:store.enrollment,gateway:w.deps.gateway});
-  let mutate=()=>{};let calls=0;
+  let mutate=()=>{};let afterRun=()=>{};let calls=0;let workerAllowed=true;
   const gateway={...w.deps.gateway,git:(workerId:string)=>({...w.deps.gateway.git(workerId),
     inspectPlannedWorktree:async()=>{mutate();return ok({topLevel:ws.path,commonDir:ws.path,identity:'proof',oid:'oid',managedRoot:dir});},
-    runProjectScript:async()=>{calls++;return ok({exitCode:0,timedOut:false,output:''});}
+    runProjectScript:async()=>{calls++;afterRun();return ok({exitCode:0,timedOut:false,output:''});}
   })};
   const deps={...w.deps,projects:store.projects,sessions:store.sessions,workspaces:store.workspaces,workspaceGroups:store.workspaceGroups,tasks:store.tasks,access,gateway,queue:createSessionQueue(),now:Date.now};
   const launch=createThreadLaunchService(deps,store,async()=>ok(null)),records=createSqliteThreadTurns(store.db),org=createSqliteThreadOrganization(store.db);
@@ -48,4 +54,85 @@ test('fresh proof ignores unrelated writes but revocation and registered path ch
   store.db.prepare('UPDATE users SET disabled_at=NULL WHERE id=?').run(user.id);
   mutate=()=>{store.db.prepare('UPDATE workspaces SET path=? WHERE id=?').run(join(dir,'replacement'),ws.id);};
   assert.equal((await service.run(principal,'thread',receipt.threadId,target)).ok,false);assert.equal(calls,1);
+  store.db.prepare('UPDATE workspaces SET path=? WHERE id=?').run(ws.path,ws.id);
+  mutate=()=>{};
+  const fresh=value(await service.get(principal,'thread',receipt.threadId));
+  value(await service.put(principal,'thread',receipt.threadId,{revision:fresh.revision,checks:['first','second']}));
+  const restricted=createThreadProjectScriptsService({...deps,access:{...access,worker:async id=>workerAllowed?access.worker(id):({kind:'worker',id:id??undefined,teamId:'other',createdBy:null,local:false})}},store,records,org,{enrolled:()=>false,canonical:()=>true,access:()=>null},()=>false);
+  workerAllowed=false;
+  assert.equal((await restricted.runChecks(binding.sessionId as never,principal)).ok,false);assert.equal(calls,1);
+  workerAllowed=true;
+  afterRun=()=>{workerAllowed=false;};
+  assert.equal((await restricted.runChecks(binding.sessionId as never,principal)).ok,false);assert.equal(calls,2);
+  workerAllowed=true;
+  afterRun=()=>{store.db.prepare('UPDATE users SET disabled_at=1 WHERE id=?').run(user.id);};
+  assert.equal((await restricted.runChecks(binding.sessionId as never,principal)).ok,false);assert.equal(calls,3);
+  store.db.prepare('UPDATE users SET disabled_at=NULL WHERE id=?').run(user.id);
+  afterRun=()=>{store.db.prepare('UPDATE workspaces SET path=? WHERE id=?').run(join(dir,'replacement'),ws.id);};
+  assert.equal((await restricted.runChecks(binding.sessionId as never,principal)).ok,false);assert.equal(calls,4);
+  store.db.prepare('UPDATE workspaces SET path=? WHERE id=?').run(ws.path,ws.id);
+  afterRun=()=>{store.db.prepare('UPDATE projects SET checks=? WHERE id=?').run(JSON.stringify(['first','different']),project.id);};
+  assert.equal((await restricted.runChecks(binding.sessionId as never,principal)).ok,false);assert.equal(calls,5);
+});
+
+test('run.checks uses the secure runner on the registered Git root, not a sibling',async t=>{
+  const accounts=inMemoryAccounts(Date.now);
+  await seedAccount(accounts,{email:'real-script@example.test',password:'a password long',role:'owner',displayName:'Script'});
+  const user=(await accounts.users.byEmail('real-script@example.test'))!;
+  const root=mkdtempSync(join(tmpdir(),'scripts-real-')),a=join(root,'a'),b=join(root,'b'),groups=join(root,'groups');
+  for(const dir of [a,b]) {mkdirSync(dir);execFileSync('git',['init','-q',dir]);execFileSync('git',['-C',dir,'-c','user.name=Test','-c','user.email=test@example.invalid','commit','-q','--allow-empty','-m','init']);}
+  mkdirSync(join(groups,'planned-worktrees'),{recursive:true});
+  const store=openSqliteStore(join(root,'hub.db'));t.after(()=>{store.close();rmSync(root,{recursive:true,force:true});});await store.users.save(user);
+  const project=value(createProject({name:'real',now:1,teamId:user.teamId,createdBy:user.id}));await store.projects.save(project);
+  const ws=value(newWorkspace({projectId:project.id,workerId:'w1',path:a,kind:'long_lived',source:'linked',now:1}));await store.workspaces.save(ws);
+  const w=inMemoryDeps();w.agents.push({id:asAgentId('fake'),label:'Fake',models:['m1'],defaultModel:'m1',options:[],capabilities:{prompt:{state:'available'}} as AgentDescriptor['capabilities']});
+  w.workers.push({workerId:'w1',label:'one',origin:'remote',state:'online',agentIds:['fake'],agentModels:[{agentId:'fake',models:['m1'],defaultModel:'m1',readiness:{state:'ready'}}]});
+  const access=createAccessPolicy({users:store.users,settings:store.settings,enrollment:store.enrollment,gateway:w.deps.gateway});
+  const realGit=createGitWorkspace(async path=>path.startsWith(root+'/')?null:'outside',{groupsDir:groups});
+  let duringProof=()=>{};
+  const gateway:typeof w.deps.gateway={...w.deps.gateway,git:()=>({...realGit,inspectPlannedWorktree:async input=>{const result=await realGit.inspectPlannedWorktree!(input);duringProof();return result;}})};
+  const deps={...w.deps,projects:store.projects,sessions:store.sessions,workspaces:store.workspaces,workspaceGroups:store.workspaceGroups,tasks:store.tasks,access,gateway,queue:createSessionQueue(),now:Date.now};
+  const launch=createThreadLaunchService(deps,store,async()=>ok(null)),records=createSqliteThreadTurns(store.db),org=createSqliteThreadOrganization(store.db);
+  const body={projectId:project.id,workspaceId:ws.id,workerId:'w1',agentId:'fake',model:'m1',options:{},text:'first',attachmentIds:[]};
+  createSqliteThreadDrafts(store.db).put(user.id,'draft',0,body);
+  const principal={user,loginId:'login' as never};
+  const receipt=value(await launch.launch(principal,{...body,draftId:'draft',commandId:'first',revision:1})).receipt;
+  let enrolled=false,automated=false;
+  const collaboration={enrolled:()=>enrolled,canonical:()=>true,access:()=>({canRead:true,canSend:true,canManage:true,stewardId:user.id,teamId:user.teamId!,projectId:project.id,audience:'project' as const,archived:false})};
+  const service=createThreadProjectScriptsService(deps,store,records,org,collaboration,()=>automated);
+  const before=value(await service.get(principal,'thread',receipt.threadId));
+  value(await service.put(principal,'thread',receipt.threadId,{revision:before.revision,checks:['printf selected > marker']}));
+  const subjectOf=async()=>loadActor(store.users,store.access,user.id,'agent-git');
+  const gate=createGitWriteSubjectOf({sessions:store.sessions,botOfSession:async()=>null,spawnOf:async()=>null,memberOfSession:async()=>null,provenance:store.provenance,dispatches:store.dispatches,delegations:store.workspaceDelegations,subjectOf});
+  const provider=createProjectToolProvider({...deps,subjectOf,runChecksSubjectOf:createProjectScriptSubjectOf(gate),runChecks:service.runChecks,update:async()=>{throw Error('not used');}});
+  const ctx=(actor?:{userId:string|null;via:'web'|'bot'})=>({grant:{sessionId:receipt.sessionId,...(actor?{actor}:{})}} as never);
+  for(const actor of [undefined,{userId:null,via:'web' as const},{userId:user.id,via:'bot' as const},{userId:'other',via:'web' as const}]) {
+    assert.equal((await provider.call('run.checks',{},ctx(actor))).ok,false);assert.equal(existsSync(join(a,'marker')),false);
+  }
+  store.db.prepare('UPDATE users SET disabled_at=1 WHERE id=?').run(user.id);
+  assert.equal((await provider.call('run.checks',{},ctx({userId:user.id,via:'web'}))).ok,false);
+  assert.equal(existsSync(join(a,'marker')),false);
+  store.db.prepare('UPDATE users SET disabled_at=NULL WHERE id=?').run(user.id);
+  const human=ctx({userId:user.id,via:'web'});
+  enrolled=true;
+  assert.equal((await provider.call('run.checks',{},human)).ok,false);
+  assert.equal(existsSync(join(a,'marker')),false);
+  enrolled=false;automated=true;
+  assert.equal((await provider.call('run.checks',{},human)).ok,false);
+  assert.equal(existsSync(join(a,'marker')),false);
+  automated=false;
+  duringProof=()=>{enrolled=true;};
+  assert.equal((await provider.call('run.checks',{},human)).ok,false);
+  assert.equal(existsSync(join(a,'marker')),false);
+  enrolled=false;duringProof=()=>{automated=true;};
+  assert.equal((await provider.call('run.checks',{},human)).ok,false);
+  assert.equal(existsSync(join(a,'marker')),false);
+  automated=false;duringProof=()=>{};
+  const result=await provider.call('run.checks',{},ctx({userId:user.id,via:'web'}));
+  assert.equal(result.ok,true,JSON.stringify(result));assert.equal(existsSync(join(a,'marker')),true);assert.equal(existsSync(join(b,'marker')),false);
+  rmSync(join(a,'marker'));
+  automated=true;
+  const target={revision:value(await service.get(principal,'thread',receipt.threadId)).revision,scriptId:'check-0',workerId:'w1',workspaceId:ws.id,bindingId:records.byThread(receipt.threadId)!.bindingId};
+  assert.equal((await service.run(principal,'thread',receipt.threadId,target)).ok,true,'HTTP human operation remains allowed');
+  assert.equal(existsSync(join(a,'marker')),true);
 });

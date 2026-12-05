@@ -34,6 +34,7 @@ export { createSqliteModelFavorites, MODEL_FAVORITES_LIMIT, MODEL_FAVORITES_SCHE
 export type { ModelFavorite, ModelFavoritesStore } from './model-favorites.ts';
 export { createSqliteThreadDrafts, initializeThreadDraftSchema } from './thread-drafts.ts';
 export { createSqliteThreadTurns } from './thread-turns.ts';
+export { createProjectScriptRevisions } from './project-script-revisions.ts';
 export * from './thread-automation.ts';
 export { createSqliteThreadOrganization } from './thread-organization.ts';
 export { createTeamMemberships } from './team-memberships.ts';

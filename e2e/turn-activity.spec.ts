@@ -87,7 +87,7 @@ for (const width of [1280, 390]) {
         await expect(progress).toHaveCount(1);
         await expect(progress).toHaveAttribute('data-stage', 'runtime');
         await expect(progress).toHaveAttribute('data-phase', 'tool');
-        await expect(progress).toHaveText(/^正在工作 · (?:\d+ 分 )?\d+ 秒$/);
+        await expect(progress).toHaveText('正在工作…');
         await expect(progress).toBeVisible();
         const promptBubble = log.getByTestId('msg-user').filter({ hasText: 'please-turn-activity' });
         await expect(promptBubble).toHaveCount(1);

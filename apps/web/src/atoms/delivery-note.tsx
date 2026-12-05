@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { deliveryApi, type DeliveryDto } from '../shell/api.ts';
 import { deliveryNeedsAction, HELD_DELIVERY_STATES, queuedBehind, queuedDeliveryText, stalePassiveSending, uncertainSending, type QueueReason } from './turn-hint.ts';
+import { completedDeliveryDuration } from './turn-duration.ts';
 
 /**
  * 送达状态（ADR 0031 D2）：按 prompt 的 seq 查。送达了就什么都不显示（安静）。
@@ -62,6 +63,9 @@ export function DeliveryNote({ seq, text }: { seq: number; text?: string }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const now = useNow(d?.state === 'queued' && d.nextAt !== null);
+  // Only ordinary prompt bubbles carry their text here; provenance cards never inherit a duration.
+  const elapsed = ctx && text !== undefined ? completedDeliveryDuration(d, ctx.sessionId, seq, ctx.endedDeliveryIds ?? [], ctx.uncertainDeliveryIds ?? []) : null;
+  if (elapsed !== null) return <p className="min-w-0 flex-1 text-right text-meta text-tertiary tabular-nums">本轮结束 · 用时 {elapsed}</p>;
   if (!ctx || !d || !HELD_DELIVERY_STATES.has(d.state)) {
     return d?.state === 'cancelled' ? <p className="min-w-0 flex-1 text-right text-meta text-tertiary" data-testid="delivery-note">已撤回 · 没有发给 agent</p> : null;
   }

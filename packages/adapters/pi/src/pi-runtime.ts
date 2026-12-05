@@ -293,7 +293,7 @@ export class PiSession implements RuntimeSession {
     });
   }
 
-  async prompt(input: PromptInput): Promise<Result<void, DomainError>> {
+  async prompt(input: PromptInput, observation?: { readonly onStarted?: () => void }): Promise<Result<void, DomainError>> {
     // Pi 一条会话同时只跑一轮：并发会把两轮的 update 混在一起，ended 也没法说清属于谁。
     // sending：ack 还没回，这一条也已经发出去了，不能让第二条插进来。
     // held：上一条 keyed 投递归属不明还压着，也不能再叠一条。
@@ -328,6 +328,9 @@ export class PiSession implements RuntimeSession {
         // 没有 key 的老路径（含老版本 Pi 不带 disposition 的应答）保持原行为：认下一次 settled。
         this.prompting = true;
         this.turnDeliveryId = deliveryId;
+        if (disposition === 'started' && deliveryId !== null && !this.disposed) {
+          try { observation?.onStarted?.(); } catch { /* telemetry must not affect delivery */ }
+        }
         return { ok: true, value: undefined };
       }
       // keyed 且归属不明：不猜 settled，压到进程退出再收尾。

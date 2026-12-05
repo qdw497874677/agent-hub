@@ -186,7 +186,12 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     // —— 进了运行时：只说运行时的事实（假 agent 进门控后先吐一句再等放行），
     // 不再挂着「发送中…」，也不再宣称「正在启动」（启动是从没块推断出来的）。
     await expect(hint).toHaveAttribute('data-stage', 'runtime', { timeout: 30_000 });
-    await expect(hint).toHaveText(/^正在工作 · (?:\d+ 分 )?\d+ 秒$/);
+    // ACP 已有输出，但没有这一条消息的 runtime-start 回执。
+    await expect(hint).toHaveText('正在工作…');
+    await page.reload();
+    await expect(hint).toHaveAttribute('data-stage', 'runtime');
+    await expect(hint).toHaveText('正在工作…');
+    await expect(log.getByText(/本轮结束 · 用时/)).toHaveCount(0);
     await expect(hint).toHaveAttribute('data-phase', 'writing');
     await expect(hint).toHaveAttribute('role', 'status');
     await expect(hint.getByTestId('turn-active-spinner')).toHaveCount(0);
@@ -279,7 +284,7 @@ test('手机专注对话：一条进度 + 工作区入口 + 换提供方提醒�
     // —— 桌面回归：进度与手机一致，分支仍平铺，模型提示只在选择器中出现
     await page.setViewportSize({ width: 1280, height: 800 });
     await expect(page.getByTestId('turn-hint')).toHaveAttribute('data-stage', 'runtime');
-    await expect(page.getByTestId('turn-hint')).toHaveText(/^正在工作 · (?:\d+ 分 )?\d+ 秒$/);
+    await expect(page.getByTestId('turn-hint')).toHaveText('正在工作…');
     await expect(hint.getByTestId('turn-active-spinner')).toHaveCount(0);
     await expect(page.getByTestId('turn-progress')).toHaveCount(0);
     await expect(page.getByTestId('delivery-note')).toHaveCount(0);

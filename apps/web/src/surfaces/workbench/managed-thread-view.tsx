@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { LogMarkdown } from '../../atoms/log-markdown.tsx';
+import { formatTurnDuration } from '../../atoms/turn-duration.ts';
 
 /** Values displayed here must come from the Thread's authorized choices. */
 export interface ManagedChoice { agentId: string; model: string; label: string; historyAvailable: boolean; historyApproved?: boolean }
@@ -15,15 +16,6 @@ export interface ManagedTurnTiming {
   latestCompleted?: { turnId: string; startedAt: number; endedAt: number };
 }
 
-function duration(startedAt: number, endedAt: number): string | null {
-  if (!Number.isSafeInteger(startedAt) || !Number.isSafeInteger(endedAt) || startedAt < 0 || endedAt < startedAt) return null;
-  const seconds = Math.floor((endedAt - startedAt) / 1000);
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor(seconds / 60) % 60;
-  const rest = seconds % 60;
-  return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${String(rest).padStart(2, '0')}` : `${minutes}:${String(rest).padStart(2, '0')}`;
-}
-
 /** Local ticking is isolated from the timeline and composer; server polling owns the actual state. */
 function ManagedActiveTurn({ startedAt }: { startedAt: number }) {
   const [now, setNow] = useState(() => Date.now());
@@ -32,7 +24,7 @@ function ManagedActiveTurn({ startedAt }: { startedAt: number }) {
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [startedAt]);
-  const elapsed = duration(startedAt, now);
+  const elapsed = formatTurnDuration(startedAt, now);
   return <div className="flex min-h-8 items-center gap-2 text-meta text-secondary">
     <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
     <span>运行中</span>{elapsed !== null ? <span className="inline-block min-w-[8ch] tabular-nums">· 已用时 {elapsed}</span> : null}
@@ -80,7 +72,7 @@ export function ManagedTimeline({ events, sourceLabel, accountId, hasMore, loadi
       const authorLabel = author && typeof author.id === 'string' && author.id === accountId ? '你' : author && typeof author.name === 'string' && author.name.trim() ? author.name : '发送者';
       if (kind === 'ended') {
         const completed = timing?.latestCompleted;
-        const elapsed = completed ? duration(completed.startedAt, completed.endedAt) : null;
+        const elapsed = completed ? formatTurnDuration(completed.startedAt, completed.endedAt) : null;
         return elapsed === null ? null : <p key={item.cursor} className="min-h-8 text-meta text-tertiary tabular-nums">本轮结束 · 用时 {elapsed}</p>;
       }
       if (kind === 'turn-not-sent') return <p key={item.cursor} role="status" className="text-meta text-secondary">{authorLabel}的排队消息未发送。{event.reason === 'author-or-environment-unavailable' ? '参与资格或执行环境已变化。' : null}</p>;

@@ -134,6 +134,14 @@ test('managed automation is durable, queued, promoted as system and revocation f
   assert.equal((await service.checkDelivery(first.threadId,head.deliveryId)).ok,false);
   principalAvailable=true;
   assert.equal((await service.checkDelivery(first.threadId,head.deliveryId)).ok,false,'revoked unsent occurrence must stay fenced after reauthorization');
+  assert.equal(store.threadDispatch.cancelUnsent(first.threadId,head.ordinal,Date.now(),()=>true),true);
+  const reopened=openSqliteStore(join(dir,'db'));
+  try {
+    const reopenedRecords=createSqliteThreadAutomation(reopened.db);
+    assert.equal(reopenedRecords.settle(),1);
+    assert.equal(reopenedRecords.manual(first.threadId,schedule.id,alice.user.id,'request',Date.now()).kind,'replay');
+    assert.equal(reopenedRecords.manual(first.threadId,schedule.id,alice.user.id,'after-restart',Date.now()).kind,'claimed');
+  } finally {reopened.close();}
 });
 
 test('collaborative automation requires an explicit manager and independent rights on original and current sessions',async t=>{
@@ -215,6 +223,7 @@ test('SQLite enrollment and real account HTTP enforce authorization and fence af
   assert.equal((await ownerClient(`${path}/${created.body.automation.id}/run`,'POST',{requestId:'yes'})).status,200);
   assert.equal(store.db.prepare('SELECT count(*) n FROM human_thread_intents WHERE thread_id=?').get(first.threadId)!.n,1);
   const delivery=store.db.prepare('SELECT delivery_id FROM human_thread_intents WHERE thread_id=?').get(first.threadId)!.delivery_id;
+  assert.ok(typeof delivery === 'string' && delivery.length > 0);
   const fence=value(await service.checkIntent(first.threadId,String(delivery)));
   assert.equal(fence(),true);
   const prompts=store.db.prepare("SELECT count(*) n FROM journal WHERE type='prompt'").get()!.n;
@@ -224,6 +233,21 @@ test('SQLite enrollment and real account HTTP enforce authorization and fence af
   await managed.reconcile();
   assert.equal(store.db.prepare('SELECT state FROM human_thread_intents WHERE thread_id=?').get(first.threadId)!.state,'not-sent');
   assert.equal(store.db.prepare("SELECT count(*) n FROM journal WHERE type='prompt'").get()!.n,prompts,'revoked unsent intent must not write a prompt');
+  assert.equal(rows.manage({actorId:owner.id,threadId:first.threadId,version:rows.access(owner.id,first.threadId)!.version,action:'archive',archived:false,now:Date.now(),fence:()=>true}).kind,'ok');
+  store.db.prepare("UPDATE human_thread_intents SET delivery_id='mismatch' WHERE thread_id=? AND ordinal=1").run(first.threadId);
+  await service.tick(Date.now());
+  assert.equal(store.db.prepare('SELECT state FROM thread_automation_occurrences WHERE schedule_id=?').get(created.body.automation.id)!.state,'accepted','partial provenance mismatch remains blocked');
+  store.db.prepare('UPDATE human_thread_intents SET delivery_id=? WHERE thread_id=? AND ordinal=1').run(delivery,first.threadId);
+  await service.tick(Date.now());
+  assert.equal((await ownerClient(`${path}/${created.body.automation.id}/run`,'POST',{requestId:'yes'})).body.state,'cancelled');
+  const next=await ownerClient(`${path}/${created.body.automation.id}/run`,'POST',{requestId:'new'});
+  assert.equal(next.status,200,JSON.stringify(next));
+  assert.equal(store.db.prepare('SELECT count(*) n FROM human_thread_intents WHERE thread_id=?').get(first.threadId)!.n,2);
+  // A mutable intent state alone is not immutable proof of non-delivery.
+  store.db.prepare("UPDATE human_thread_intents SET state='not-sent' WHERE thread_id=? AND ordinal=2").run(first.threadId);
+  await service.tick(Date.now());
+  assert.notEqual((await ownerClient(`${path}/${created.body.automation.id}/run`,'POST',{requestId:'unknown'})).status,200);
+  assert.equal(store.db.prepare("SELECT state FROM thread_automation_occurrences WHERE schedule_id=? ORDER BY planned_at DESC,rowid DESC LIMIT 1").get(created.body.automation.id)!.state,'accepted');
 });
 
 test('authenticated ordinary launch, run, replay and restart timer retain one canonical prompt',async t=>{

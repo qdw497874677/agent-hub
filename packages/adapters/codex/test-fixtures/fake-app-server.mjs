@@ -2,6 +2,8 @@
 // 假 `codex app-server`：读 stdin 的 JSON-RPC 行，按脚本应答并推通知。
 // 只实现适配器用到的方法；审批请求的 id 用 900+，客户端响应按 id 配对。
 import readline from 'node:readline';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 const state = {
   threadId: 'th_fake_1',
@@ -82,6 +84,18 @@ async function runTurn(turnId, text) {
     threadId: state.threadId,
     turn: { id: turnId, items: [], status: 'inProgress' }
   });
+
+  const held = /(?:^|\n)clock-hold:([\w-]+)$/.exec(text);
+  if (held && process.env.FAKE_CODEX_GATE_DIR) {
+    const dir = process.env.FAKE_CODEX_GATE_DIR;
+    writeFileSync(join(dir, `hold-${held[1]}.started`), 'started');
+    const timer = setInterval(() => {
+      if (!existsSync(join(dir, `hold-${held[1]}.go`))) return;
+      clearInterval(timer);
+      finishTurn(turnId, 'completed');
+    }, 25);
+    return;
+  }
 
   if (text.includes('die-mid')) {
     // 这一轮已经确认开跑（turn/started 已发）之后进程直接没了：没有 turn/completed。
@@ -292,6 +306,8 @@ function handleRequest(message) {
       const text = String(params.input?.[0]?.text ?? '');
       const turnId = `turn_${++state.turnSeq}`;
       state.activeTurn = turnId;
+      if (text === 'start-proof:missing') { reply(id, { turn: {} }); return; }
+      if (text === 'start-proof:denied') { replyError(id, -32000, 'denied'); return; }
       if (text.startsWith('approval-proof:')) {
         const mode = text.slice('approval-proof:'.length);
         const ask = () => requestApproval('item/commandExecution/requestApproval', {

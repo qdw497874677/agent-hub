@@ -1,4 +1,4 @@
-import { asProjectId, asSessionId, authorizeProject, authorizeSession, isUnknownOutcomeEnded, type Deps, type Principal } from '@agent-hub/domain';
+import { asProjectId, asSessionId, authorizeProject, authorizeSession, type Deps, type Principal } from '@agent-hub/domain';
 import type { SqliteStore, createSqliteThreadTurns } from '@agent-hub/storage-sqlite';
 import type { ThreadEventsService, ThreadEventAuthority } from './thread-events.ts';
 import { loadActor } from './role-session.ts';
@@ -33,10 +33,11 @@ export function createThreadTurnTimingService(
     let result:ThreadTurnTiming={};
     let completedSeq:number|undefined;
     try {
-      // Limit work, and bind every piece of evidence to the same current canonical binding.
-      const rows=store.db.prepare(`SELECT t.id turn_id,t.seq,d.state,d.dispatch_after_seq,r.started_at,e.ended_at,s.status,
+      // Bind all evidence to the current canonical binding. SQL filters completed history
+      // before the two-row ambiguity limit; queued admissions are not execution proof.
+      const base=`SELECT t.id turn_id,t.seq,d.state,d.dispatch_after_seq,r.started_at,e.ended_at,s.status,
           ((EXISTS(SELECT 1 FROM human_thread_managed m WHERE m.thread_id=t.thread_id AND m.binding_id=t.binding_id AND m.session_id=t.session_id AND m.turn_id=t.id AND m.delivery_id=t.delivery_id))
-            OR (NOT EXISTS(SELECT 1 FROM human_thread_managed m WHERE m.thread_id=t.thread_id) AND t.seq=(SELECT max(z.seq) FROM human_thread_turns z WHERE z.thread_id=t.thread_id AND z.binding_id=t.binding_id))) current_turn
+            OR NOT EXISTS(SELECT 1 FROM human_thread_managed m WHERE m.thread_id=t.thread_id)) current_turn
         FROM human_thread_turns t
         JOIN human_thread_bindings b ON b.id=t.binding_id AND b.thread_id=t.thread_id AND b.session_id=t.session_id
         JOIN sessions s ON s.id=t.session_id AND s.origin_project_id=b.project_id
@@ -50,24 +51,33 @@ export function createThreadTurnTimingService(
           AND d.state IN ('sending','delivered') AND d.dispatch_after_seq>=d.seq AND r.started_at>=d.created_at
           AND (EXISTS(SELECT 1 FROM human_thread_launch_receipts x WHERE x.account_id=b.account_id AND x.thread_id=t.thread_id AND x.binding_id=t.binding_id AND x.turn_id=t.id AND x.session_id=t.session_id AND x.delivery_id=t.delivery_id)
             OR EXISTS(SELECT 1 FROM human_thread_turn_receipts x WHERE x.account_id=b.account_id AND x.thread_id=t.thread_id AND x.turn_id=t.id)
-            OR EXISTS(SELECT 1 FROM human_thread_intents x WHERE x.thread_id=t.thread_id AND x.project_id=b.project_id AND x.turn_id=t.id AND x.binding_id=t.binding_id AND x.session_id=t.session_id AND x.delivery_id=t.delivery_id AND x.seq=t.seq AND x.state IN ('granted','completed')))
-        ORDER BY t.seq DESC LIMIT 100`).all(threadId,binding.bindingId,binding.sessionId,binding.accountId,binding.projectId);
-      let latestEnded=-1;
-      for(const row of rows) {
-        const start=Number(row.started_at), seq=Number(row.dispatch_after_seq), id=String(row.turn_id);
-        if(!Number.isSafeInteger(start)||start<0||!Number.isSafeInteger(seq)||!/^[\w.:-]{1,128}$/.test(id)) continue;
-        const ends=store.db.prepare(`SELECT seq,payload,(SELECT count(*) FROM json_each(j.payload) WHERE key IN ('kind','deliveryId','outcome')) fields
-          FROM journal j WHERE session_id=? AND type='ended' AND seq>? AND json_valid(payload) AND json_extract(payload,'$.deliveryId')=(SELECT delivery_id FROM human_thread_turns WHERE id=?) LIMIT 2`).all(binding.sessionId,seq,id);
-        if(ends.length===0) {
-          const uncertain=store.db.prepare("SELECT 1 FROM journal WHERE session_id=? AND type='ended' AND seq>? AND (NOT json_valid(payload) OR json_extract(payload,'$.deliveryId') IS NULL) LIMIT 1").get(binding.sessionId,seq);
-          if(!uncertain && row.ended_at==null && !result.active && (row.state==='sending' || row.state==='delivered') && row.status==='running' && Number(row.current_turn)===1) result.active={turnId:id,startedAt:start};
-          continue;
+             OR EXISTS(SELECT 1 FROM human_thread_intents x WHERE x.thread_id=t.thread_id AND x.project_id=b.project_id AND x.turn_id=t.id AND x.binding_id=t.binding_id AND x.session_id=t.session_id AND x.delivery_id=t.delivery_id AND x.seq=t.seq AND x.state IN ('granted','completed')))`;
+      const args=[threadId,binding.bindingId,binding.sessionId,binding.accountId,binding.projectId] as const;
+      const deliveryId="CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.deliveryId') END";
+      const active=store.db.prepare(`SELECT * FROM (${base}) q WHERE q.current_turn=1 AND q.status='running' AND q.ended_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM journal j WHERE j.session_id=? AND j.type='ended' AND j.seq>q.dispatch_after_seq
+          AND (${deliveryId} IS NULL OR ${deliveryId}=(SELECT delivery_id FROM human_thread_turns WHERE id=q.turn_id))) LIMIT 2`).all(...args,binding.sessionId);
+      if(active.length===1) {
+        const start=Number(active[0]!.started_at), id=String(active[0]!.turn_id);
+        if(Number.isSafeInteger(start) && start>=0 && /^[\w.:-]{1,128}$/.test(id)) result.active={turnId:id,startedAt:start};
+      }
+      const completed=store.db.prepare(`SELECT q.turn_id,q.started_at,q.ended_at,j.seq end_seq FROM (${base}) q
+        JOIN human_thread_turns t ON t.id=q.turn_id
+        JOIN journal j ON j.session_id=t.session_id AND j.type='ended' AND j.seq>q.dispatch_after_seq
+          AND CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.deliveryId')=t.delivery_id ELSE 0 END
+        WHERE q.ended_at IS NOT NULL AND typeof(q.ended_at)='integer' AND typeof(q.started_at)='integer' AND q.started_at>=0 AND q.ended_at>=q.started_at
+          AND (SELECT count(*) FROM json_each(j.payload) WHERE key IN ('kind','deliveryId','outcome'))=3
+          AND json_extract(j.payload,'$.kind')='ended' AND json_extract(j.payload,'$.outcome') IN ('done','failed','interrupted','stopped')
+          AND NOT EXISTS(SELECT 1 FROM json_each(j.payload) WHERE key='outcomeUnknown')
+          AND NOT (json_extract(j.payload,'$.outcome')='interrupted' AND COALESCE(instr(json_extract(j.payload,'$.reason'),'outcome_unknown'),0)>0)
+          AND NOT EXISTS(SELECT 1 FROM journal duplicate WHERE duplicate.session_id=t.session_id AND duplicate.type='ended' AND duplicate.seq>q.dispatch_after_seq AND duplicate.seq<>j.seq
+            AND CASE WHEN json_valid(duplicate.payload) THEN json_extract(duplicate.payload,'$.deliveryId')=t.delivery_id ELSE 0 END)
+        ORDER BY q.ended_at DESC,t.seq DESC LIMIT 1`).get(...args);
+      if(completed) {
+        const start=Number(completed.started_at), end=Number(completed.ended_at), id=String(completed.turn_id);
+        if(Number.isSafeInteger(start) && Number.isSafeInteger(end) && /^[\w.:-]{1,128}$/.test(id)) {
+          completedSeq=Number(completed.end_seq); result.latestCompleted={turnId:id,startedAt:start,endedAt:end};
         }
-        if(ends.length!==1) continue;
-        try {
-          const e=JSON.parse(String(ends[0]!.payload)), end=Number(row.ended_at);
-          if(row.ended_at!=null && Number(ends[0]!.fields)===3 && e.kind==='ended' && ['done','failed','interrupted','stopped'].includes(e.outcome) && !isUnknownOutcomeEnded(e) && Number.isSafeInteger(end) && end>=start && end>latestEnded) { latestEnded=end; completedSeq=Number(ends[0]!.seq); result.latestCompleted={turnId:id,startedAt:start,endedAt:end}; }
-        } catch { /* malformed is not terminal proof */ }
       }
     } catch { result={}; }
     if(result.latestCompleted && completedSeq!==undefined && Number.isSafeInteger(completedSeq)) {
@@ -84,6 +94,8 @@ export function createThreadTurnTimingService(
         }
       } catch { /* A missing, ambiguous or inaccessible timeline entry has no cursor. */ }
     }
+    // The timestamps and turn ID are historical data too, not just the cursor.
+    if (result.latestCompleted && result.latestCompleted.cursor === undefined) delete result.latestCompleted;
     const again=turns.byThread(threadId);
     if (!again || JSON.stringify(again)!==JSON.stringify(binding) || !await allowed(principal,threadId,again)) return null;
     return result;

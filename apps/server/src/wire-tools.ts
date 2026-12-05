@@ -50,6 +50,7 @@ import { createGithubToolProvider, githubParams, parseIssueKey, type GithubClien
 import type { SqliteStore } from '@agent-hub/storage-sqlite';
 import type { createBotOfSession } from './bot-session.ts';
 import { createGitWriteSubjectOf } from './git-write-identity.ts';
+import { createProjectScriptSubjectOf } from './project-script-identity.ts';
 import { loadActor } from './role-session.ts';
 import { createWorkspaceDelegationBridges } from './workspace-delegation.ts';
 import { createWorkspaceDelegationToolProvider } from './workspace-delegation-tool.ts';
@@ -253,6 +254,7 @@ export interface ToolWiringInput {
   readonly teamTokenOf: (projectId: string) => Promise<string | null>;
   readonly githubReposFor: (projectId: string) => Promise<string[]>;
   readonly subjectOf: (sessionId: SessionId) => Promise<Subject | null>;
+  readonly projectScriptRunner?: import('./thread-project-scripts.ts').ThreadProjectScriptsService['runChecks'];
   readonly enqueueDispatch: (request: AgentTaskRequest) => Promise<void>;
   readonly projectSessionTools?: ToolProvider;
   readonly projectRepositoryTools?: ToolProvider;
@@ -311,6 +313,8 @@ export function wireTools(input: ToolWiringInput): ToolGateway {
         gateway: deps.gateway,
         access: deps.access,
         subjectOf,
+        runChecksSubjectOf: createProjectScriptSubjectOf(gitWriteSubjectOf),
+        runChecks: input.projectScriptRunner,
         update: async ({ projectId, description, checks }) => {
           let current = await deps.projects.byId(projectId as never);
           if (!current) return err(notFound('项目不存在'));

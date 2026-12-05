@@ -1,9 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Block } from './live-core.ts';
-import { latestPromptSeq, turnProgress } from './turn-progress.ts';
+import { activeStartedDelivery, latestPromptSeq, turnProgress } from './turn-progress.ts';
+import type { DeliveryDto } from '@agent-hub/contract';
 
 const NOW = 1_700_000_000_000;
+
+test('active clock needs a single non-ended non-uncertain started delivery, including delivered', () => {
+  const a = { id: 'a', state: 'delivered', runtimeStartedAt: NOW - 1000 } as DeliveryDto;
+  const b = { id: 'b', state: 'sending', runtimeStartedAt: NOW - 500 } as DeliveryDto;
+  assert.equal(activeStartedDelivery([a], [], []), a);
+  assert.equal(activeStartedDelivery([a, b], [], []), undefined);
+  assert.equal(activeStartedDelivery([a, b], ['a'], []), b);
+  assert.equal(activeStartedDelivery([a], [], ['a']), undefined);
+  assert.equal(activeStartedDelivery([{ ...a, runtimeStartedAt: undefined }], [], []), undefined);
+});
 
 function prompt(seq = 1): Block {
   return { kind: 'prompt', text: '问一句', attachments: [], seq };

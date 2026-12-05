@@ -894,10 +894,12 @@ schedules.every(1_000, () => { void threadDispatch.reconcile().catch(() => log('
 const threadTurnRows = createSqliteThreadTurns(store.db);
 const threadOrganizationRows = createSqliteThreadOrganization(store.db);
 const threadTurns = createThreadTurnsService(deps, store, threadLaunch, threadTurnRows);
-const threadAutomation = createThreadAutomationService({turns:threadTurns,managed:threadDispatch,records:createSqliteThreadAutomation(store.db),now:deps.now,loadPrincipal:id=>loadActor(store.users,store.access,id,'thread-automation'),collaborativeAuthority:createThreadAutomationAuthority({deps,store,records:store.threadDispatch,collaboration:{access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment}})});
+const threadAutomationRecords = createSqliteThreadAutomation(store.db);
+const threadAutomation = createThreadAutomationService({turns:threadTurns,managed:threadDispatch,records:threadAutomationRecords,now:deps.now,loadPrincipal:id=>loadActor(store.users,store.access,id,'thread-automation'),collaborativeAuthority:createThreadAutomationAuthority({deps,store,records:store.threadDispatch,collaboration:{access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment}})});
 resolveThreadAutomation(threadAutomation);
 const threadAuthorship=createThreadAuthorship(store.db);
 const collaborationAuthority={access:collaborationRows.access,enrolled:collaborationRows.enrolled,canonical:collaborationRows.validEnrollment,verifyDelivery:threadDispatch.check,promptAuthor:threadAuthorship.get};
+const threadProjectScripts = createThreadProjectScriptsService(deps, store, threadTurnRows, threadOrganizationRows, collaborationAuthority, threadAutomationRecords.hasSchedules);
 const threadCollaboration=createThreadCollaborationService(deps,store,threadTurnRows,collaborationRows,hasTeamRuntime);
 const threadApprovals = createThreadApprovalService(deps, store, threadLaunch, threadTurnRows, (thread, binding, turn, delivery) => {
   const row = store.db.prepare(`SELECT t.session_id AS sessionId,b.account_id AS accountId,b.project_id AS projectId,t.seq,
@@ -1255,6 +1257,7 @@ const assetDeps: AssetReviewDeps = {
 };
 toolGateway = wireTools({
   deps, store, readEnv, messageBus, groupChat, botOfSession, contextService, filesService, gitService, memoryService,
+  projectScriptRunner: threadProjectScripts.runChecks,
   providerWiring, githubClient, teamTokenOf, githubReposFor, subjectOf, enqueueDispatch,
   workspaceReportTools: workspaceReport.provider,
   ...(hubCredentials ? { projectRepositoryTools: createProjectRepoReadTool({
@@ -1969,7 +1972,7 @@ const app = createApp({ deps, hub, token, connectors: { hub: connectorHub, agent
         return limits ? [...limits] : undefined;
       },
     }),
-    scripts: createThreadProjectScriptsService(deps,store,threadTurnRows,threadOrganizationRows,collaborationAuthority),
+    scripts: threadProjectScripts,
     organization: createThreadOrganizationService(deps,store,threadTurnRows,threadOrganizationRows),
     steer: createThreadSteerService(deps,store,threadLaunch,createSqliteThreadSteer(store.db),deps.gateway,collaborationAuthority),
     launch: threadLaunch,

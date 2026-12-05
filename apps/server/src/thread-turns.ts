@@ -44,6 +44,11 @@ export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'ses
     if (version!==store.threadLaunch.version() || deps.now()>=expires) return err(changed());
     return ok({actor,binding,version,expires});
   }
+  function admit(input:Parameters<Records['admit']>[0]) {
+    const result=records.admit(input);
+    if(result.kind==='accepted') deps.stream.publish({sessionId:asSessionId(input.binding.sessionId),seq:result.seq,event:result.event,status:result.status});
+    return result;
+  }
   return {
     async list(principal:Principal|null,projectId:string,cursor?:string) {
       if (!validId(projectId)) return err(invalid('项目 ID 不合法'));
@@ -100,10 +105,9 @@ export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'ses
           const check=await launch.check(b); if (!check.ok) return check;
           if (version!==store.threadLaunch.version()||deps.now()>=expires||!check.value()) return null;
           const event={kind:'prompt' as const,text:input.text,promptActor:'account' as const,clientMessageId:input.messageId,author:{id:actor.user.id,name:actor.user.displayName}};
-          const admitted=records.admit({binding:b,messageId:input.messageId,text:input.text,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,event,now:deps.now(),fence:()=>version===store.threadLaunch.version() && deps.now()<expires && check.value()});
+          const admitted=admit({binding:b,messageId:input.messageId,text:input.text,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,event,now:deps.now(),fence:()=>version===store.threadLaunch.version() && deps.now()<expires && check.value()});
           if (admitted.kind==='changed') return null;
           if (admitted.kind==='conflict') return err(conflict('消息 ID 已用于不同内容'));
-          if (admitted.kind==='accepted') deps.stream.publish({sessionId:asSessionId(b.sessionId),seq:admitted.seq,event:admitted.event,status:admitted.status});
           return ok({receipt:admitted.receipt});
         });
         if (result) return result;
@@ -122,9 +126,8 @@ export function createThreadTurnsService(deps:Pick<Deps,'access'|'projects'|'ses
         const fence=()=>version===store.threadLaunch.version()&&deps.now()<expires&&check.value()&&input.allowed();
         if(!fence())return err(changed());
         const event={kind:'prompt' as const,text:input.text,promptActor:'system' as const,clientMessageId:input.key};
-        const admitted=records.admit({binding:b,messageId:input.key,text:input.text,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,event,now:deps.now(),fence,automationKey:input.key});
+        const admitted=admit({binding:b,messageId:input.key,text:input.text,turnId:`turn_${randomUUID()}`,deliveryId:`dlv_${randomUUID()}`,event,now:deps.now(),fence,automationKey:input.key});
         if(admitted.kind!=='accepted')return err(changed());
-        deps.stream.publish({sessionId:asSessionId(b.sessionId),seq:admitted.seq,event:admitted.event,status:admitted.status});
         return ok({receipt:admitted.receipt});
       });
     }

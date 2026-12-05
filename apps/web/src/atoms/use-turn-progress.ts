@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { DeliveryDto } from '@agent-hub/contract';
 import type { Block } from './live-core.ts';
-import { turnProgress, type TurnProgress } from './turn-progress.ts';
+import { activeStartedDelivery, turnProgress, type TurnProgress } from './turn-progress.ts';
 
 /** 秒数走一步的间隔：提示行只需要「在动」的感觉，不需要更细。 */
 const TICK_MS = 1_000;
@@ -22,7 +22,7 @@ export function useTurnProgress(
   uncertainIds: readonly string[] = []
 ): TurnProgress | null {
   const [now, setNow] = useState(() => Date.now());
-  const active = [...deliveries].find(d => d.state === 'sending' && d.runtimeStartedAt !== undefined && Number.isSafeInteger(d.runtimeStartedAt) && d.runtimeStartedAt >= 0 && !endedIds.includes(d.id) && !uncertainIds.includes(d.id));
+  const active = activeStartedDelivery(deliveries, endedIds, uncertainIds);
 
   useEffect(() => {
     if (!awaiting || !active) return;
