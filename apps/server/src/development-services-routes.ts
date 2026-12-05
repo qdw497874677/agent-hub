@@ -7,6 +7,7 @@ import type { createDevelopmentServices, DevelopmentServiceSelection } from './d
 import { developmentStartPath, type createDevelopmentPreview } from './development-preview.ts';
 import { fail } from './http-error.ts';
 import { loginTokenOf } from './terminal-bridge.ts';
+import type { DevelopmentBrowserIngress } from './development-browser-ingress.ts';
 
 const prefix = '/api/development-services';
 const id = z.string().min(1).max(2048);
@@ -17,6 +18,7 @@ export interface DevelopmentServicesRoutes {
   readonly preview: ReturnType<typeof createDevelopmentPreview> | null;
   readonly hubPort: number;
   readonly browser?: { available(selection: DevelopmentServiceSelection): boolean } | null;
+  readonly ingress?: DevelopmentBrowserIngress;
 }
 
 export function installDevelopmentServicesRoutes(app: Hono, options: DevelopmentServicesRoutes | undefined, principalOf: (c: Context) => Principal | null): void {
@@ -53,7 +55,8 @@ export function installDevelopmentServicesRoutes(app: Hono, options: Development
     const host = `127.0.0.1:${options.hubPort}`;
     const local = c.req.header('host') === host && new URL(c.req.url).protocol === 'http:' && c.req.header('x-forwarded-proto') === undefined && c.req.header('x-forwarded-host') === undefined;
     const origin = c.req.header('origin');
-    return selected ? c.json({ service: { ...project(selected), openable: local && options.preview !== null && selected.openable, ...(local && (!origin || origin === `http://${host}`) && selected.browserOpenable && options.browser?.available({ ...selected, openable: true }) ? { browserAvailable: true } : {}) } }) : notAvailable(c);
+    const browserEntrance = options.ingress ? options.ingress.browserAvailable(c) && !!options.ingress.token(c.req.header('cookie'), options.ingress.remoteHttp(c)) : local && (!origin || origin === `http://${host}`);
+    return selected ? c.json({ service: { ...project(selected), openable: local && options.preview !== null && selected.openable, ...(browserEntrance && selected.browserOpenable && options.browser?.available({ ...selected, openable: true }) ? { browserAvailable: true } : {}) } }) : notAvailable(c);
   });
   app.post(`${prefix}/open`, bounded, async (c) => {
     const actor = actorOf(c);
